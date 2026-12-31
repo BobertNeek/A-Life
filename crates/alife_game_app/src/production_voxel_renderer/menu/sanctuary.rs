@@ -2,7 +2,7 @@
 use super::*;
 use crate::production_voxel_frontend::same_path_identity;
 use bevy::ecs::relationship::RelatedSpawner;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::MouseWheel;
 use bevy::tasks::{block_on, poll_once, IoTaskPool, Task};
 use bevy::ui::{ScrollPosition, UiGlobalTransform};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +41,11 @@ struct Slot {
     residents: Vec<(alife_core::OrganismId, String)>,
     plate: Option<image::DynamicImage>,
 }
+impl Slot {
+    fn description(&self) -> String {
+        format!("{} · Day {} · {} living Hearthlings", self.name, self.day, self.residents.len())
+    }
+}
 
 #[derive(Default)]
 struct Catalog {
@@ -50,10 +55,8 @@ struct Catalog {
     active_unavailable: bool,
 }
 
-#[cfg(feature = "gpu-runtime")]
 const MAX_VERIFIED_SAVES: usize = SLOT_COUNT + 2;
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone)]
 struct VerifiedSummary {
     seed: u64,
@@ -62,55 +65,45 @@ struct VerifiedSummary {
     day: u64,
     residents: Vec<(alife_core::OrganismId, String)>,
 }
-
-#[cfg(feature = "gpu-runtime")]
 impl VerifiedSummary {
     fn from_loaded(loaded: &crate::GpuLoadedSaveManifest) -> Self {
         let (day, residents) = slot_details(&loaded.save);
-        let (seed, tick) = (loaded.save.deterministic_seed, loaded.save.world.tick.raw());
-        Self { seed, tick, digest: loaded.digest.clone(), day, residents }
+        Self {
+            seed: loaded.save.deterministic_seed,
+            tick: loaded.save.world.tick.raw(),
+            digest: loaded.digest.clone(),
+            day,
+            residents,
+        }
     }
-
     fn into_slot(self, path: &Path, managed: bool, name: String) -> Slot {
         let target = selected_save(path, &name, self.seed, self.tick, self.day, self.residents.len(), self.digest);
         Slot { name, target, managed, day: self.day, residents: self.residents, plate: None }
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone)]
 pub(crate) struct VerifiedEntry {
     launcher_seed: Option<u64>,
     proof: crate::GpuVerifiedManifestProof,
     summary: VerifiedSummary,
 }
-
-#[cfg(feature = "gpu-runtime")]
 impl VerifiedEntry {
     pub(crate) fn take_from_resume(resume: &mut crate::production_voxel_frontend::VerifiedResume) -> Option<Self> {
         let proof = resume.proof.take()?;
         let summary = VerifiedSummary::from_loaded(&resume.loaded);
         Some(Self { launcher_seed: Some(summary.seed), proof, summary })
     }
-
     pub(crate) fn install(self, app: &mut App) {
-        // Seed only the cache. The first scan still ranks all paths and must
-        // revalidate this proof and launcher seed before offering Continue.
         app.world_mut().resource_mut::<Shelf>().verified.upsert(self);
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Default)]
 struct VerifiedSaves {
     entries: Vec<VerifiedEntry>,
-    #[cfg(test)]
-    fast_hits: usize,
-    #[cfg(test)]
-    cold_verifications: usize,
 }
 
-#[cfg(feature = "gpu-runtime")]
 impl VerifiedSaves {
     fn card(
         &mut self,
@@ -131,24 +124,16 @@ impl VerifiedSaves {
             let entry = self.entries.remove(index);
             let summary = entry.summary.clone();
             self.entries.push(entry);
-            #[cfg(test)]
-            {
-                self.fast_hits += 1;
-            }
             return Some(summary.into_slot(path, managed, name));
-        }
-        #[cfg(test)]
-        {
-            self.cold_verifications += 1;
         }
         let Ok((_, loaded, proof)) = crate::GpuDurableSaveManifest::open_verified_with_proof(path, resolved_assets)
         else {
             self.evict(path);
             return None;
         };
-        if launcher_seed.is_some_and(|seed| {
-            crate::ProductionVoxelLaunchConfig::validate_island_checkpoint(seed, &loaded.save).is_err()
-        }) {
+        if launcher_seed
+            .is_some_and(|seed| crate::VoxelLaunchConfig::validate_island_checkpoint(seed, &loaded.save).is_err())
+        {
             self.evict(path);
             return None;
         }
@@ -160,17 +145,14 @@ impl VerifiedSaves {
         }
         Some(summary.into_slot(path, managed, name))
     }
-
     fn find_revalidated(&self, path: &Path, assets: &Path) -> Option<usize> {
-        let canonical_save = fs::canonicalize(path).ok()?;
-        let canonical_assets = fs::canonicalize(assets).ok()?;
+        let (canonical_save, canonical_assets) = (fs::canonicalize(path).ok()?, fs::canonicalize(assets).ok()?);
         let index = self
             .entries
             .iter()
             .position(|e| e.proof.save_path() == canonical_save && e.proof.asset_root() == canonical_assets)?;
         self.entries[index].proof.revalidate(path, assets).then_some(index)
     }
-
     fn upsert(&mut self, entry: VerifiedEntry) {
         self.entries.retain(|existing| existing.proof.save_path() != entry.proof.save_path());
         self.entries.push(entry);
@@ -178,7 +160,6 @@ impl VerifiedSaves {
             self.entries.remove(0);
         }
     }
-
     fn evict(&mut self, path: &Path) {
         self.entries.retain(|entry| !same_path_identity(entry.proof.save_path(), path));
     }
@@ -186,12 +167,9 @@ impl VerifiedSaves {
 
 struct ScanResult {
     catalog: Catalog,
-    #[cfg(feature = "gpu-runtime")]
     verified: VerifiedSaves,
 }
-
 enum ShelfChange {
-    #[cfg(feature = "gpu-runtime")]
     Created(SelectedSave),
     Retired(PathBuf),
 }
@@ -209,11 +187,6 @@ fn slot_name(path: &Path, managed: bool, current: bool) -> String {
     }
     "Current Island".to_owned()
 }
-impl Slot {
-    fn description(&self) -> String {
-        format!("{} · Day {} · {} living Hearthlings", self.name, self.day, self.residents.len())
-    }
-}
 
 #[derive(Resource)]
 pub(super) struct Shelf {
@@ -225,14 +198,10 @@ pub(super) struct Shelf {
     screen: Screen,
     dirty: bool,
     catalog: Catalog,
-    // The launcher already chose a profile and seed (including explicit --resume-seed).
-    // Loading a numbered World replaces both UX save paths, but not this choice.
     launcher: Option<(PathBuf, u64)>,
-    #[cfg(feature = "gpu-runtime")]
     verified: VerifiedSaves,
     scan: Option<Task<ScanResult>>,
     continue_pending: bool,
-    #[cfg(feature = "gpu-runtime")]
     last_completed: Option<(PathBuf, alife_core::Tick)>,
     cameo: Option<Handle<Image>>,
     operation: Option<Task<Result<ShelfChange, String>>>,
@@ -241,15 +210,11 @@ pub(super) struct Shelf {
     pub(super) edit_seed: bool,
     population: u16,
     founder: usize,
-    #[cfg(feature = "gpu-runtime")]
     breeds: Vec<crate::founder_promotion::BreedChoice>,
-    #[cfg(not(feature = "gpu-runtime"))]
-    breeds: Vec<(String, PathBuf)>,
+
     ageless: bool,
     keys: MessageCursor<KeyboardInput>,
     last_error: Option<String>,
-    #[cfg(all(test, feature = "gpu-runtime"))]
-    scans_started: usize,
 }
 
 impl Default for Shelf {
@@ -264,11 +229,9 @@ impl Default for Shelf {
             dirty: true,
             catalog: Catalog::default(),
             launcher: None,
-            #[cfg(feature = "gpu-runtime")]
             verified: VerifiedSaves::default(),
             scan: None,
             continue_pending: false,
-            #[cfg(feature = "gpu-runtime")]
             last_completed: None,
             cameo: None,
             operation: None,
@@ -281,8 +244,6 @@ impl Default for Shelf {
             ageless: false,
             keys: MessageCursor::default(),
             last_error: None,
-            #[cfg(all(test, feature = "gpu-runtime"))]
-            scans_started: 0,
         }
     }
 }
@@ -298,12 +259,20 @@ fn stamp() -> u64 {
 fn random_seed() -> String {
     (1 + stamp() % 999_999_999_999).to_string()
 }
-pub(super) fn directory(ux: &Fvr05ProductionUxStateResource) -> PathBuf {
+pub(super) fn directory(ux: &PlayState) -> PathBuf {
     ux.ui_settings_path.with_file_name("world-slots")
 }
-
 fn slot_dir(root: &Path, index: usize) -> PathBuf {
     root.join(format!("world-{}", index + 1))
+}
+fn slot_path(root: &Path, index: usize) -> PathBuf {
+    slot_dir(root, index).join("sanctuary.json")
+}
+fn is_world_screen(s: Screen) -> bool {
+    matches!(s, Screen::Worlds | Screen::Main | Screen::NewWorld | Screen::Recovery)
+}
+fn is_shelf_screen(s: Screen) -> bool {
+    matches!(s, Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete)
 }
 
 fn is_reparse_or_symlink(md: &fs::Metadata) -> bool {
@@ -316,29 +285,17 @@ fn is_reparse_or_symlink(md: &fs::Metadata) -> bool {
     }
     md.file_type().is_symlink()
 }
-
 fn is_plain_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|md| !is_reparse_or_symlink(&md) && md.is_dir())
 }
 
-/// The startup picker and in-game shelf share the same managed directories.
-/// The caller still has to verify the final file and its generation.
 pub(crate) fn recovery_world_paths(root: &Path) -> Vec<(usize, PathBuf)> {
-    let mut paths = Vec::new();
-    if is_plain_directory(root) {
-        for i in 0..SLOT_COUNT {
-            let folder = slot_dir(root, i);
-            if is_plain_directory(&folder) {
-                paths.push((i + 1, folder.join("sanctuary.json")));
-            }
-        }
+    if !is_plain_directory(root) {
+        return Vec::new();
     }
-    paths
-}
-
-#[cfg(all(test, feature = "gpu-runtime"))]
-fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous: Option<(PathBuf, bool)>) -> Catalog {
-    catalog_with_verified(root, current, assets, screen, previous, None, &mut VerifiedSaves::default())
+    (0..SLOT_COUNT)
+        .filter_map(|i| is_plain_directory(&slot_dir(root, i)).then(|| (i + 1, slot_path(root, i))))
+        .collect()
 }
 
 fn catalog_with_verified(
@@ -348,13 +305,12 @@ fn catalog_with_verified(
     screen: Screen,
     previous: Option<(PathBuf, bool)>,
     launcher: Option<&(PathBuf, u64)>,
-    #[cfg(feature = "gpu-runtime")] verified: &mut VerifiedSaves,
+    verified: &mut VerifiedSaves,
 ) -> Catalog {
     let main = screen == Screen::Main;
     let mut paths: Vec<_> = recovery_world_paths(root).into_iter().map(|(_, path)| (path, true)).collect();
     let launcher = launcher.filter(|(path, _)| path.parent() == root.parent());
-    // A linked or missing slot must not come back as an unmanaged Island.
-    if !(0..SLOT_COUNT).any(|i| same_path_identity(&slot_dir(root, i).join("sanctuary.json"), current)) {
+    if !(0..SLOT_COUNT).any(|i| same_path_identity(&slot_path(root, i), current)) {
         paths.push((current.to_path_buf(), false));
     } else if let Some((path, _)) = launcher {
         let profile = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -362,8 +318,6 @@ fn catalog_with_verified(
             paths.push((path.clone(), false));
         }
     }
-    // Rank the current Island even with a full shelf. A file we cannot stat
-    // has unknown recency, so require an explicit choice instead of skipping it.
     let mut candidates: Vec<_> = paths
         .into_iter()
         .filter_map(|(path, managed)| {
@@ -380,8 +334,6 @@ fn catalog_with_verified(
         active_unavailable: !candidates.iter().any(|(path, _, _)| same_path_identity(path, current)),
         ..default()
     };
-    // A previously offered save can disappear between opening Main and
-    // pressing Continue. Its absence is different from an unused slot.
     if let Some((path, managed)) =
         previous.filter(|(path, _)| !candidates.iter().any(|(p, _, _)| same_path_identity(p, path)))
     {
@@ -391,8 +343,6 @@ fn catalog_with_verified(
             return result;
         }
     }
-    // Rank first, then verify just that file for Continue. Older saves
-    // require an explicit choice from the shelf.
     for (path, managed, modified) in candidates.into_iter().take(if main { 1 } else { SLOT_COUNT + 1 }) {
         let is_current = same_path_identity(&path, current);
         let name = slot_name(&path, managed, is_current);
@@ -400,13 +350,8 @@ fn catalog_with_verified(
         let slot = if main && modified.is_none() {
             None
         } else {
-            #[cfg(feature = "gpu-runtime")]
             {
                 verified.card(&path, managed, assets, name.clone(), launcher_seed)
-            }
-            #[cfg(not(feature = "gpu-runtime"))]
-            {
-                card(&path, managed, name.clone(), launcher_seed)
             }
         };
         if let Some(slot) = slot {
@@ -427,7 +372,6 @@ fn catalog_with_verified(
     result
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn ensure_regular_save_pointer(path: &Path) -> Result<(), crate::GpuRuntimeError> {
     let md = fs::symlink_metadata(path)?;
     if is_reparse_or_symlink(&md) || !md.is_file() {
@@ -438,25 +382,20 @@ fn ensure_regular_save_pointer(path: &Path) -> Result<(), crate::GpuRuntimeError
     Ok(())
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn verified_manifest(path: &Path, assets: &Path) -> Result<crate::GpuLoadedSaveManifest, crate::GpuRuntimeError> {
     ensure_regular_save_pointer(path)?;
     let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets)?;
-    // Generation pointers validate their journal on open. Direct saves
-    // still need their separate journal checked before offering a card.
     manifest.published_journal_len(&loaded)?;
     Ok(loaded)
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) enum OpeningSave {
     Verified,
     Damaged,
     Unreadable(std::io::Error),
 }
 
-#[cfg(feature = "gpu-runtime")]
-pub(super) fn recheck_opening(ux: &Fvr05ProductionUxStateResource) -> Task<OpeningSave> {
+pub(super) fn recheck_opening(ux: &PlayState) -> Task<OpeningSave> {
     let path = PathBuf::from(&ux.settings.runtime_save_path);
     let assets = crate::resolve_save_asset_root(&path, ux.fallback_asset_root());
     IoTaskPool::get().spawn(async move {
@@ -479,7 +418,7 @@ fn selected_save(
     tick: u64,
     day: u64,
     residents: usize,
-    #[cfg(feature = "gpu-runtime")] digest: crate::GpuSaveManifestDigest,
+    digest: crate::GpuSaveManifestDigest,
 ) -> SelectedSave {
     let noun = if residents == 1 { "creature" } else { "creatures" };
     SelectedSave {
@@ -487,7 +426,6 @@ fn selected_save(
         prompt: format!(
             "Load {name}?\nDay {day} · {residents} {noun}\nSeed {seed}\nTick {tick}\nUnsaved changes will be lost."
         ),
-        #[cfg(feature = "gpu-runtime")]
         digest,
     }
 }
@@ -501,97 +439,67 @@ fn slot_details(save: &PortableSaveFile) -> (u64, Vec<(alife_core::OrganismId, S
         .iter()
         .filter(|r| r.lifecycle().is_alive())
         .map(|r| {
-            let lbl = save
-                .world
-                .objects
-                .iter()
-                .find(|o| o.id == r.world_entity_id())
-                .map_or("Hearthling", |o| o.label.as_str());
-            (r.organism_id(), lbl.to_string())
+            (
+                r.organism_id(),
+                save.world
+                    .objects
+                    .iter()
+                    .find(|o| o.id == r.world_entity_id())
+                    .map_or("Hearthling", |o| o.label.as_str())
+                    .to_string(),
+            )
         })
         .collect();
     (save.world.island_climate.map_or(1, |c| c.day), residents)
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<SelectedSave, String> {
-    let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
-    let save = VerifiedSummary::from_loaded(&loaded);
+    let save = VerifiedSummary::from_loaded(&verified_manifest(path, assets).map_err(|e| e.to_string())?);
     let name = slot_name(path, managed, true);
     Ok(selected_save(path, &name, save.seed, save.tick, save.day, save.residents.len(), save.digest))
 }
 
-#[cfg(not(feature = "gpu-runtime"))]
-fn card(path: &Path, managed: bool, name: String, launcher_seed: Option<u64>) -> Option<Slot> {
-    let md = fs::symlink_metadata(path).ok()?;
-    if is_reparse_or_symlink(&md) || !md.is_file() {
-        return None;
-    }
-    let save = PortableSaveFile::from_json_file(path).ok()?;
-    if let Some(seed) = launcher_seed {
-        crate::ProductionVoxelLaunchConfig::validate_island_checkpoint(seed, &save).ok()?;
-    }
-    let (day, residents) = slot_details(&save);
-    let target = selected_save(path, &name, save.deterministic_seed, save.world.tick.raw(), day, residents.len());
-    Some(Slot { name, target, managed, day, residents, plate: None })
-}
-
 fn request_scan(shelf: &mut Shelf, world: &World, screen: Screen) {
-    let ux = world.resource::<Fvr05ProductionUxStateResource>();
+    let ux = world.resource::<PlayState>();
     let (root, current, source) =
         (directory(ux), PathBuf::from(&ux.settings.runtime_save_path), ux.source_save_path.clone());
     if shelf.launcher.is_none() {
-        let seed = ux.save_metadata.deterministic_seed;
+        let seed = ux.deterministic_seed;
         let id = format!("phase3-new-game-{seed}");
-        if seed != 0
-            && ux.save_metadata.save_id == id
-            && source == current
-            && source == root.with_file_name(format!("{id}.json"))
-        {
+        if seed != 0 && ux.save_id == id && source == current && source == root.with_file_name(format!("{id}.json")) {
             shelf.launcher = Some((source.clone(), seed));
         }
     }
-    let launcher = shelf.launcher.clone();
-    let assets = ux.fallback_asset_root().to_path_buf();
-    let previous = world.resource::<MenuState>().offered_save.clone();
-    #[cfg(feature = "gpu-runtime")]
+    let (launcher, assets, previous) = (
+        shelf.launcher.clone(),
+        ux.fallback_asset_root().to_path_buf(),
+        world.resource::<MenuState>().offered_save.clone(),
+    );
     let mut verified = shelf.verified.clone();
     if shelf.screen != Screen::Main || screen != Screen::Main {
         shelf.catalog = Catalog::default();
     }
-    shelf.dirty = true;
-    #[cfg(all(test, feature = "gpu-runtime"))]
-    {
-        shelf.scans_started += 1;
-    }
-    // Only the caller requesting Continue can authorize this particular scan.
-    shelf.continue_pending = false;
+    (shelf.dirty, shelf.continue_pending) = (true, false);
     shelf.scan = Some(IoTaskPool::get().spawn(async move {
         let current = if matches!(fs::symlink_metadata(&current), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             source
         } else {
             current
         };
-        let catalog = catalog_with_verified(
-            &root,
-            &current,
-            &assets,
-            screen,
-            previous,
-            launcher.as_ref(),
-            #[cfg(feature = "gpu-runtime")]
-            &mut verified,
-        );
-        ScanResult {
-            catalog,
-            #[cfg(feature = "gpu-runtime")]
-            verified,
-        }
+        let catalog =
+            catalog_with_verified(&root, &current, &assets, screen, previous, launcher.as_ref(), &mut verified);
+        ScanResult { catalog, verified }
     }));
 }
 
 #[derive(Component)]
 pub(super) struct SettingSelected(pub(super) bool);
+#[derive(Component)]
+struct ShelfViewport;
+#[derive(Component)]
+struct ShelfFooter;
+#[derive(Component)]
+struct WorldCard;
 
 struct Controls<'a> {
     screen: Screen,
@@ -600,21 +508,14 @@ struct Controls<'a> {
 type ChildrenSpawner<'a> = RelatedSpawner<'a, ChildOf>;
 
 fn row() -> Node {
-    Node { align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }
+    ui_kit::row(10., AlignItems::Center, JustifyContent::Default)
 }
 fn group() -> AccessibilityNode {
     AccessibilityNode(accesskit::Node::new(Role::Group))
 }
 fn column() -> Node {
-    Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(9.0), flex_shrink: 0., ..default() }
+    Node { flex_shrink: 0., ..ui_kit::column(9.) }
 }
-
-#[derive(Component)]
-struct ShelfViewport;
-#[derive(Component)]
-struct ShelfFooter;
-#[derive(Component)]
-struct WorldCard;
 
 impl Controls<'_> {
     fn button(
@@ -627,14 +528,16 @@ impl Controls<'_> {
     ) {
         let index = self.rows.len();
         self.rows.push((action, label));
-        let mut node = button_node();
-        node.width = Val::Auto;
-        node.min_width = Val::Px(58.0);
-        node.flex_shrink = 1.0;
-        node.flex_grow = 1.0;
-        node.height = Val::Auto;
-        node.min_height = Val::Px(36.0);
-        node.padding = UiRect::axes(Val::Px(6.0), Val::Px(4.0));
+        let node = Node {
+            width: Val::Auto,
+            min_width: px(58),
+            flex_shrink: 1.0,
+            flex_grow: 1.0,
+            height: Val::Auto,
+            min_height: px(36),
+            padding: UiRect::axes(px(6), px(4)),
+            ..button_node()
+        };
         parent
             .spawn((
                 MenuButton { screen: self.screen, action, index },
@@ -652,12 +555,9 @@ impl Controls<'_> {
     }
 }
 
-// Queued can become Complete between two menu inputs. Observe the actual
-// accepted request after UX dispatch, including repeat writes at one tick.
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn observe_queued_save(world: &mut World) {
-    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|owner| {
-        matches!(owner.runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Queued { .. })
+    if world.get_non_send::<BrainRuntime>().is_some_and(|o| {
+        matches!(o.runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Queued { .. })
     }) {
         if let Some(mut shelf) = world.get_resource_mut::<Shelf>() {
             shelf.last_completed = None;
@@ -665,23 +565,16 @@ pub(super) fn observe_queued_save(world: &mut World) {
     }
 }
 
-// Play enters the world already in memory. The launcher's first checkpoint
-// can make Continue available even before the player has met a resident.
 fn play_hint(world: &World) -> String {
     let fallback = || main_hint(Action::Play).unwrap().to_owned();
-    let Some(frame) = world.get_resource::<LiveBrainPresentationFrameResource>() else {
+    let Some(frame) = world.get_resource::<PresentationFrames>() else {
         return fallback();
     };
     if frame.current.authoritative_world_tick.raw() != 0 {
         return island::atmosphere::world_climate(world)
-            .map_or_else(|| "Resume this island".to_owned(), |climate| format!("Resume day {}", climate.day));
+            .map_or_else(|| "Resume this island".to_owned(), |c| format!("Resume day {}", c.day));
     }
-    let residents = frame
-        .current
-        .organisms()
-        .filter(|row| status_hud::valid_row(row.world_entity_id, row.organism_id, row))
-        .count();
-    match residents {
+    match frame.current.organisms().filter(|r| status_hud::valid_row(r.world_entity_id, r.organism_id, r)).count() {
         0 => fallback(),
         1 => "Meet 1 creature".to_owned(),
         n => format!("Meet {n} creatures"),
@@ -689,19 +582,15 @@ fn play_hint(world: &World) -> String {
 }
 
 fn main_heading(world: &mut World, shelf: &Shelf) {
-    let ux = world.resource::<Fvr05ProductionUxStateResource>();
-    let current = Path::new(&ux.settings.runtime_save_path);
-    let root = directory(ux);
+    let ux = world.resource::<PlayState>();
+    let (current, root) = (Path::new(&ux.settings.runtime_save_path), directory(ux));
     let heading = if let Some(name) = shelf.catalog.unavailable.first() {
         format!("{name} save unavailable.\nChoose a save in Worlds.")
-    } else if let Some(i) =
-        (0..SLOT_COUNT).find(|&i| same_path_identity(&slot_dir(&root, i).join("sanctuary.json"), current))
-    {
+    } else if let Some(i) = (0..SLOT_COUNT).find(|&i| same_path_identity(&slot_path(&root, i), current)) {
         format!("Sanctuary · World {}", i + 1)
     } else {
         "Sanctuary".to_owned()
     };
-    // Continue rechecks recency on click. Only name a numbered world after verification.
     let hint = if shelf.scan.is_some() {
         "Checking saves…".to_owned()
     } else if !shelf.catalog.unavailable.is_empty() {
@@ -724,8 +613,8 @@ fn main_heading(world: &mut World, shelf: &Shelf) {
     };
     set_save_heading(world, Screen::Main, &heading);
     for (marker, mut text) in world.query::<(&MainHint, &mut Text)>().iter_mut(world) {
-        if let Some(next) = description(marker.0).filter(|next| text.0 != *next) {
-            text.0 = next.to_owned();
+        if let Some(next) = description(marker.0) {
+            set_text_if_changed(&mut text, next);
         }
     }
     for (button, mut node) in world.query::<(&MenuButton, &mut AccessibilityNode)>().iter_mut(world) {
@@ -738,14 +627,9 @@ fn main_heading(world: &mut World, shelf: &Shelf) {
 }
 
 pub(super) fn prepare_for_input(world: &mut World) {
-    // A press or navigation chord belongs to the rows the player saw. Keep
-    // resize and save invalidation here, but insert new cards after input.
-    let cards = matches!(world.resource::<MenuState>().screen, Screen::Worlds | Screen::NewWorld);
-    refresh(world, !cards);
+    refresh(world, !matches!(world.resource::<MenuState>().screen, Screen::Worlds | Screen::NewWorld));
 }
-
 pub(super) fn prepare(world: &mut World) {
-    // Resolve Continue only in the pass followed by input and dispatch.
     let poll_scan = !world.resource::<Shelf>().continue_pending;
     refresh(world, poll_scan);
 }
@@ -754,22 +638,19 @@ fn refresh(world: &mut World, poll_scan: bool) {
     let screen = world.resource::<MenuState>().screen;
     world.resource_scope(|world, mut shelf: Mut<Shelf>| {
         let entering = shelf.screen != screen;
-        let current_err = world.resource::<Fvr05ProductionUxStateResource>().last_error.clone();
+        let current_err = world.resource::<PlayState>().last_error.clone();
         let new_error = current_err != shelf.last_error;
         if new_error {
             shelf.last_error = current_err;
-            if matches!(screen, Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete) {
+            if is_shelf_screen(screen) {
                 shelf.dirty = true;
             }
         }
-        #[cfg(feature = "gpu-runtime")]
         let saved = {
-            // Menu input runs before the UX status observer. Consult the owner
-            // directly so a completed write can supersede an in-flight scan.
             let status = world
-                .get_non_send::<ProductionGpuBrainRuntimeResource>()
-                .map(|owner| owner.runtime.manual_checkpoint_status())
-                .or_else(|| world.resource::<Fvr05ProductionUxStateResource>().last_manual_checkpoint_status.as_ref());
+                .get_non_send::<BrainRuntime>()
+                .map(|o| o.runtime.manual_checkpoint_status())
+                .or_else(|| world.resource::<PlayState>().last_manual_checkpoint_status.as_ref());
             if let Some(crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick }) = status {
                 let changed =
                     shelf.last_completed.as_ref().is_none_or(|(p, t)| p != destination || t != checkpoint_tick);
@@ -782,19 +663,15 @@ fn refresh(world: &mut World, poll_scan: bool) {
                 false
             }
         };
-        #[cfg(not(feature = "gpu-runtime"))]
-        let saved = false;
+
         if saved {
             world.resource_mut::<MenuState>().offered_save = None;
         }
-        if (entering || saved) && matches!(screen, Screen::Worlds | Screen::Main | Screen::NewWorld | Screen::Recovery)
-        {
+        if (entering || saved) && is_world_screen(screen) {
             request_scan(&mut shelf, world, screen);
         } else if entering {
-            shelf.scan = None;
-            shelf.continue_pending = false;
+            (shelf.scan, shelf.continue_pending) = (None, false);
         }
-        #[cfg(feature = "gpu-runtime")]
         if entering && screen == Screen::NewWorld {
             let root = breeds_directory(world.resource());
             shelf.breeds = crate::founder_promotion::choices(&root);
@@ -804,28 +681,20 @@ fn refresh(world: &mut World, poll_scan: bool) {
         let scanned = scan.is_some();
         if let Some(scan) = scan {
             let catalog = scan.catalog;
-            #[cfg(feature = "gpu-runtime")]
             {
                 shelf.verified = scan.verified;
-            }
-            // A sharing violation can hide a healthy save. Main only checks
-            // the newest slot, so Back alone cannot clear this uncertainty.
-            #[cfg(feature = "gpu-runtime")]
-            if catalog.active_unavailable {
-                if let Some(opening) = &mut world.resource_mut::<MenuState>().opening_world {
-                    opening.recheck_save = true;
+                if catalog.active_unavailable {
+                    if let Some(opening) = &mut world.resource_mut::<MenuState>().opening_world {
+                        opening.recheck_save = true;
+                    }
                 }
             }
             if screen == Screen::Main {
                 world.resource_mut::<MenuState>().offered_save = catalog.newest.clone();
             }
-            shelf.scan = None;
-            shelf.catalog = catalog;
-            shelf.dirty = true;
+            (shelf.scan, shelf.catalog, shelf.dirty) = (None, catalog, true);
         }
-        // Rebuild before reading presses or access requests. A previous frame's
-        // entity must never activate a card that moved under it during resize.
-        let layout = matches!(screen, Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete).then(|| {
+        let layout = is_shelf_screen(screen).then(|| {
             let size = ui_layout_size(world);
             let window = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().map(Window::size);
             (menu_layout(world, size), window)
@@ -836,26 +705,23 @@ fn refresh(world: &mut World, poll_scan: bool) {
         }
         shelf.layout = layout;
         if entering || scanned || new_error || saved {
-            shelf.scroll_y = 0.;
-            shelf.last_focus = Some(world.resource::<MenuState>().selected);
+            (shelf.scroll_y, shelf.last_focus) = (0., Some(world.resource::<MenuState>().selected));
         } else if resized {
             shelf.last_focus = None;
         }
-        shelf.screen = screen;
-        shelf.dirty = false;
+        (shelf.screen, shelf.dirty) = (screen, false);
         if let Some(root) = shelf.root.take() {
             world.despawn(root);
         }
 
-        if screen == Screen::Main {
-            main_heading(world, &shelf);
-        } else if screen == Screen::ConfirmLoad {
-            let prompt = world.resource::<MenuState>().slot_to_load.as_ref().map(|target| target.prompt.clone());
-            set_save_heading(world, screen, prompt.as_deref().unwrap_or(LOAD_WARNING));
-        } else if screen == Screen::Recovery {
-            if shelf.scan.is_some() {
-                set_save_heading(world, screen, RECOVERY_NOTICE);
-            } else {
+        match screen {
+            Screen::Main => main_heading(world, &shelf),
+            Screen::ConfirmLoad => {
+                let prompt = world.resource::<MenuState>().slot_to_load.as_ref().map(|t| t.prompt.clone());
+                set_save_heading(world, screen, prompt.as_deref().unwrap_or(LOAD_WARNING));
+            }
+            Screen::Recovery if shelf.scan.is_some() => set_save_heading(world, screen, RECOVERY_NOTICE),
+            Screen::Recovery => {
                 let mut text = if shelf.catalog.slots.is_empty() {
                     "No verified saves".to_owned()
                 } else {
@@ -868,30 +734,21 @@ fn refresh(world: &mut World, poll_scan: bool) {
                 text.push_str("\n\nReopen the game to load a saved world.");
                 set_save_heading(world, screen, &text);
             }
+            _ => {}
         }
 
         let mut rows = Vec::new();
         if let Some((layout, _)) = &shelf.layout {
             let safe = layout.size * (layout.safe_pct * 0.01);
-            let runtime_save_path =
-                world.resource::<Fvr05ProductionUxStateResource>().settings.runtime_save_path.clone();
+            let runtime_save_path = world.resource::<PlayState>().settings.runtime_save_path.clone();
             let plates: Vec<_> = if matches!(screen, Screen::Worlds | Screen::NewWorld) {
-                let mut images = world.resource_mut::<Assets<Image>>();
                 if shelf.cameo.is_none() {
-                    shelf.cameo = Some(
-                        images.add(
-                            Image::from_buffer(
-                                include_bytes!("../../../../../assets/ui/kinship/cameo.png"),
-                                bevy::image::ImageType::Extension("png"),
-                                bevy::image::CompressedImageFormats::NONE,
-                                true,
-                                bevy::image::ImageSampler::linear(),
-                                RenderAssetUsages::RENDER_WORLD,
-                            )
-                            .expect("embedded Hearthling cameo"),
-                        ),
-                    );
+                    shelf.cameo = Some(care_dock::decode_png(
+                        world,
+                        include_bytes!("../../../../../assets/ui/kinship/cameo.png"),
+                    ));
                 }
+                let mut images = world.resource_mut::<Assets<Image>>();
                 shelf
                     .catalog
                     .slots
@@ -905,15 +762,13 @@ fn refresh(world: &mut World, poll_scan: bool) {
             } else {
                 Vec::new()
             };
-
             let title = match screen {
                 Screen::NewWorld => "New Sanctuary",
                 Screen::ConfirmDelete => "Delete World",
                 _ => "Worlds",
             };
             let compact = safe.y < 500. || safe.x < 700.;
-            let padding = if compact { 6. } else { 16. };
-            let gap = if compact { 6. } else { 12. };
+            let (padding, gap) = if compact { (6., 6.) } else { (16., 12.) };
             let width = safe.x.floor().min(match screen {
                 Screen::NewWorld if shelf.catalog.slots.len() > 4 => 1100.,
                 Screen::NewWorld => 874.,
@@ -922,27 +777,16 @@ fn refresh(world: &mut World, poll_scan: bool) {
             });
             let inner = width - 2. * (padding + 2.);
             let panel = Node {
-                width: Val::Px(width),
-                max_height: Val::Px(safe.y.floor()),
-                padding: UiRect::all(Val::Px(padding)),
-                row_gap: Val::Px(gap),
+                width: px(width),
+                max_height: px(safe.y.floor()),
+                padding: UiRect::all(px(padding)),
+                row_gap: px(gap),
                 ..panel_node()
             };
 
+            let (panel_ov, ov_bg, ov_z) = ui_kit::overlay(Color::srgba_u8(46, 35, 26, 95), 101);
             let root = world
-                .spawn((
-                    MenuRoot(screen),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Percent(100.0),
-                        height: Val::Percent(100.0),
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba_u8(46, 35, 26, 95)),
-                    GlobalZIndex(101),
-                ))
+                .spawn((MenuRoot(screen), panel_ov, ov_bg, ov_z))
                 .with_children(|root| {
                     root.spawn((
                         MenuPanel(screen),
@@ -962,28 +806,21 @@ fn refresh(world: &mut World, poll_scan: bool) {
                             .spawn((
                                 ShelfViewport,
                                 ScrollPosition(Vec2::new(0., shelf.scroll_y)),
-                                Node {
-                                    min_height: Val::Px(0.),
-                                    flex_direction: FlexDirection::Column,
-                                    overflow: Overflow::scroll_y(),
-                                    ..default()
-                                },
+                                Node { min_height: px(0), overflow: Overflow::scroll_y(), ..ui_kit::column(0.) },
                                 group(),
                             ))
                             .with_children(|view| {
-                                view.spawn((Node { width: Val::Px(inner), ..column() }, group())).with_children(
-                                    |body| {
-                                        mount_body(
-                                            body,
-                                            &mut controls,
-                                            &shelf,
-                                            &runtime_save_path,
-                                            &plates,
-                                            inner,
-                                            compact,
-                                        );
-                                    },
-                                );
+                                view.spawn((Node { width: px(inner), ..column() }, group())).with_children(|body| {
+                                    mount_body(
+                                        body,
+                                        &mut controls,
+                                        &shelf,
+                                        &runtime_save_path,
+                                        &plates,
+                                        inner,
+                                        compact,
+                                    );
+                                });
                             });
                         panel.spawn((ShelfFooter, Node { flex_shrink: 0., ..row() }, group())).with_children(
                             |footer| {
@@ -1006,10 +843,8 @@ fn refresh(world: &mut World, poll_scan: bool) {
         let warning =
             (entering || scanned || new_error) && (!shelf.catalog.unavailable.is_empty() || shelf.last_error.is_some());
         if displaced_slot || warning {
-            // Keep warnings visible. Repeated confirm must never choose a different save.
-            menu.selected = rows.iter().position(|(action, _)| *action == Action::Back).unwrap_or_default();
+            menu.selected = rows.iter().position(|(a, _)| *a == Action::Back).unwrap_or_default();
         } else if !rows.is_empty() {
-            // Cards can appear ahead of both the inline form and the footer.
             menu.selected = if !entering && old.is_some() {
                 rows.iter().position(|r| Some(r.0) == old).unwrap_or(rows.len() - 1)
             } else {
@@ -1031,43 +866,25 @@ fn founder_display_label(shelf: &Shelf) -> String {
         2 => "Certified · N2048 (Bramblekin)".into(),
         3 => "Built-in · N2048".into(),
         4 => "Built-in · N512".into(),
-        i => {
-            #[cfg(feature = "gpu-runtime")]
-            {
-                shelf.breeds.get(i - 5).map_or_else(
-                    || "Certified · N2048 (Rival Clans)".into(),
-                    |b| format!("Promoted {} · {}", b.name, b.badge),
-                )
-            }
-            #[cfg(not(feature = "gpu-runtime"))]
-            {
-                shelf
-                    .breeds
-                    .get(i - 5)
-                    .map_or_else(|| "Certified · N2048 (Rival Clans)".into(), |(n, _)| format!("Promoted {n}"))
-            }
-        }
+        i => shelf
+            .breeds
+            .get(i - 5)
+            .map_or_else(|| "Certified · N2048 (Rival Clans)".into(), |b| format!("Promoted {} · {}", b.name, b.badge)),
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn selected_founder(shelf: &Shelf) -> (crate::NewGameFounderSelection, alife_core::BrainScaleTier) {
+    use crate::NewGameFounderSelection as F;
+    use alife_core::BrainScaleTier::{Nano512, Standard2048};
     match shelf.founder {
-        0 => (crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048),
-        1 => (
-            crate::NewGameFounderSelection::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin),
-            alife_core::BrainScaleTier::Standard2048,
-        ),
-        2 => (
-            crate::NewGameFounderSelection::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Bramblekin),
-            alife_core::BrainScaleTier::Standard2048,
-        ),
-        3 => (crate::NewGameFounderSelection::BuiltinStandard2048, alife_core::BrainScaleTier::Standard2048),
-        4 => (crate::NewGameFounderSelection::BuiltinNano512, alife_core::BrainScaleTier::Nano512),
-        i => shelf.breeds.get(i - 5).map_or(
-            (crate::NewGameFounderSelection::CertifiedStandard2048, alife_core::BrainScaleTier::Standard2048),
-            |b| (crate::NewGameFounderSelection::DurableLearnedFounder { manifest_path: b.path.clone() }, b.tier),
-        ),
+        0 => (F::CertifiedStandard2048, Standard2048),
+        1 => (F::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Hearthkin), Standard2048),
+        2 => (F::CertifiedStandard2048Breed(alife_world::FoundingChemistryBreed::Bramblekin), Standard2048),
+        3 => (F::BuiltinStandard2048, Standard2048),
+        4 => (F::BuiltinNano512, Nano512),
+        i => shelf.breeds.get(i - 5).map_or((F::CertifiedStandard2048, Standard2048), |b| {
+            (F::DurableLearnedFounder { manifest_path: b.path.clone() }, b.tier)
+        }),
     }
 }
 
@@ -1091,7 +908,7 @@ fn mount_body(
         [unavailable.as_deref(), shelf.last_error.as_deref()].into_iter().flatten().filter(|m| !m.trim().is_empty())
     {
         body.spawn((
-            Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), ..paper::border(1.5, 6.0) },
+            Node { padding: UiRect::axes(px(10), px(6)), ..paper::border(1.5, 6.0) },
             BackgroundColor(paper::CORAL.with_alpha(0.18)),
             BorderColor::all(paper::CORAL),
             paper::label(Role::Alert, err),
@@ -1108,12 +925,12 @@ fn mount_body(
             body.spawn((if stacked { column() } else { Node { align_items: AlignItems::Start, ..row() } }, group()))
                 .with_children(|split| {
                     let width = if stacked { inner } else { grid };
-                    split.spawn((Node { width: Val::Px(width), ..column() }, group())).with_children(|w| {
+                    split.spawn((Node { width: px(width), ..column() }, group())).with_children(|w| {
                         w.spawn(paper::text("Worlds", if compact { 16. } else { 20. }));
                         mount_worlds(w, controls, shelf, runtime_save_path, plates, width, compact);
                     });
                     split
-                        .spawn((Node { width: Val::Px(if stacked { inner } else { form }), ..column() }, group()))
+                        .spawn((Node { width: px(if stacked { inner } else { form }), ..column() }, group()))
                         .with_children(|n| mount_new(n, controls, shelf));
                 });
         }
@@ -1171,32 +988,27 @@ fn mount_worlds(
     width: f32,
     compact: bool,
 ) {
-    // Six 22px cameos and five 5px gaps fit even the narrowest 188px card.
     let columns = ((width + 10.) / 198.).floor().clamp(1., 3.);
     let card_width = ((width + 10.) / columns - 10.).floor().min(250.);
     let photo_width = (card_width - 16.).min(if compact { 96. } else { 192. });
     panel
         .spawn((
-            Node { flex_wrap: FlexWrap::Wrap, row_gap: Val::Px(10.0), align_items: AlignItems::Stretch, ..row() },
+            Node { flex_wrap: FlexWrap::Wrap, row_gap: px(10), align_items: AlignItems::Stretch, ..row() },
             group(),
         ))
         .with_children(|grid| {
             for (idx, slot) in shelf.catalog.slots.iter().enumerate() {
-                let mut cl = group();
-                cl.set_label(slot.description());
                 grid.spawn((
                     WorldCard,
                     Node {
-                        width: Val::Px(card_width),
-                        padding: UiRect::all(Val::Px(if compact { 4. } else { 7. })),
+                        width: px(card_width),
+                        padding: UiRect::all(px(if compact { 4. } else { 7. })),
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(if compact { 3. } else { 6. }),
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(8.0)),
-                        ..default()
+                        row_gap: px(if compact { 3. } else { 6. }),
+                        ..paper::border(1.0, 8.0)
                     },
                     BackgroundColor(paper::WELL),
-                    cl,
+                    paper::label(Role::Group, slot.description()),
                     BorderColor::all(paper::STONE),
                 ))
                 .with_children(|card| {
@@ -1204,8 +1016,8 @@ fn mount_worlds(
                         card.spawn((
                             ImageNode::new(photo.clone()),
                             Node {
-                                width: Val::Px(photo_width),
-                                height: Val::Px(photo_width * 9. / 16.),
+                                width: px(photo_width),
+                                height: px(photo_width * 9. / 16.),
                                 align_self: AlignSelf::Center,
                                 ..default()
                             },
@@ -1215,34 +1027,29 @@ fn mount_worlds(
                         paper::text(format!("{}\nDay {} · {} Living", slot.name, slot.day, slot.residents.len()), 14.0),
                         TextLayout::justify(Justify::Center),
                     ));
-                    card.spawn((
-                        Node { column_gap: Val::Px(5.), justify_content: JustifyContent::Center, ..row() },
-                        group(),
-                    ))
-                    .with_children(|cameos| {
-                        let img = shelf.cameo.as_ref().expect("slot cameo is loaded");
-                        for (id, name) in slot.residents.iter().take(6) {
-                            let mut lbl = accesskit::Node::new(Role::Image);
-                            lbl.set_label(name.as_str());
-                            cameos
-                                .spawn((
-                                    Node {
-                                        width: Val::Px(22.0),
-                                        height: Val::Px(22.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border_radius: BorderRadius::all(Val::Percent(50.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(CAMEOS[id.raw() as usize % CAMEOS.len()]),
-                                    AccessibilityNode(lbl),
-                                ))
-                                .with_child((
-                                    ImageNode::new(img.clone()),
-                                    Node { width: Val::Px(20.0), height: Val::Px(20.0), ..default() },
-                                ));
-                        }
-                    });
+                    card.spawn((Node { column_gap: px(5), justify_content: JustifyContent::Center, ..row() }, group()))
+                        .with_children(|cameos| {
+                            let img = shelf.cameo.as_ref().expect("slot cameo is loaded");
+                            for (id, name) in slot.residents.iter().take(6) {
+                                cameos
+                                    .spawn((
+                                        Node {
+                                            width: px(22),
+                                            height: px(22),
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            border_radius: BorderRadius::all(percent(50)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(CAMEOS[id.raw() as usize % CAMEOS.len()]),
+                                        paper::label(Role::Image, name.as_str()),
+                                    ))
+                                    .with_child((
+                                        ImageNode::new(img.clone()),
+                                        Node { width: px(20), height: px(20), ..default() },
+                                    ));
+                            }
+                        });
                     card.spawn((Node { margin: UiRect::top(Val::Auto), ..row() }, group())).with_children(|btns| {
                         controls.button(btns, Action::Sanctuary(Control::Load(idx)), "Load", "Load", false);
                         if slot.managed && !same_path_identity(&slot.target.path, Path::new(runtime_save_path)) {
@@ -1264,8 +1071,6 @@ fn mount_worlds(
     }
 }
 
-// The footer stays outside the clip. Append its scroll commands only after
-// Bevy has measured the actual text, images and any recovery notices.
 fn scroll(world: &mut World, shelf: &mut Shelf, focused: bool, pending: Option<Action>) {
     let screen = shelf.screen;
     let Some((view, node, transform)) =
@@ -1274,9 +1079,7 @@ fn scroll(world: &mut World, shelf: &mut Shelf, focused: bool, pending: Option<A
         return;
     };
     let units = node.inverse_scale_factor();
-    let height = node.size().y * units;
-    let center = transform.translation.y;
-    let wide = node.size().x * units >= 420.;
+    let (height, center, wide) = (node.size().y * units, transform.translation.y, node.size().x * units >= 420.);
     if height <= 0. {
         return;
     }
@@ -1285,8 +1088,7 @@ fn scroll(world: &mut World, shelf: &mut Shelf, focused: bool, pending: Option<A
         shelf.scroll_y = 0.;
         return;
     }
-    let down = Action::Sanctuary(Control::ScrollDown);
-    let up = Action::Sanctuary(Control::ScrollUp);
+    let (up, down) = (Action::Sanctuary(Control::ScrollUp), Action::Sanctuary(Control::ScrollDown));
     if world.resource::<MenuState>().rows().last().is_none_or(|r| r.0 != down) {
         let footer = world.query_filtered::<Entity, With<ShelfFooter>>().single(world).unwrap();
         world.resource_scope(|world, mut menu: Mut<MenuState>| {
@@ -1298,33 +1100,16 @@ fn scroll(world: &mut World, shelf: &mut Shelf, focused: bool, pending: Option<A
         });
     }
     let window = world.query_filtered::<Entity, With<PrimaryWindow>>().iter(world).next();
-    let wheel = world.get_resource::<Messages<MouseWheel>>().map_or(0., |messages| {
-        shelf
-            .wheel
-            .read(messages)
-            .filter(|e| e.y.is_finite() && window.is_none_or(|w| w == e.window))
-            .map(|e| {
-                -e.y * match e.unit {
-                    MouseScrollUnit::Line => 42.,
-                    MouseScrollUnit::Pixel => units,
-                }
-            })
-            .sum::<f32>()
-    });
+    let wheel = -ui_kit::wheel_scroll_delta(world, &mut shelf.wheel, window, 42., units);
     let menu = world.resource::<MenuState>();
-    let selected = menu.selected;
-    let step = (height - 40.).max(12.);
+    let (selected, step) = (menu.selected, (height - 40.).max(12.));
     let mut offset = shelf.scroll_y.clamp(0., limit);
     if pending == Some(up) || pending == Some(down) {
         offset += if pending == Some(up) { -step } else { step };
     } else if focused && !menu.release_gate && !menu.busy() && pending.is_none() && wheel != 0. {
-        // Leave keyboard confirmation on a visible command, never a hidden save.
-        let index = menu.rows().len() - if wheel > 0. { 1 } else { 2 };
-        world.resource_mut::<MenuState>().selected = index;
+        world.resource_mut::<MenuState>().selected = menu.rows().len() - if wheel > 0. { 1 } else { 2 };
         offset += wheel;
     } else if shelf.last_focus != Some(selected) {
-        // Keep the identifying caption and thumbnail with the focused action
-        // whenever the whole card fits. Footer focus must not move the shelf.
         if let Some((button, parent)) = world
             .query::<(Entity, &MenuButton, &ChildOf)>()
             .iter(world)
@@ -1357,8 +1142,7 @@ fn update_seed(world: &mut World, shelf: &mut Shelf, before: Screen, focused: bo
             || selected != Some(Action::Sanctuary(Control::Seed))
             || menu.pending.is_some_and(|a| a != Action::Sanctuary(Control::Seed)))
     {
-        shelf.edit_seed = false;
-        shelf.dirty = true;
+        (shelf.edit_seed, shelf.dirty) = (false, true);
     }
     let editing = focused
         && before == Screen::NewWorld
@@ -1385,8 +1169,7 @@ fn update_seed(world: &mut World, shelf: &mut Shelf, before: Screen, focused: bo
         let cur = shelf.seed.parse::<u64>().unwrap_or(1);
         let next = if shortcuts.gp_up { cur.saturating_add(1) } else { cur.saturating_sub(1) }.to_string();
         if next != shelf.seed {
-            shelf.seed = next;
-            shelf.dirty = true;
+            (shelf.seed, shelf.dirty) = (next, true);
         }
     }
 }
@@ -1407,11 +1190,9 @@ pub(super) fn handle(
             shelf.delete = None;
         }
         if let Some(result) = shelf.operation.as_mut().and_then(|t| block_on(poll_once(t))) {
-            shelf.operation = None;
+            (shelf.operation, shelf.dirty) = (None, true);
             world.resource_mut::<MenuState>().sanctuary_busy = false;
-            shelf.dirty = true;
             match result {
-                #[cfg(feature = "gpu-runtime")]
                 Ok(ShelfChange::Created(target)) => {
                     world.resource_mut::<MenuState>().offered_save = None;
                     if screen == Screen::NewWorld {
@@ -1419,18 +1200,17 @@ pub(super) fn handle(
                     }
                 }
                 Ok(ShelfChange::Retired(path)) => {
-                    #[cfg(feature = "gpu-runtime")]
                     shelf.verified.evict(&path);
                     let mut menu = world.resource_mut::<MenuState>();
-                    if menu.offered_save.as_ref().is_some_and(|(offered, _)| same_path_identity(offered, &path)) {
+                    if menu.offered_save.as_ref().is_some_and(|(o, _)| same_path_identity(o, &path)) {
                         menu.offered_save = None;
                     }
                 }
-                Err(err) => world.resource_mut::<Fvr05ProductionUxStateResource>().last_error = Some(err),
+                Err(err) => world.resource_mut::<PlayState>().last_error = Some(err),
             }
-            let after_screen = world.resource::<MenuState>().screen;
-            if matches!(after_screen, Screen::Worlds | Screen::Main | Screen::NewWorld | Screen::Recovery) {
-                request_scan(&mut shelf, world, after_screen);
+            let after = world.resource::<MenuState>().screen;
+            if is_world_screen(after) {
+                request_scan(&mut shelf, world, after);
             } else {
                 shelf.scan = None;
             }
@@ -1447,8 +1227,6 @@ pub(super) fn handle(
             shelf.continue_pending = false;
         } else if pending == Some(Action::Continue) {
             if availability == LoadAvailability::Ready {
-                // A paused edit can be saved again at the same path and tick.
-                // Re-rank on demand, without waiting on filesystem I/O in Update.
                 request_scan(&mut shelf, world, screen);
                 shelf.continue_pending = true;
             } else {
@@ -1458,12 +1236,8 @@ pub(super) fn handle(
         if shelf.continue_pending && shelf.scan.is_none() {
             shelf.continue_pending = false;
             if !shelf.catalog.unavailable.is_empty() {
-                // No load request or implicit fallback. Leave save/retry errors
-                // intact and offer independently verified alternatives.
                 let mut state = world.resource_mut::<MenuState>();
-                state.screen = Screen::Worlds;
-                state.selected = 0;
-                state.release_gate = true;
+                (state.screen, state.selected, state.release_gate) = (Screen::Worlds, 0, true);
             } else if let Some(slot) = shelf.catalog.slots.first() {
                 select_load(world, slot.target.clone(), outcome, availability);
             } else {
@@ -1482,8 +1256,7 @@ pub(super) fn handle(
                     }
                 }
                 Control::Delete(i) => {
-                    let active =
-                        PathBuf::from(&world.resource::<Fvr05ProductionUxStateResource>().settings.runtime_save_path);
+                    let active = PathBuf::from(&world.resource::<PlayState>().settings.runtime_save_path);
                     if let Some(s) =
                         shelf.catalog.slots.get(i).filter(|s| s.managed && !same_path_identity(&s.target.path, &active))
                     {
@@ -1527,50 +1300,42 @@ fn remove(world: &mut World, shelf: &mut Shelf, path: PathBuf) {
     if shelf.operation.is_some() {
         return;
     }
-    let ux = world.resource::<Fvr05ProductionUxStateResource>();
-    let active = PathBuf::from(&ux.settings.runtime_save_path);
-    if same_path_identity(&path, &active) {
-        return;
-    }
-    let root = directory(ux);
+    let ux = world.resource::<PlayState>();
+    let (active, root) = (PathBuf::from(&ux.settings.runtime_save_path), directory(ux));
     let Some(folder) = path.parent().map(Path::to_path_buf) else { return };
-    if active.parent().is_some_and(|parent| same_path_identity(parent, &folder)) {
+    if same_path_identity(&path, &active) || active.parent().is_some_and(|p| same_path_identity(p, &folder)) {
         return;
     }
     shelf.operation = Some(IoTaskPool::get().spawn(async move {
-        if !is_plain_directory(&root)
-            || !is_plain_directory(&folder)
-            || !(0..SLOT_COUNT).any(|i| {
-                let expected = slot_dir(&root, i);
-                same_path_identity(&expected, &folder) && same_path_identity(&expected.join("sanctuary.json"), &path)
-            })
-        {
-            return Err("World slot changed".into());
-        }
+        alife_core::bail_if!(
+            !is_plain_directory(&root)
+                || !is_plain_directory(&folder)
+                || !(0..SLOT_COUNT).any(|i| {
+                    same_path_identity(&slot_dir(&root, i), &folder) && same_path_identity(&slot_path(&root, i), &path)
+                }),
+            "World slot changed".into()
+        );
         fs::rename(folder, root.join(format!("retired-{}", stamp()))).map_err(|e| e.to_string())?;
         Ok(ShelfChange::Retired(path))
     }));
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn create(world: &mut World, shelf: &mut Shelf) {
     if shelf.operation.is_some() {
         return;
     }
     let Ok(seed) = shelf.seed.parse::<u64>() else {
-        world.resource_mut::<Fvr05ProductionUxStateResource>().last_error = Some("Invalid seed".into());
+        world.resource_mut::<PlayState>().last_error = Some("Invalid seed".into());
         return;
     };
-    let ux = world.resource::<Fvr05ProductionUxStateResource>();
+    let ux = world.resource::<PlayState>();
     let (root, shared_asset_root, assets_path) =
         (directory(ux), ux.fallback_asset_root().to_path_buf(), PathBuf::from(&ux.settings.asset_manifest_path));
     let (population, disable_age_death, (founder, tier)) = (shelf.population, shelf.ageless, selected_founder(shelf));
     shelf.operation = Some(IoTaskPool::get().spawn(async move {
         let assets = alife_world::AssetManifest::from_json_file(&assets_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        if !is_plain_directory(&root) {
-            return Err("World shelf is unavailable".into());
-        }
+        alife_core::bail_if!(!is_plain_directory(&root), "World shelf is unavailable".into());
         let folder = (0..SLOT_COUNT)
             .find_map(|i| {
                 let f = slot_dir(&root, i);
@@ -1608,44 +1373,35 @@ fn create(world: &mut World, shelf: &mut Shelf) {
         }
     }));
 }
-#[cfg(not(feature = "gpu-runtime"))]
-fn create(_: &mut World, _: &mut Shelf) {}
 
-#[cfg(feature = "gpu-runtime")]
-fn breeds_directory(ux: &Fvr05ProductionUxStateResource) -> PathBuf {
+fn breeds_directory(ux: &PlayState) -> PathBuf {
     ux.ui_settings_path.with_file_name("founder-breeds")
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn breed_eligible(runtime: &crate::GpuLiveBrainRuntime, stable: u64) -> Option<alife_core::OrganismId> {
     let rec = runtime.world().organism_registry().iter().find(|r| r.world_entity_id().raw() == stable)?;
-    let id = rec.organism_id();
     (rec.lifecycle().is_alive()
         && crate::founder_promotion::adult(rec)
         && crate::founder_promotion::supported_capacity_class_id(rec.genome().foundation.brain_class_id))
-    .then_some(id)
+    .then_some(rec.organism_id())
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn promote_breed(
     world: &mut World,
     stable: u64,
     name: &str,
     archived: Option<(alife_core::OrganismId, alife_core::Blake3Digest)>,
 ) -> Result<(), String> {
-    let root = breeds_directory(world.resource::<Fvr05ProductionUxStateResource>());
-    let name = name.to_owned();
+    let (root, name) = (breeds_directory(world.resource::<PlayState>()), name.to_owned());
     crate::bevy_shell::run_authoritative_command(world, move |runtime| {
-        let inv = |m: &str| GameAppShellError::InvalidProductionFrontend { message: m.into() };
+        let inv = |m: &str| GameAppShellError::frontend(m);
         let (id, src) = match archived {
             Some((id, d)) => (id, Some(d)),
             None => (breed_eligible(runtime, stable).ok_or_else(|| inv("Individual is ineligible"))?, None),
         };
         let token = stamp();
         fs::create_dir_all(&root)?;
-        if !is_plain_directory(&root) {
-            return Err(inv("Breed catalog is unavailable"));
-        }
+        alife_core::bail_if!(!is_plain_directory(&root), inv("Breed catalog is unavailable"));
         let pending = alife_storage::TemporaryDirectory::new_in(&root)?;
         crate::founder_promotion::promote(runtime, id, &name, pending.path(), src)?;
         fs::rename(pending.path(), root.join(format!("breed-{token}")))?;
@@ -1659,4 +1415,3 @@ pub(crate) fn promote_breed(
         }
     })
 }
-

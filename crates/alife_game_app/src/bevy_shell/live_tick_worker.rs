@@ -32,7 +32,7 @@ pub(super) struct TickAttempt {
 }
 
 struct WorkerJob {
-    runtime: ProductionGpuBrainRuntimeResource,
+    runtime: BrainRuntime,
     work: PendingWork,
     retire_frame: Option<LiveBrainPresentationFrame>,
     spare_objects: Option<BTreeMap<u64, WorldObject>>,
@@ -76,35 +76,29 @@ enum MailboxTerminal {
 }
 
 #[derive(Default)]
-struct SharedMailbox {
-    attempts: u64,
+struct MailboxBatch {
     ticks: Vec<MailboxTickMeta>,
     latest_frame: Option<LiveBrainPresentationFrame>,
     latest_climate: Option<alife_world::IslandClimate>,
     latest_metrics: Option<crate::gpu_live_runtime::GpuLivePerformanceMetrics>,
     latest_telemetry: Option<crate::GpuBrainAuthorityTelemetry>,
     terminal: Option<MailboxTerminal>,
+}
+
+impl MailboxBatch {
+    fn is_empty(&self) -> bool {
+        self.ticks.is_empty() && self.latest_frame.is_none() && self.terminal.is_none()
+    }
+}
+
+#[derive(Default)]
+struct SharedMailbox {
+    batch: MailboxBatch,
     retire_frames: Vec<LiveBrainPresentationFrame>,
     yield_requested: bool,
     sleeping_between_ticks: bool,
     in_flight_tick_started: Option<Instant>,
     smoothed_tick_wall: Option<Duration>,
-}
-
-struct DrainedMailbox {
-    attempts: u64,
-    ticks: Vec<MailboxTickMeta>,
-    latest_frame: Option<LiveBrainPresentationFrame>,
-    latest_climate: Option<alife_world::IslandClimate>,
-    latest_metrics: Option<crate::gpu_live_runtime::GpuLivePerformanceMetrics>,
-    latest_telemetry: Option<crate::GpuBrainAuthorityTelemetry>,
-    terminal: Option<MailboxTerminal>,
-}
-
-impl DrainedMailbox {
-    fn is_empty(&self) -> bool {
-        self.attempts == 0 && self.ticks.is_empty() && self.latest_frame.is_none() && self.terminal.is_none()
-    }
 }
 
 struct CompletedJob {
@@ -234,20 +228,12 @@ fn recycle_frame_into_spare(frame: LiveBrainPresentationFrame, spare_objects: &m
     }
 }
 
-fn drain_mailbox_locked(state: &mut SharedMailbox) -> DrainedMailbox {
-    DrainedMailbox {
-        attempts: std::mem::take(&mut state.attempts),
-        ticks: std::mem::take(&mut state.ticks),
-        latest_frame: state.latest_frame.take(),
-        latest_climate: state.latest_climate.take(),
-        latest_metrics: state.latest_metrics.take(),
-        latest_telemetry: state.latest_telemetry.take(),
-        terminal: state.terminal.take(),
-    }
+fn drain_mailbox_locked(state: &mut SharedMailbox) -> MailboxBatch {
+    std::mem::take(&mut state.batch)
 }
 
 fn execute_tick(
-    owner: &mut ProductionGpuBrainRuntimeResource,
+    owner: &mut BrainRuntime,
     collect_gpu_samples: bool,
     spare_objects: &mut Option<BTreeMap<u64, WorldObject>>,
 ) -> WorkerTick {
@@ -255,9 +241,7 @@ fn execute_tick(
         let out = owner.runtime.tick_outcome()?;
         Ok(PreparedTick::new_reusing(out, owner, spare_objects))
     }))
-    .unwrap_or_else(|_| {
-        Err(GameAppShellError::InvalidProductionFrontend { message: "authoritative tick worker failed".into() })
-    });
+    .unwrap_or_else(|_| Err(GameAppShellError::frontend("authoritative tick worker failed")));
     let rt = &mut owner.runtime;
     WorkerTick {
         outcome,
@@ -342,33 +326,32 @@ fn run_continuous_tick_job_with_recycle(
             let mut state = lock.lock().expect("live tick mailbox lock");
             state.in_flight_tick_started = None;
             state.smoothed_tick_wall = Some(smooth_duration(state.smoothed_tick_wall, tick_loop_wall));
-            state.attempts = state.attempts.saturating_add(1);
-            state.latest_climate = climate;
-            state.latest_metrics = Some(metrics);
-            state.latest_telemetry = Some(telemetry);
+            state.batch.latest_climate = climate;
+            state.batch.latest_metrics = Some(metrics);
+            state.batch.latest_telemetry = Some(telemetry);
             let mut displaced = None;
             let mut stop = attempt.step;
             match outcome {
                 Ok(PreparedTick::Progressed { next, preparation }) => match next {
                     Ok(maybe_frame) => {
-                        state.ticks.push(MailboxTickMeta { preparation, gpu_sample, retirements });
+                        state.batch.ticks.push(MailboxTickMeta { preparation, gpu_sample, retirements });
                         if let Some(frame) = maybe_frame {
-                            displaced = state.latest_frame.replace(frame);
+                            displaced = state.batch.latest_frame.replace(frame);
                         }
                     }
                     Err(e) => {
-                        state.terminal = Some(MailboxTerminal::PresentationError(format!(
+                        state.batch.terminal = Some(MailboxTerminal::PresentationError(format!(
                             "live presentation frame publication failed: {e:?}"
                         )));
                         stop = true;
                     }
                 },
                 Ok(PreparedTick::NoProgress(reason)) => {
-                    state.terminal = Some(MailboxTerminal::NoProgress { reason, attempt });
+                    state.batch.terminal = Some(MailboxTerminal::NoProgress { reason, attempt });
                     stop = true;
                 }
                 Err(e) => {
-                    state.terminal = Some(MailboxTerminal::RuntimeError(e.to_string()));
+                    state.batch.terminal = Some(MailboxTerminal::RuntimeError(e.to_string()));
                     stop = true;
                 }
             }
@@ -444,11 +427,7 @@ pub(super) fn install(app: &mut App) {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             job.runtime.runtime.poll_persistence_for_shutdown()
                         }))
-                        .unwrap_or_else(|_| {
-                            Err(GameAppShellError::InvalidProductionFrontend {
-                                message: "authoritative tick worker failed".into(),
-                            })
-                        });
+                        .unwrap_or_else(|_| Err(GameAppShellError::frontend("authoritative tick worker failed")));
                         (res.err(), None)
                     }
                 };
@@ -549,7 +528,7 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
 
 fn apply_mailbox_batch(
     world: &mut World,
-    batch: DrainedMailbox,
+    batch: MailboxBatch,
     elapsed: f32,
 ) -> (bool, Option<LiveBrainPresentationFrame>) {
     if batch.is_empty() {
@@ -560,7 +539,7 @@ fn apply_mailbox_batch(
         world.resource_mut::<LastCommittedIslandClimate>().0 = Some(climate);
     }
     if let Some(telemetry) = batch.latest_telemetry {
-        world.resource_mut::<ProductionGpuBrainAuthorityResource>().telemetry = telemetry;
+        world.resource_mut::<BrainAuthority>().telemetry = telemetry;
     }
     let tick_count = batch.ticks.len() as u32;
     let mut retirements = Vec::new();
@@ -593,20 +572,14 @@ fn apply_mailbox_batch(
             let _ = world.despawn(entity);
         }
     }
-    let displaced = batch
-        .latest_frame
-        .and_then(|frame| world.resource_mut::<LiveBrainPresentationFrameResource>().publish_prepared(Some(frame)));
-    if batch.attempts > 0 {
-        let mut schedule = world.resource_mut::<ProductionGpuBrainTickScheduleResource>();
-        schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(batch.attempts);
-    }
+    let displaced =
+        batch.latest_frame.and_then(|frame| world.resource_mut::<PresentationFrames>().publish_prepared(Some(frame)));
     if tick_count > 0 {
-        let res =
-            world.resource_mut::<ProductionGpuBrainTickScheduleResource>().scheduler.record_executed_ticks(tick_count);
+        let res = world.resource_mut::<BrainTickSchedule>().scheduler.record_executed_ticks(tick_count);
         if let Err(e) = res {
             fail_authority(world, format!("production scheduler accounting failed: {e}"));
         } else {
-            let mut schedule = world.resource_mut::<ProductionGpuBrainTickScheduleResource>();
+            let mut schedule = world.resource_mut::<BrainTickSchedule>();
             schedule.animation_speed =
                 tick_count as f32 / (crate::CA13_FIXED_SIM_TICK_HZ as f32 * elapsed.max(f32::EPSILON));
         }
@@ -618,21 +591,16 @@ fn apply_mailbox_batch(
         match terminal {
             MailboxTerminal::NoProgress { reason, attempt } => match reason {
                 crate::GpuLiveNoProgressReason::CheckpointPublicationPending => {
-                    let mut schedule = world.resource_mut::<ProductionGpuBrainTickScheduleResource>();
-                    schedule.checkpoint_publication_waits = schedule.checkpoint_publication_waits.saturating_add(1);
+                    let mut schedule = world.resource_mut::<BrainTickSchedule>();
                     if attempt.step {
                         schedule.step_pending = true;
                     } else if attempt.paced {
                         if let Err(e) = schedule.scheduler.preserve_unspent_planned_ticks(attempt.unspent) {
                             fail_authority(world, format!("production scheduler debt preservation failed: {e}"));
-                        } else {
-                            schedule.deferred_catch_up_ticks =
-                                schedule.deferred_catch_up_ticks.saturating_add(u64::from(attempt.unspent));
                         }
                     }
                 }
                 crate::GpuLiveNoProgressReason::CheckpointFailed => {
-                    world.resource_mut::<ProductionGpuBrainTickScheduleResource>().checkpoint_failed_waits += 1;
                     fail_authority(world, "exact checkpoint transaction entered the failed state".into());
                 }
             },
@@ -644,7 +612,7 @@ fn apply_mailbox_batch(
     (tick_count > 0, displaced)
 }
 
-fn publish_between_ticks(world: &mut World, mailbox: &Mailbox, batch: DrainedMailbox) {
+fn publish_between_ticks(world: &mut World, mailbox: &Mailbox, batch: MailboxBatch) {
     let elapsed = world.non_send::<LiveTickWorker>().elapsed;
     let (progressed, displaced) = apply_mailbox_batch(world, batch, elapsed);
     if let Some(retired) = displaced {
@@ -659,7 +627,7 @@ fn publish_between_ticks(world: &mut World, mailbox: &Mailbox, batch: DrainedMai
             worker.elapsed = 0.;
             worker.ticks_since_last_update = true;
         }
-        crate::production_voxel_renderer::project_live_world_to_fvr04_creature_roots(world);
+        crate::production_voxel_renderer::project_live_world_to_creature_roots(world);
     }
 }
 
@@ -690,7 +658,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
     };
     // Update has mandatory NonSend runtime parameters. Never enter it after
     // losing the owner, even if the runner pumps another frame before exit.
-    if !busy && world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none() {
+    if !busy && world.get_non_send::<BrainRuntime>().is_none() {
         if !exiting(world) {
             fail_disconnected(world);
         }
@@ -738,7 +706,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                             fail_disconnected(world);
                             return;
                         };
-                        if state.sleeping_between_ticks || state.terminal.is_some() {
+                        if state.sleeping_between_ticks || state.batch.terminal.is_some() {
                             state.yield_requested = true;
                             cv.notify_all();
                             (SyncReclaimMode::Immediate, None)
@@ -749,7 +717,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                                 .map(|(started, wall)| wall.saturating_sub(started.elapsed()));
                             match decide_sync_yield(
                                 state.yield_requested,
-                                !state.ticks.is_empty() || ticks_since_last_update,
+                                !state.batch.ticks.is_empty() || ticks_since_last_update,
                                 since_last_update.elapsed(),
                                 est_remaining,
                                 est_frame_period,
@@ -890,7 +858,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
     // PostUpdate, transform propagation, and rendering (preserving HeadlessMaxSpeed
     // handoff which consumes the runtime in Last).
     let headless_handoff_pending = world
-        .get_resource::<crate::production_voxel_renderer::Fvr05ProductionUxStateResource>()
+        .get_resource::<crate::production_voxel_renderer::PlayState>()
         .is_some_and(|ux| ux.settings.playback_mode() == crate::ProductionRunMode::HeadlessMaxSpeed);
     if !headless_handoff_pending {
         dispatch_pending_work(world);
@@ -908,7 +876,7 @@ fn dispatch_pending_work(world: &mut World) {
     }
     // Playback, ownership or the loaded world can change between planning
     // and dispatch. A paused save still needs its persistence polls.
-    let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
+    let schedule = world.resource::<BrainTickSchedule>();
     let ticks_allowed = schedule.playback == RuntimePlaybackState::Running
         && !schedule.step_pending
         && schedule.startup_render_frames_remaining == 0
@@ -950,7 +918,7 @@ fn dispatch_pending_work(world: &mut World) {
         state.sleeping_between_ticks = false;
         state.in_flight_tick_started = None;
     }
-    let Some(runtime) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() else {
+    let Some(runtime) = world.remove_non_send::<BrainRuntime>() else {
         fail_disconnected(world);
         return;
     };
@@ -970,8 +938,8 @@ fn dispatch_pending_work(world: &mut World) {
 }
 
 fn fail_disconnected(world: &mut World) {
-    let retained = world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some();
-    let already_failed = world.resource::<ProductionGpuBrainTickScheduleResource>().failed;
+    let retained = world.get_non_send::<BrainRuntime>().is_some();
+    let already_failed = world.resource::<BrainTickSchedule>().failed;
     let mut worker = world.non_send_mut::<LiveTickWorker>();
     worker.busy = false;
     worker.queued = None;
@@ -988,7 +956,7 @@ fn fail_disconnected(world: &mut World) {
     } else {
         // No runtime can certify a new save. Leave durable state alone.
         let reason = "fatal: authoritative tick worker disconnected and the live runtime was lost";
-        if !world.resource::<ProductionGpuBrainAuthorityResource>().telemetry.authoritative {
+        if !world.resource::<BrainAuthority>().telemetry.authoritative {
             eprintln!("Live simulation stopped: {reason}");
         }
         fail_authority(world, reason.into());
@@ -997,11 +965,8 @@ fn fail_disconnected(world: &mut World) {
 }
 
 fn fail_authority(world: &mut World, message: String) {
-    world.resource_mut::<ProductionGpuBrainTickScheduleResource>().failed = true;
-    mark_production_gpu_authority_unavailable(
-        &mut world.resource_mut::<ProductionGpuBrainAuthorityResource>(),
-        message,
-    );
+    world.resource_mut::<BrainTickSchedule>().failed = true;
+    mark_production_gpu_authority_unavailable(&mut world.resource_mut::<BrainAuthority>(), message);
 }
 
 // Commands run synchronously inside Update. Even if the worker dies with an
@@ -1043,14 +1008,13 @@ pub(crate) fn run_command<T: Send + 'static>(
     world: &mut World,
     command: impl FnOnce(&mut crate::GpuLiveBrainRuntime) -> Result<T, GameAppShellError> + Send + 'static,
 ) -> Result<T, GameAppShellError> {
-    let unavailable =
-        || GameAppShellError::InvalidProductionFrontend { message: "Authoritative worker unavailable".into() };
+    let unavailable = || GameAppShellError::frontend("Authoritative worker unavailable");
     let Some(worker) = world.get_non_send::<LiveTickWorker>() else {
-        let mut owner = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
+        let mut owner = world.get_non_send_mut::<BrainRuntime>().ok_or_else(unavailable)?;
         return command(&mut owner.runtime);
     };
     let sender = worker.send.clone();
-    let Some(owner) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() else {
+    let Some(owner) = world.remove_non_send::<BrainRuntime>() else {
         // A live job legitimately holds the owner until its next boundary.
         if !world.non_send::<LiveTickWorker>().busy && !exiting(world) {
             fail_disconnected(world);
@@ -1075,4 +1039,3 @@ pub(crate) fn run_command<T: Send + 'static>(
 
 #[cfg(test)]
 mod lifecycle_tests;
-

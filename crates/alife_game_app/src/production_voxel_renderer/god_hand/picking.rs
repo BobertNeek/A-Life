@@ -27,9 +27,9 @@ pub(in crate::production_voxel_renderer) fn body_before_far_plane(
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::production_voxel_renderer) struct StationPointer<'w, 's> {
     pub(super) kiln: Option<ResMut<'w, hearthling::ferracotta::kiln::Kiln>>,
-    view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+    view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<VoxelCamera>>,
     review: Option<Res<'w, graphics_capture::ReviewPointer>>,
-    conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
+    conversation: Option<Res<'w, ConversationLineageUi>>,
     controls: Query<'w, 's, &'static UiPointer>,
 }
 
@@ -114,4 +114,3 @@ fn station_front(
     }
     Some(ray.get_point(t))
 }
-

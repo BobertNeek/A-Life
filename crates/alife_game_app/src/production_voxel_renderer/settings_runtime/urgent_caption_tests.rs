@@ -1,10 +1,8 @@
 use super::*;
 use crate::player_settings::BindingSlotIndex::{Primary, Secondary};
 use crate::production_voxel_renderer::{care_dock, LiveBrainPresentationFrame};
-use alife_core::{
-    BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f,
-};
-use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
+use alife_core::{OrganismId, Vec3f};
+use alife_world::HeadlessScenarioBuilder;
 
 fn residents() -> LiveBrainPresentationFrame {
     let mut world = HeadlessScenarioBuilder::new(21)
@@ -12,22 +10,11 @@ fn residents() -> LiveBrainPresentationFrame {
         .agent("Fern", OrganismId(2), Vec3f::new(3., 0., 0.))
         .build()
         .unwrap();
-    let genome = CreatureGenome::early_mammal_founder(
-        21,
-        FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
     for (name, id, hunger, pain) in [("Pip", OrganismId(1), 0.65, 0.), ("Fern", OrganismId(2), 0.85, 0.95)] {
-        let mut bio = BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
-        bio.homeostasis.drives.hunger = hunger;
-        bio.homeostasis.drives.pain = pain;
-        let entity = world.entity_id(name).unwrap();
-        world
-            .register_organism_record(
-                WorldOrganismRecord::new(id, entity, genome.clone(), phenotype.clone(), bio, Tick::ZERO).unwrap(),
-            )
-            .unwrap();
+        crate::tests::register_founder_with(&mut world, id, name, 21, |bio| {
+            bio.homeostasis.drives.hunger = hunger;
+            bio.homeostasis.drives.pain = pain;
+        });
     }
     LiveBrainPresentationFrame::from_authoritative_world(vec![], &world).unwrap()
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::mem::size_of;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -25,45 +26,44 @@ use super::{
     GPU_VNEXT_MAGIC_V1, GPU_VNEXT_SPARSE_EDGE_WORDS, GPU_VNEXT_STATE_WORDS,
 };
 
+use crate::{
+    add_u32, add_u64, add_usize, join_u64, mul_u32, mul_u64, mul_usize, sub_u64, sum_u64, to_u32, to_usize, GpuResult,
+};
+
 const GPU_PENDING_ELIGIBILITY_RECORD_WORDS: u32 = 36;
-const GPU_REPLAY_EVENT_RECORD_WORDS: u32 = (std::mem::size_of::<super::GpuReplayEventRecord>() / 4) as u32;
+const GPU_REPLAY_EVENT_RECORD_WORDS: u32 = words_of::<super::GpuReplayEventRecord>() as u32;
 
-fn dendritic_branch_capacity(neuron_count: u32) -> Result<u32, GpuClosedLoopError> {
-    neuron_count
-        .checked_mul(MAX_DENDRITIC_BRANCHES_PER_NEURON as u32)
-        .map(|count| count.min(alife_core::dendritic::max_dendritic_branches(neuron_count) as u32))
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)
-}
-
-fn dendritic_branch_plan_words(neuron_count: u32) -> Result<u32, GpuClosedLoopError> {
-    let branch_capacity = dendritic_branch_capacity(neuron_count)?;
-    let target_offset_words = neuron_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let descriptor_words =
-        branch_capacity.checked_mul(GPU_DENDRITIC_BRANCH_RECORD_WORDS).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let input_words = branch_capacity
-        .checked_mul(MAX_DENDRITIC_INPUTS as u32)
-        .and_then(|count| count.checked_mul(GPU_DENDRITIC_INPUT_RECORD_WORDS))
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    1_u32
-        .checked_add(target_offset_words)
-        .and_then(|count| count.checked_add(descriptor_words))
-        .and_then(|count| count.checked_add(input_words))
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)
-}
-
-fn vnext_plan_words(neuron_count: u32) -> Result<u32, GpuClosedLoopError> {
-    let target_offset_words = neuron_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let edge_words = (alife_core::dendritic::max_vnext_sparse_edges(neuron_count) as u32)
-        .checked_mul(GPU_VNEXT_SPARSE_EDGE_WORDS)
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    GPU_VNEXT_CONFIG_WORDS
-        .checked_add(target_offset_words)
-        .and_then(|count| count.checked_add(edge_words))
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)
+const fn words_of<T>() -> usize {
+    size_of::<T>() / 4
 }
 
 static NEXT_BUCKET_OWNERSHIP_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_BUFFER_SET_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+const OVF: GpuClosedLoopError = GpuClosedLoopError::ArithmeticOverflow;
+const BAD: GpuClosedLoopError = GpuClosedLoopError::MalformedUpload;
+const CAP: GpuClosedLoopError = GpuClosedLoopError::CapacityExceeded;
+const STALE: GpuClosedLoopError = GpuClosedLoopError::StaleOrForeignHandle;
+
+fn dendritic_branch_capacity(neuron_count: u32) -> GpuResult<u32> {
+    Ok(mul_u32(neuron_count, MAX_DENDRITIC_BRANCHES_PER_NEURON as u32)?
+        .min(alife_core::dendritic::max_dendritic_branches(neuron_count) as u32))
+}
+
+fn dendritic_branch_plan_words(neuron_count: u32) -> GpuResult<u32> {
+    let cap = dendritic_branch_capacity(neuron_count)?;
+    let offsets = add_u32(neuron_count, 1)?;
+    let descs = mul_u32(cap, GPU_DENDRITIC_BRANCH_RECORD_WORDS)?;
+    let inputs = mul_u32(mul_u32(cap, MAX_DENDRITIC_INPUTS as u32)?, GPU_DENDRITIC_INPUT_RECORD_WORDS)?;
+    add_u32(add_u32(add_u32(1, offsets)?, descs)?, inputs)
+}
+
+fn vnext_plan_words(neuron_count: u32) -> GpuResult<u32> {
+    let offsets = add_u32(neuron_count, 1)?;
+    let edges =
+        mul_u32(alife_core::dendritic::max_vnext_sparse_edges(neuron_count) as u32, GPU_VNEXT_SPARSE_EDGE_WORDS)?;
+    add_u32(add_u32(GPU_VNEXT_CONFIG_WORDS, offsets)?, edges)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuTypedCounts {
@@ -89,27 +89,27 @@ pub struct GpuTypedCounts {
 }
 
 impl GpuTypedCounts {
-    fn from_upload(upload: &GpuPhenotypeUpload) -> Self {
+    fn from_upload(u: &GpuPhenotypeUpload) -> Self {
         Self {
-            encoder_plans: upload.encoder_plans.len(),
-            encoder_assignments: upload.encoder_assignments.len(),
-            encoder_target_offsets: upload.encoder_target_offsets.len(),
-            neuron_dynamics: upload.neuron_dynamics.len(),
-            projections: upload.projections.len(),
-            route_metadata: upload.route_metadata.len(),
-            target_offsets: upload.target_offsets.len(),
-            source_indices: upload.source_indices.len(),
-            route_indices: upload.route_indices.len(),
-            decoder_plans: upload.decoder_plans.len(),
-            decoder_families: upload.decoder_families.len(),
-            decoder_weight_indices: upload.decoder_weight_indices.len(),
-            memory_channel_plans: upload.memory_channel_plans.len(),
-            memory_weight_indices: upload.memory_weight_indices.len(),
-            plasticity_receptors: upload.plasticity_receptors.len(),
-            synapse_learning_metadata: upload.synapse_learning_metadata.len(),
-            decoder_eligibility_metadata: upload.decoder_eligibility_metadata.len(),
-            replay_capture_synapses: upload.replay_capture_local_synapse_ids.len(),
-            sleep_parameters: upload.sleep_parameters.len(),
+            encoder_plans: u.encoder_plans.len(),
+            encoder_assignments: u.encoder_assignments.len(),
+            encoder_target_offsets: u.encoder_target_offsets.len(),
+            neuron_dynamics: u.neuron_dynamics.len(),
+            projections: u.projections.len(),
+            route_metadata: u.route_metadata.len(),
+            target_offsets: u.target_offsets.len(),
+            source_indices: u.source_indices.len(),
+            route_indices: u.route_indices.len(),
+            decoder_plans: u.decoder_plans.len(),
+            decoder_families: u.decoder_families.len(),
+            decoder_weight_indices: u.decoder_weight_indices.len(),
+            memory_channel_plans: u.memory_channel_plans.len(),
+            memory_weight_indices: u.memory_weight_indices.len(),
+            plasticity_receptors: u.plasticity_receptors.len(),
+            synapse_learning_metadata: u.synapse_learning_metadata.len(),
+            decoder_eligibility_metadata: u.decoder_eligibility_metadata.len(),
+            replay_capture_synapses: u.replay_capture_local_synapse_ids.len(),
+            sleep_parameters: u.sleep_parameters.len(),
         }
     }
 }
@@ -173,43 +173,30 @@ pub struct GpuBrainSlot {
     ranges: GpuSlotWordRanges,
     decoder_input_stride: u32,
     sensor_profile_raw: u32,
-    // Extra drive lanes may follow a reserved but inactive cognitive range.
     cognitive_channels: bool,
-    // Host-only immutable capability derived from the validated phenotype.
     grounded_orientation_repertoire: bool,
     brain_slot_index: u32,
     bucket_ownership_token: u64,
 }
+
 impl GpuBrainSlot {
     pub(crate) const fn cognitive_channels(&self) -> bool {
         self.cognitive_channels
     }
-
     pub(crate) const fn grounded_orientation_repertoire(&self) -> bool {
         self.grounded_orientation_repertoire
     }
-
     pub const fn sensor_profile_raw(&self) -> u32 {
         self.sensor_profile_raw
     }
-    pub const fn record(&self) -> &GpuBrainSlotRecord {
-        &self.record
-    }
-    pub const fn identity(&self) -> &GpuPhenotypeIdentityRecord {
-        &self.identity
-    }
+    alife_core::ref_getters! { record: &GpuBrainSlotRecord, identity: &GpuPhenotypeIdentityRecord }
     pub const fn typed_counts(&self) -> &GpuTypedCounts {
         &self.counts
     }
     pub const fn word_ranges(&self) -> &GpuSlotWordRanges {
         &self.ranges
     }
-    pub const fn decoder_input_stride(&self) -> u32 {
-        self.decoder_input_stride
-    }
-    pub const fn brain_slot_index(&self) -> u32 {
-        self.brain_slot_index
-    }
+    alife_core::copy_getters! { decoder_input_stride: u32, brain_slot_index: u32 }
 }
 
 #[derive(Debug)]
@@ -218,35 +205,33 @@ pub struct GpuClassBucketPlan {
     slots: Vec<Option<GpuBrainSlot>>,
 }
 
+fn validated_capacity(phenotype: &BrainPhenotype) -> GpuResult<BrainCapacityClass> {
+    let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())
+        .map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
+    phenotype.validate_against(&capacity).map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
+    Ok(capacity)
+}
+
 impl GpuClassBucketPlan {
-    pub fn for_phenotype(phenotype: &BrainPhenotype) -> Result<Self, GpuClosedLoopError> {
-        let capacity = BrainCapacityClass::supported_for_id(phenotype.brain_class_id())
-            .map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
-        phenotype.validate_against(&capacity).map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
-        let mut plan = Self::new(capacity, 1)?;
+    pub fn for_phenotype(phenotype: &BrainPhenotype) -> GpuResult<Self> {
+        let mut plan = Self::new(validated_capacity(phenotype)?, 1)?;
         plan.insert_phenotype(0, 1, phenotype)?;
         Ok(plan)
     }
 
-    pub fn slot_allocation_receipt(&self) -> Result<crate::GpuSlotAllocationReceipt, GpuClosedLoopError> {
+    pub fn slot_allocation_receipt(&self) -> GpuResult<crate::GpuSlotAllocationReceipt> {
         GpuFixedClassArenaPlan::new(*self.fixed.capacity(), 1, u64::MAX)?.slot_allocation_receipt()
     }
 
-    pub fn validate_adapter(
-        phenotype: &BrainPhenotype,
-        runtime: &crate::GpuRuntimeBudget,
-    ) -> Result<(), GpuClosedLoopError> {
-        let capacity = BrainCapacityClass::supported_for_id(phenotype.brain_class_id())
-            .map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
-        phenotype.validate_against(&capacity).map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
-        runtime.validate_for(capacity.execution()).map_err(|_| GpuClosedLoopError::CapacityExceeded)
+    pub fn validate_adapter(phenotype: &BrainPhenotype, runtime: &crate::GpuRuntimeBudget) -> GpuResult<()> {
+        runtime.validate_for(validated_capacity(phenotype)?.execution()).map_err(|_| CAP)
     }
 
-    pub fn new(capacity: BrainCapacityClass, slot_capacity: u32) -> Result<Self, GpuClosedLoopError> {
+    pub fn new(capacity: BrainCapacityClass, slot_capacity: u32) -> GpuResult<Self> {
         let fixed = GpuFixedClassArenaPlan::new(capacity, slot_capacity, u64::MAX)?;
-        let slot_count = usize::try_from(slot_capacity).map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
+        let slot_count = usize::try_from(slot_capacity).map_err(|_| CAP)?;
         let mut slots = Vec::new();
-        slots.try_reserve_exact(slot_count).map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
+        slots.try_reserve_exact(slot_count).map_err(|_| CAP)?;
         slots.resize(slot_count, None);
         Ok(Self { fixed, slots })
     }
@@ -256,80 +241,74 @@ impl GpuClassBucketPlan {
         slot: u32,
         generation: u32,
         phenotype: &BrainPhenotype,
-    ) -> Result<GpuBrainSlot, GpuClosedLoopError> {
-        if generation == 0
-            || slot >= self.fixed.slot_capacity()
-            || self.slots[slot as usize].is_some()
-            || phenotype.brain_class_id() != self.fixed.capacity().id()
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
-        let upload = self.fixed.prepare_slot_upload(slot, generation, phenotype)?;
-        let brain = upload.brain_slot().clone();
+    ) -> GpuResult<GpuBrainSlot> {
+        bail_if!(
+            generation == 0
+                || slot >= self.fixed.slot_capacity()
+                || self.slots[slot as usize].is_some()
+                || phenotype.brain_class_id() != self.fixed.capacity().id(),
+            STALE
+        );
+        let brain = self.fixed.prepare_slot_upload(slot, generation, phenotype)?.brain_slot().clone();
         self.slots[slot as usize] = Some(brain.clone());
         Ok(brain)
     }
 }
 
 fn make_slot_extension(
-    ranges: &GpuSlotWordRanges,
-    counts: &GpuTypedCounts,
+    r: &GpuSlotWordRanges,
+    c: &GpuTypedCounts,
     recurrent_synapse_count: u32,
-) -> Result<GpuBrainSlotExtensionRecord, GpuClosedLoopError> {
+) -> GpuResult<GpuBrainSlotExtensionRecord> {
     Ok(GpuBrainSlotExtensionRecord {
         schema_version: GPU_CLOSED_LOOP_LAYOUT_VERSION,
-        projection_count: u32::try_from(counts.projections).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+        projection_count: to_u32(c.projections)?,
         decoder_synapse_local_start: recurrent_synapse_count,
-        decoder_synapse_count: u32::try_from(counts.decoder_eligibility_metadata)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-        receptor_offset: ranges.receptor_words.start,
-        decoder_input_plan_offset: ranges.decoder_plan_words.start,
-        decoder_metadata_offset: ranges.decoder_eligibility_metadata_words.start,
-        synapse_metadata_offset: ranges.synapse_learning_metadata_words.start,
-        recurrent_eligibility_bank_1_offset: ranges.recurrent_eligibility_bank_1_words.start,
-        decoder_eligibility_bank_1_offset: ranges.decoder_eligibility_bank_1_words.start,
-        fast_bank_1_offset: ranges.fast_weight_bank_1_words.start,
-        lifetime_bank_1_offset: ranges.lifetime_weight_bank_1_words.start,
-        sleep_parameter_offset: ranges.sleep_parameter_words.start,
-        memory_plan_offset: if counts.memory_channel_plans == 1 {
-            ranges.memory_channel_plan_words.start
+        decoder_synapse_count: to_u32(c.decoder_eligibility_metadata)?,
+        receptor_offset: r.receptor_words.start,
+        decoder_input_plan_offset: r.decoder_plan_words.start,
+        decoder_metadata_offset: r.decoder_eligibility_metadata_words.start,
+        synapse_metadata_offset: r.synapse_learning_metadata_words.start,
+        recurrent_eligibility_bank_1_offset: r.recurrent_eligibility_bank_1_words.start,
+        decoder_eligibility_bank_1_offset: r.decoder_eligibility_bank_1_words.start,
+        fast_bank_1_offset: r.fast_weight_bank_1_words.start,
+        lifetime_bank_1_offset: r.lifetime_weight_bank_1_words.start,
+        sleep_parameter_offset: r.sleep_parameter_words.start,
+        memory_plan_offset: if c.memory_channel_plans == 1 {
+            r.memory_channel_plan_words.start
         } else {
             GPU_NO_EXTENSION_SENTINEL
         },
-        memory_weight_map_offset: if counts.memory_weight_indices > 0 {
-            ranges.memory_weight_index_words.start
+        memory_weight_map_offset: if c.memory_weight_indices > 0 {
+            r.memory_weight_index_words.start
         } else {
             GPU_NO_EXTENSION_SENTINEL
         },
-        learning_state_offset: ranges.learning_state_words.start,
-        pending_eligibility_offset: ranges.pending_eligibility_words.start,
-        replay_plan_identity_offset: ranges.replay_plan_identity_words.start,
-        // Reserved in the frozen binary layout and activated here as the
-        // slot-local GPU payload offsets.
-        reserved0: ranges.speech_payload_words.start,
-        reserved1: ranges.dendritic_branch_words.start,
+        learning_state_offset: r.learning_state_words.start,
+        pending_eligibility_offset: r.pending_eligibility_words.start,
+        replay_plan_identity_offset: r.replay_plan_identity_words.start,
+        reserved0: r.speech_payload_words.start,
+        reserved1: r.dendritic_branch_words.start,
     })
 }
 
 fn write_vnext_plan_words(
-    destination: &mut [u32],
+    dest: &mut [u32],
     plan_base: u32,
-    vnext_range: &Range<u32>,
+    range: &Range<u32>,
     neuron_count: u32,
     config: &alife_core::VNextNeuralConfig,
     sparse_edges: &[crate::GpuV11SparseEdge],
-) -> Result<(), GpuClosedLoopError> {
-    config.validate_for_neuron_count(neuron_count).map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-    if sparse_edges.len() > alife_core::dendritic::max_vnext_sparse_edges(neuron_count) {
-        return Err(GpuClosedLoopError::CapacityExceeded);
-    }
-    let local_start = vnext_range.start.checked_sub(plan_base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-    let local_end = vnext_range.end.checked_sub(plan_base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-    destination.get_mut(local_start..local_end).ok_or(GpuClosedLoopError::CapacityExceeded)?.fill(0);
+) -> GpuResult<()> {
+    config.validate_for_neuron_count(neuron_count).map_err(|_| BAD)?;
+    bail_if!(sparse_edges.len() > alife_core::dendritic::max_vnext_sparse_edges(neuron_count), CAP);
+    let local_start = range.start.checked_sub(plan_base).ok_or(BAD)? as usize;
+    let local_end = range.end.checked_sub(plan_base).ok_or(BAD)? as usize;
+    dest.get_mut(local_start..local_end).ok_or(CAP)?.fill(0);
 
     if config.is_enabled() || !sparse_edges.is_empty() {
         let mut sorted = sparse_edges.to_vec();
-        sorted.sort_by_key(|edge| (edge.target, edge.source, edge.route));
+        sorted.sort_by_key(|e| (e.target, e.source, e.route));
         let cfg_rec = GpuVNextConfigRecord {
             magic_version: GPU_VNEXT_MAGIC_V1,
             flags: config.flags_u32(!sorted.is_empty()),
@@ -342,38 +321,33 @@ fn write_vnext_plan_words(
             kv_write_gate_neuron: config.kv_write_gate_neuron,
             kv_reset_gate_neuron: config.kv_reset_gate_neuron,
             consequence_rollout_gain_bits: config.consequence_rollout_gain.to_bits(),
-            sparse_edge_count: u32::try_from(sorted.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+            sparse_edge_count: to_u32(sorted.len())?,
             semantic_role_gain_bits: config.semantic_role_gain.to_bits(),
             lexical_mirror_gain_bits: config.lexical_mirror_gain.to_bits(),
             reserved: [0; 2],
         };
-        store_pod_at(destination, plan_base, vnext_range.start, &cfg_rec)?;
-
+        store_pod_at(dest, plan_base, range.start, &cfg_rec)?;
         let mut target_offsets = vec![0_u32; neuron_count as usize + 1];
-        for edge in &sorted {
-            if edge.source >= neuron_count || edge.target >= neuron_count || !edge.weight.is_finite() {
-                return Err(GpuClosedLoopError::MalformedUpload);
-            }
-            target_offsets[edge.target as usize + 1] += 1;
+        for e in &sorted {
+            bail_if!(e.source >= neuron_count || e.target >= neuron_count || !e.weight.is_finite(), BAD);
+            target_offsets[e.target as usize + 1] += 1;
         }
         for i in 1..target_offsets.len() {
             target_offsets[i] += target_offsets[i - 1];
         }
-        let offsets_start =
-            vnext_range.start.checked_add(GPU_VNEXT_CONFIG_WORDS).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        store_words_at(destination, plan_base, offsets_start, &target_offsets)?;
-        let edges_start = offsets_start.checked_add(neuron_count + 1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let edge_recs: Vec<GpuVNextSparseEdgeRecord> = sorted
+        let offsets_start = add_u32(range.start, GPU_VNEXT_CONFIG_WORDS)?;
+        store_words_at(dest, plan_base, offsets_start, &target_offsets)?;
+        let edge_recs: Vec<_> = sorted
             .iter()
-            .map(|edge| GpuVNextSparseEdgeRecord {
-                source: edge.source,
-                target: edge.target,
-                weight_bits: edge.weight.to_bits(),
-                route: edge.route,
+            .map(|e| GpuVNextSparseEdgeRecord {
+                source: e.source,
+                target: e.target,
+                weight_bits: e.weight.to_bits(),
+                route: e.route,
             })
             .collect();
         if !edge_recs.is_empty() {
-            store_pod_slice_at(destination, plan_base, edges_start, &edge_recs)?;
+            store_pod_slice_at(dest, plan_base, add_u32(offsets_start, neuron_count + 1)?, &edge_recs)?;
         }
     }
     Ok(())
@@ -386,233 +360,142 @@ pub(crate) fn pack_dendritic_and_vnext_plan_words(
     branches: &DendriticBranchSet,
     config: &alife_core::VNextNeuralConfig,
     sparse_edges: &[crate::GpuV11SparseEdge],
-) -> Result<Vec<u32>, GpuClosedLoopError> {
-    let branch_range = &ranges.layout.dendritic_branch_words;
-    let vnext_range = &ranges.layout.vnext_plan_words;
-    if vnext_range.start != branch_range.end || vnext_range.end < branch_range.start {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let total_words =
-        usize::try_from(vnext_range.end - branch_range.start).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let mut words = vec![0_u32; total_words];
-    let slice_base = branch_range.start;
-    write_dendritic_branch_plan(&mut words, slice_base, branch_range, neuron_count, branches)?;
-    write_vnext_plan_words(&mut words, slice_base, vnext_range, neuron_count, config, sparse_edges)?;
+) -> GpuResult<Vec<u32>> {
+    let (b_range, v_range) = (&ranges.layout.dendritic_branch_words, &ranges.layout.vnext_plan_words);
+    bail_if!(v_range.start != b_range.end || v_range.end < b_range.start, BAD);
+    let mut words = vec![0_u32; to_usize(v_range.end - b_range.start)?];
+    write_dendritic_branch_plan(&mut words, b_range.start, b_range, neuron_count, branches)?;
+    write_vnext_plan_words(&mut words, b_range.start, v_range, neuron_count, config, sparse_edges)?;
     Ok(words)
 }
 
 fn write_dendritic_branch_plan(
-    destination: &mut [u32],
-    destination_base: u32,
+    dest: &mut [u32],
+    base: u32,
     range: &Range<u32>,
     neuron_count: u32,
     branches: &DendriticBranchSet,
-) -> Result<(), GpuClosedLoopError> {
-    let capacity = dendritic_branch_capacity(neuron_count)? as usize;
-    let expected_words = dendritic_branch_plan_words(neuron_count)? as usize;
-    let allocated_words =
-        usize::try_from(range.end - range.start).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    if allocated_words < expected_words || branches.branches().len() > capacity {
-        return Err(GpuClosedLoopError::CapacityExceeded);
-    }
-    let local_start = range.start.checked_sub(destination_base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-    let local_end = local_start.checked_add(allocated_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    destination.get_mut(local_start..local_end).ok_or(GpuClosedLoopError::CapacityExceeded)?.fill(0);
-    store_words_at(
-        destination,
-        destination_base,
-        range.start,
-        &[u32::try_from(branches.branches().len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?],
-    )?;
-    let descriptor_start = range.start.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let target_offset_count = neuron_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let target_offset_start = descriptor_start;
-    let descriptor_start =
-        descriptor_start.checked_add(target_offset_count).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let input_start = descriptor_start
-        .checked_add(
-            u32::try_from(capacity)
-                .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-                .checked_mul(GPU_DENDRITIC_BRANCH_RECORD_WORDS)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let mut target_offsets =
-        vec![0_u32; usize::try_from(target_offset_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?];
-    for (index, branch) in branches.branches().iter().enumerate() {
-        if branch.target >= neuron_count
-            || !branch.threshold.is_finite()
-            || !branch.output_gain.is_finite()
-            || branch.inputs.is_empty()
-            || branch.inputs.len() > MAX_DENDRITIC_INPUTS
-            || branch.inputs.iter().any(|input| input.source >= neuron_count || !input.weight.is_finite())
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let target_offset = usize::try_from(branch.target)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(1)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        target_offsets[target_offset] =
-            target_offsets[target_offset].checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let index = u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let descriptor_offset = descriptor_start
-            .checked_add(
-                index.checked_mul(GPU_DENDRITIC_BRANCH_RECORD_WORDS).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let input_offset = input_start
-            .checked_add(
-                index
-                    .checked_mul(MAX_DENDRITIC_INPUTS as u32)
-                    .and_then(|offset| offset.checked_mul(GPU_DENDRITIC_INPUT_RECORD_WORDS))
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+) -> GpuResult<()> {
+    let cap = dendritic_branch_capacity(neuron_count)?;
+    let allocated = to_usize(range.end - range.start)?;
+    bail_if!(
+        allocated < dendritic_branch_plan_words(neuron_count)? as usize || branches.branches().len() > cap as usize,
+        CAP
+    );
+    let local_start = range.start.checked_sub(base).ok_or(BAD)? as usize;
+    dest.get_mut(local_start..add_usize(local_start, allocated)?).ok_or(CAP)?.fill(0);
+    store_words_at(dest, base, range.start, &[to_u32(branches.branches().len())?])?;
+    let (target_offset_start, target_offset_count) = (add_u32(range.start, 1)?, add_u32(neuron_count, 1)?);
+    let descriptor_start = add_u32(target_offset_start, target_offset_count)?;
+    let input_start = add_u32(descriptor_start, mul_u32(cap, GPU_DENDRITIC_BRANCH_RECORD_WORDS)?)?;
+    let mut target_offsets = vec![0_u32; to_usize(target_offset_count)?];
+    for (idx, branch) in branches.branches().iter().enumerate() {
+        bail_if!(
+            branch.target >= neuron_count
+                || !branch.threshold.is_finite()
+                || !branch.output_gain.is_finite()
+                || branch.inputs.is_empty()
+                || branch.inputs.len() > MAX_DENDRITIC_INPUTS
+                || branch.inputs.iter().any(|i| i.source >= neuron_count || !i.weight.is_finite()),
+            BAD
+        );
+        let t_off = add_usize(to_usize(branch.target)?, 1)?;
+        target_offsets[t_off] = add_u32(target_offsets[t_off], 1)?;
+        let idx_u32 = to_u32(idx)?;
+        let desc_off = add_u32(descriptor_start, mul_u32(idx_u32, GPU_DENDRITIC_BRANCH_RECORD_WORDS)?)?;
+        let inp_off = add_u32(
+            input_start,
+            mul_u32(mul_u32(idx_u32, MAX_DENDRITIC_INPUTS as u32)?, GPU_DENDRITIC_INPUT_RECORD_WORDS)?,
+        )?;
         store_pod_at(
-            destination,
-            destination_base,
-            descriptor_offset,
+            dest,
+            base,
+            desc_off,
             &GpuDendriticBranchRecord {
                 target: branch.target,
                 threshold_bits: branch.threshold.to_bits(),
                 output_gain_bits: branch.output_gain.to_bits(),
-                input_offset,
-                input_count: u32::try_from(branch.inputs.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+                input_offset: inp_off,
+                input_count: to_u32(branch.inputs.len())?,
                 reserved0: 0,
                 reserved1: 0,
                 reserved2: 0,
             },
         )?;
-        for (input_index, input) in branch.inputs.iter().enumerate() {
-            let input_index = u32::try_from(input_index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-            let input_record_offset = input_offset
-                .checked_add(
-                    input_index
-                        .checked_mul(GPU_DENDRITIC_INPUT_RECORD_WORDS)
-                        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-                )
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-            store_pod_at(
-                destination,
-                destination_base,
-                input_record_offset,
-                &GpuDendriticInputRecord {
-                    source: input.source,
-                    weight_bits: input.weight.to_bits(),
-                    reserved0: 0,
-                    reserved1: 0,
-                },
-            )?;
-        }
+        let inp_recs: Vec<_> = branch
+            .inputs
+            .iter()
+            .map(|inp| GpuDendriticInputRecord {
+                source: inp.source,
+                weight_bits: inp.weight.to_bits(),
+                reserved0: 0,
+                reserved1: 0,
+            })
+            .collect();
+        store_pod_slice_at(dest, base, inp_off, &inp_recs)?;
     }
-    for index in 1..target_offsets.len() {
-        target_offsets[index] = target_offsets[index]
-            .checked_add(target_offsets[index - 1])
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+    for i in 1..target_offsets.len() {
+        target_offsets[i] = add_u32(target_offsets[i], target_offsets[i - 1])?;
     }
-    store_words_at(destination, destination_base, target_offset_start, &target_offsets)?;
-    validate_dendritic_branch_plan(destination, destination_base, range, neuron_count)
+    store_words_at(dest, base, target_offset_start, &target_offsets)?;
+    validate_dendritic_branch_plan(dest, base, range, neuron_count)
 }
 
 fn validate_dendritic_branch_plan(
-    immutable_plan_words: &[u32],
-    immutable_plan_base: u32,
+    plan_words: &[u32],
+    plan_base: u32,
     range: &Range<u32>,
     neuron_count: u32,
-) -> Result<(), GpuClosedLoopError> {
-    let allocated_words =
-        usize::try_from(range.end - range.start).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let capacity = dendritic_branch_capacity(neuron_count)?;
-    let expected_words = dendritic_branch_plan_words(neuron_count)?;
-    if allocated_words < usize::try_from(expected_words).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)? {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let local_start =
-        usize::try_from(range.start - immutable_plan_base).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let local_end = local_start.checked_add(allocated_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let heap = immutable_plan_words.get(local_start..local_end).ok_or(GpuClosedLoopError::MalformedUpload)?;
-    let count = *heap.first().ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if count > capacity {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let target_offset_count = usize::try_from(neuron_count)
-        .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-        .checked_add(1)
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let target_offsets = heap.get(1..1 + target_offset_count).ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if target_offsets.first() != Some(&0)
-        || target_offsets.last() != Some(&count)
-        || target_offsets.windows(2).any(|span| span[0] > span[1] || span[1] > count)
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let descriptor_start = range.start.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let descriptor_start = descriptor_start
-        .checked_add(u32::try_from(target_offset_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?)
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let input_start = descriptor_start
-        .checked_add(
-            capacity.checked_mul(GPU_DENDRITIC_BRANCH_RECORD_WORDS).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+) -> GpuResult<()> {
+    let allocated = to_usize(range.end - range.start)?;
+    let cap = dendritic_branch_capacity(neuron_count)?;
+    bail_if!(allocated < to_usize(dendritic_branch_plan_words(neuron_count)?)?, BAD);
+    let local_start = to_usize(range.start - plan_base)?;
+    let heap = plan_words.get(local_start..add_usize(local_start, allocated)?).ok_or(BAD)?;
+    let count = *heap.first().ok_or(BAD)?;
+    let target_offset_count = add_usize(to_usize(neuron_count)?, 1)?;
+    let target_offsets = heap.get(1..1 + target_offset_count).ok_or(BAD)?;
+    bail_if!(
+        count > cap
+            || target_offsets.first() != Some(&0)
+            || target_offsets.last() != Some(&count)
+            || target_offsets.windows(2).any(|w| w[0] > w[1] || w[1] > count),
+        BAD
+    );
+    let descriptor_start = add_u32(add_u32(range.start, 1)?, to_u32(target_offset_count)?)?;
+    let input_start = add_u32(descriptor_start, mul_u32(cap, GPU_DENDRITIC_BRANCH_RECORD_WORDS)?)?;
     for index in 0..count {
-        let descriptor_offset = descriptor_start
-            .checked_add(
-                index.checked_mul(GPU_DENDRITIC_BRANCH_RECORD_WORDS).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let descriptor =
-            read_pod_at::<GpuDendriticBranchRecord>(immutable_plan_words, immutable_plan_base, descriptor_offset)?;
-        if descriptor.target >= neuron_count
-            || descriptor.input_count == 0
-            || descriptor.input_count > MAX_DENDRITIC_INPUTS as u32
-            || !f32::from_bits(descriptor.threshold_bits).is_finite()
-            || !f32::from_bits(descriptor.output_gain_bits).is_finite()
-            || descriptor.reserved0 != 0
-            || descriptor.reserved1 != 0
-            || descriptor.reserved2 != 0
-            || descriptor.input_offset < input_start
-            || usize::try_from(descriptor.target)
-                .ok()
-                .and_then(|target| target_offsets.get(target))
-                .is_none_or(|start| index < *start)
-            || usize::try_from(descriptor.target)
-                .ok()
-                .and_then(|target| target_offsets.get(target + 1))
-                .is_none_or(|end| index >= *end)
-            || descriptor
-                .input_offset
-                .checked_add(
-                    descriptor
-                        .input_count
-                        .checked_mul(GPU_DENDRITIC_INPUT_RECORD_WORDS)
-                        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-                )
-                .is_none_or(|end| end > range.end)
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        for input_index in 0..descriptor.input_count {
-            let input = read_pod_at::<GpuDendriticInputRecord>(
-                immutable_plan_words,
-                immutable_plan_base,
-                descriptor
-                    .input_offset
-                    .checked_add(
-                        input_index
-                            .checked_mul(GPU_DENDRITIC_INPUT_RECORD_WORDS)
-                            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-                    )
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
+        let d = read_pod_at::<GpuDendriticBranchRecord>(
+            plan_words,
+            plan_base,
+            add_u32(descriptor_start, mul_u32(index, GPU_DENDRITIC_BRANCH_RECORD_WORDS)?)?,
+        )?;
+        let inp_words = mul_u32(d.input_count, GPU_DENDRITIC_INPUT_RECORD_WORDS)?;
+        bail_if!(
+            d.target >= neuron_count
+                || d.input_count == 0
+                || d.input_count > MAX_DENDRITIC_INPUTS as u32
+                || !f32::from_bits(d.threshold_bits).is_finite()
+                || !f32::from_bits(d.output_gain_bits).is_finite()
+                || (d.reserved0 | d.reserved1 | d.reserved2) != 0
+                || d.input_offset < input_start
+                || usize::try_from(d.target).ok().and_then(|t| target_offsets.get(t)).is_none_or(|&s| index < s)
+                || usize::try_from(d.target).ok().and_then(|t| target_offsets.get(t + 1)).is_none_or(|&e| index >= e)
+                || d.input_offset.checked_add(inp_words).is_none_or(|end| end > range.end),
+            BAD
+        );
+        for ii in 0..d.input_count {
+            let inp = read_pod_at::<GpuDendriticInputRecord>(
+                plan_words,
+                plan_base,
+                add_u32(d.input_offset, mul_u32(ii, GPU_DENDRITIC_INPUT_RECORD_WORDS)?)?,
             )?;
-            if input.source >= neuron_count
-                || !f32::from_bits(input.weight_bits).is_finite()
-                || input.reserved0 != 0
-                || input.reserved1 != 0
-            {
-                return Err(GpuClosedLoopError::MalformedUpload);
-            }
+            bail_if!(
+                inp.source >= neuron_count
+                    || !f32::from_bits(inp.weight_bits).is_finite()
+                    || (inp.reserved0 | inp.reserved1) != 0,
+                BAD
+            );
         }
     }
     Ok(())
@@ -652,18 +535,14 @@ fn make_learning_state(
     }
 }
 
-fn make_replay_spans(
-    local_synapse_ids: &[u32],
-    event_capacity: u32,
-) -> Result<Vec<GpuReplaySynapseSpanRecord>, GpuClosedLoopError> {
+fn make_replay_spans(local_synapse_ids: &[u32], event_capacity: u32) -> GpuResult<Vec<GpuReplaySynapseSpanRecord>> {
     local_synapse_ids
         .iter()
         .enumerate()
-        .map(|(index, local_synapse_id)| {
-            let index = u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        .map(|(i, &local_synapse_id)| {
             Ok(GpuReplaySynapseSpanRecord {
-                local_synapse_id: *local_synapse_id,
-                sample_start: index.checked_mul(event_capacity).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
+                local_synapse_id,
+                sample_start: mul_u32(to_u32(i)?, event_capacity)?,
                 sample_count: 0,
                 reserved: 0,
             })
@@ -676,46 +555,40 @@ fn validate_learning_slot_layout(
     record: &GpuBrainSlotRecord,
     counts: &GpuTypedCounts,
     ranges: &GpuSlotWordRanges,
-    immutable_plan_words: &[u32],
-    immutable_plan_base: u32,
-    immutable_weight_words: &[u32],
-    immutable_weight_base: u32,
-    mutable_state_words: &[u32],
-    mutable_state_base: u32,
-) -> Result<(), GpuClosedLoopError> {
-    let synapse_count = usize::try_from(record.synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let recurrent_count =
-        usize::try_from(record.recurrent_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let decoder_count = synapse_count.checked_sub(recurrent_count).ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if counts.synapse_learning_metadata != synapse_count
-        || counts.decoder_eligibility_metadata != decoder_count
-        || counts.plasticity_receptors == 0
-        || counts.memory_channel_plans != 1
-        || counts.memory_weight_indices == 0
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    plan_words: &[u32],
+    plan_base: u32,
+    weight_words: &[u32],
+    weight_base: u32,
+    mutable_words: &[u32],
+    mutable_base: u32,
+) -> GpuResult<()> {
+    let synapse_count = to_usize(record.synapse_count)?;
+    let recurrent_count = to_usize(record.recurrent_synapse_count)?;
+    let decoder_count = synapse_count.checked_sub(recurrent_count).ok_or(BAD)?;
+    bail_if!(
+        counts.synapse_learning_metadata != synapse_count
+            || counts.decoder_eligibility_metadata != decoder_count
+            || counts.plasticity_receptors == 0
+            || counts.memory_channel_plans != 1
+            || counts.memory_weight_indices == 0,
+        BAD
+    );
 
-    validate_active_range(immutable_weight_words, immutable_weight_base, &ranges.genetic_weight_words, synapse_count)?;
-    validate_active_range(immutable_weight_words, immutable_weight_base, &ranges.alpha_words, synapse_count)?;
-    validate_dendritic_branch_plan(
-        immutable_plan_words,
-        immutable_plan_base,
-        &ranges.dendritic_branch_words,
-        record.neuron_count,
-    )?;
-    for (range, active_words) in [
+    validate_active_range(weight_words, weight_base, &ranges.genetic_weight_words, synapse_count)?;
+    validate_active_range(weight_words, weight_base, &ranges.alpha_words, synapse_count)?;
+    validate_dendritic_branch_plan(plan_words, plan_base, &ranges.dendritic_branch_words, record.neuron_count)?;
+    for (range, active) in [
         (&ranges.memory_channel_plan_words, counts.memory_channel_plans * 8),
         (&ranges.memory_weight_index_words, counts.memory_weight_indices),
         (&ranges.receptor_words, counts.plasticity_receptors * 16),
         (&ranges.synapse_learning_metadata_words, counts.synapse_learning_metadata * 8),
         (&ranges.decoder_eligibility_metadata_words, counts.decoder_eligibility_metadata * 8),
         (&ranges.replay_plan_identity_words, 8),
-        (&ranges.sleep_parameter_words, counts.sleep_parameters * (std::mem::size_of::<GpuSleepParameterRecord>() / 4)),
+        (&ranges.sleep_parameter_words, counts.sleep_parameters * words_of::<GpuSleepParameterRecord>()),
     ] {
-        validate_active_range(immutable_plan_words, immutable_plan_base, range, active_words)?;
+        validate_active_range(plan_words, plan_base, range, active)?;
     }
-    for (range, active_words) in [
+    for (range, active) in [
         (&ranges.lifetime_weight_words, synapse_count),
         (&ranges.fast_weight_words, synapse_count),
         (&ranges.recurrent_eligibility_words, recurrent_count),
@@ -724,319 +597,250 @@ fn validate_learning_slot_layout(
         (&ranges.fast_weight_bank_1_words, synapse_count),
         (&ranges.recurrent_eligibility_bank_1_words, recurrent_count),
         (&ranges.decoder_eligibility_bank_1_words, decoder_count),
-        (&ranges.speech_payload_words, std::mem::size_of::<crate::GpuSpeechPayloadRecord>() / 4),
-        (&ranges.extension_words, std::mem::size_of::<GpuBrainSlotExtensionRecord>() / 4),
-        (&ranges.learning_state_words, std::mem::size_of::<GpuSlotLearningStateRecord>() / 4),
+        (&ranges.speech_payload_words, words_of::<crate::GpuSpeechPayloadRecord>()),
+        (&ranges.extension_words, words_of::<GpuBrainSlotExtensionRecord>()),
+        (&ranges.learning_state_words, words_of::<GpuSlotLearningStateRecord>()),
         (&ranges.pending_eligibility_words, GPU_PENDING_ELIGIBILITY_RECORD_WORDS as usize),
     ] {
-        validate_active_range(mutable_state_words, mutable_state_base, range, active_words)?;
+        validate_active_range(mutable_words, mutable_base, range, active)?;
     }
 
-    if record.genetic_weight_offset != ranges.genetic_weight_words.start
-        || record.alpha_offset != ranges.alpha_words.start
-        || record.lifetime_weight_offset != ranges.lifetime_weight_words.start
-        || record.fast_weight_offset != ranges.fast_weight_words.start
-        || record.recurrent_eligibility_offset != ranges.recurrent_eligibility_words.start
-        || record.decoder_eligibility_offset != ranges.decoder_eligibility_words.start
-        || record.extension_record_offset != ranges.extension_words.start
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    let ext: GpuBrainSlotExtensionRecord = read_pod_at(mutable_words, mutable_base, ranges.extension_words.start)?;
+    bail_if!(
+        (
+            record.genetic_weight_offset,
+            record.alpha_offset,
+            record.lifetime_weight_offset,
+            record.fast_weight_offset,
+            record.recurrent_eligibility_offset,
+            record.decoder_eligibility_offset,
+            record.extension_record_offset,
+        ) != (
+            ranges.genetic_weight_words.start,
+            ranges.alpha_words.start,
+            ranges.lifetime_weight_words.start,
+            ranges.fast_weight_words.start,
+            ranges.recurrent_eligibility_words.start,
+            ranges.decoder_eligibility_words.start,
+            ranges.extension_words.start,
+        ) || ext != make_slot_extension(ranges, counts, record.recurrent_synapse_count)?,
+        BAD
+    );
 
-    let extension: GpuBrainSlotExtensionRecord =
-        read_pod_at(mutable_state_words, mutable_state_base, ranges.extension_words.start)?;
-    if extension.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
-        || extension.projection_count
-            != u32::try_from(counts.projections).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-        || extension.decoder_synapse_local_start != record.recurrent_synapse_count
-        || extension.decoder_synapse_count
-            != u32::try_from(decoder_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-        || extension.receptor_offset != ranges.receptor_words.start
-        || extension.decoder_input_plan_offset != ranges.decoder_plan_words.start
-        || extension.decoder_metadata_offset != ranges.decoder_eligibility_metadata_words.start
-        || extension.synapse_metadata_offset != ranges.synapse_learning_metadata_words.start
-        || extension.recurrent_eligibility_bank_1_offset != ranges.recurrent_eligibility_bank_1_words.start
-        || extension.decoder_eligibility_bank_1_offset != ranges.decoder_eligibility_bank_1_words.start
-        || extension.fast_bank_1_offset != ranges.fast_weight_bank_1_words.start
-        || extension.lifetime_bank_1_offset != ranges.lifetime_weight_bank_1_words.start
-        || extension.sleep_parameter_offset != ranges.sleep_parameter_words.start
-        || extension.memory_plan_offset != ranges.memory_channel_plan_words.start
-        || extension.memory_weight_map_offset != ranges.memory_weight_index_words.start
-        || extension.learning_state_offset != ranges.learning_state_words.start
-        || extension.pending_eligibility_offset != ranges.pending_eligibility_words.start
-        || extension.replay_plan_identity_offset != ranges.replay_plan_identity_words.start
-        || extension.reserved0 != ranges.speech_payload_words.start
-        || extension.reserved1 != ranges.dendritic_branch_words.start
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-
-    let state: GpuSlotLearningStateRecord =
-        read_pod_at(mutable_state_words, mutable_state_base, extension.learning_state_offset)?;
+    let state: GpuSlotLearningStateRecord = read_pod_at(mutable_words, mutable_base, ext.learning_state_offset)?;
     let learning_schema = u32::from(alife_core::SchemaVersions::CURRENT.learning.raw());
-    let active_weight_generation = join_u64(state.active_weight_generation_lo, state.active_weight_generation_hi);
-    let active_eligibility_generation =
-        join_u64(state.active_eligibility_generation_lo, state.active_eligibility_generation_hi);
-    let replay_generation = join_u64(state.replay_generation_lo, state.replay_generation_hi);
-    let transaction_generation = join_u64(state.transaction_generation_lo, state.transaction_generation_hi);
-    if state.schema_version != learning_schema
-        || state.active_weight_bank > 1
-        || state.active_eligibility_bank > 1
-        || state.pending_valid > 1
-        || active_weight_generation == 0
-        || active_eligibility_generation == 0
-        || replay_generation == 0
-        || transaction_generation == 0
-        || state.replay_event_capacity == 0
-        || state.replay_span_count
-            != u32::try_from(counts.replay_capture_synapses).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-        || state.replay_span_count == 0
-        || state.replay_sample_capacity
-            != state
-                .replay_event_capacity
-                .checked_mul(state.replay_span_count)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-        || state.replay_cursor >= state.replay_event_capacity
-        || state.replay_event_count > state.replay_event_capacity
-        || state.replay_event_rows_offset != ranges.replay_event_words.start
-        || state.replay_sample_offset != ranges.replay_sample_words.start
-        || state.replay_span_offset != ranges.replay_span_words.start
-        || state.replay_plan_identity_offset != ranges.replay_plan_identity_words.start
-        || state.pending_eligibility_offset != ranges.pending_eligibility_words.start
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    bail_if!(
+        state.schema_version != learning_schema
+            || state.active_weight_bank > 1
+            || state.active_eligibility_bank > 1
+            || state.pending_valid > 1
+            || join_u64(state.active_weight_generation_lo, state.active_weight_generation_hi) == 0
+            || join_u64(state.active_eligibility_generation_lo, state.active_eligibility_generation_hi) == 0
+            || join_u64(state.replay_generation_lo, state.replay_generation_hi) == 0
+            || join_u64(state.transaction_generation_lo, state.transaction_generation_hi) == 0
+            || state.replay_event_capacity == 0
+            || state.replay_span_count != to_u32(counts.replay_capture_synapses)?
+            || state.replay_span_count == 0
+            || state.replay_sample_capacity != mul_u32(state.replay_event_capacity, state.replay_span_count)?
+            || state.replay_cursor >= state.replay_event_capacity
+            || state.replay_event_count > state.replay_event_capacity
+            || (
+                state.replay_event_rows_offset,
+                state.replay_sample_offset,
+                state.replay_span_offset,
+                state.replay_plan_identity_offset,
+                state.pending_eligibility_offset,
+            ) != (
+                ranges.replay_event_words.start,
+                ranges.replay_sample_words.start,
+                ranges.replay_span_words.start,
+                ranges.replay_plan_identity_words.start,
+                ranges.pending_eligibility_words.start,
+            ),
+        BAD
+    );
 
-    let event_words = usize::try_from(state.replay_event_capacity)
-        .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-        .checked_mul(std::mem::size_of::<super::GpuReplayEventRecord>() / 4)
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    validate_active_range(mutable_state_words, mutable_state_base, &ranges.replay_event_words, event_words)?;
-    validate_active_range(
-        mutable_state_words,
-        mutable_state_base,
-        &ranges.replay_sample_words,
-        usize::try_from(state.replay_sample_capacity).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-    )?;
-    validate_active_range(
-        mutable_state_words,
-        mutable_state_base,
-        &ranges.replay_span_words,
-        usize::try_from(state.replay_span_count)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_mul(std::mem::size_of::<GpuReplaySynapseSpanRecord>() / 4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-    )?;
+    for (range, active) in [
+        (
+            &ranges.replay_event_words,
+            mul_usize(to_usize(state.replay_event_capacity)?, words_of::<super::GpuReplayEventRecord>())?,
+        ),
+        (&ranges.replay_sample_words, to_usize(state.replay_sample_capacity)?),
+        (
+            &ranges.replay_span_words,
+            mul_usize(to_usize(state.replay_span_count)?, words_of::<GpuReplaySynapseSpanRecord>())?,
+        ),
+    ] {
+        validate_active_range(mutable_words, mutable_base, range, active)?;
+    }
 
     let receptors = read_pod_prefix::<GpuPlasticityReceptorRecord>(
-        immutable_plan_words,
-        immutable_plan_base,
+        plan_words,
+        plan_base,
         &ranges.receptor_words,
         counts.plasticity_receptors,
     )?;
-    for receptor in &receptors {
-        let finite = [
-            receptor.eligibility_decay,
-            receptor.learning_rate,
-            receptor.sleep_replay_rate,
-            receptor.normalization_rate,
-            receptor.fast_min,
-            receptor.fast_max,
-        ]
-        .into_iter()
-        .chain(receptor.receptor_weights)
-        .all(f32::is_finite);
-        if !finite
-            || !(0.0..=1.0).contains(&receptor.eligibility_decay)
-            || !(0.0..=1.0).contains(&receptor.learning_rate)
-            || !(0.0..=1.0).contains(&receptor.sleep_replay_rate)
-            || !(0.0..=1.0).contains(&receptor.normalization_rate)
-            || !(-8.0..=8.0).contains(&receptor.fast_min)
-            || !(-8.0..=8.0).contains(&receptor.fast_max)
-            || receptor.fast_min >= receptor.fast_max
-            || receptor.reserved != [0.0; 2]
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    for r in &receptors {
+        let unit = [r.eligibility_decay, r.learning_rate, r.sleep_replay_rate, r.normalization_rate];
+        let finite = unit.into_iter().chain([r.fast_min, r.fast_max]).chain(r.receptor_weights).all(f32::is_finite);
+        bail_if!(
+            !finite
+                || !unit.into_iter().all(|v| (0.0..=1.0).contains(&v))
+                || !(-8.0..=8.0).contains(&r.fast_min)
+                || !(-8.0..=8.0).contains(&r.fast_max)
+                || r.fast_min >= r.fast_max
+                || r.reserved != [0.0; 2],
+            BAD
+        );
     }
-    let disabled_receptor = receptors.first().ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if disabled_receptor.learning_rate.to_bits() != 0
-        || disabled_receptor.sleep_replay_rate.to_bits() != 0
-        || disabled_receptor.normalization_rate.to_bits() != 0
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    let disabled = receptors.first().ok_or(BAD)?;
+    bail_if!(
+        (disabled.learning_rate.to_bits()
+            | disabled.sleep_replay_rate.to_bits()
+            | disabled.normalization_rate.to_bits())
+            != 0,
+        BAD
+    );
 
-    let synapse_metadata = read_pod_prefix::<GpuSynapseLearningMetadata>(
-        immutable_plan_words,
-        immutable_plan_base,
+    let synapse_meta = read_pod_prefix::<GpuSynapseLearningMetadata>(
+        plan_words,
+        plan_base,
         &ranges.synapse_learning_metadata_words,
         synapse_count,
     )?;
-    let route_metadata = read_pod_prefix::<super::GpuRouteMetadataRecord>(
-        immutable_plan_words,
-        immutable_plan_base,
+    let route_meta = read_pod_prefix::<super::GpuRouteMetadataRecord>(
+        plan_words,
+        plan_base,
         &ranges.route_metadata_words,
         counts.route_metadata,
     )?;
-    let route_indices = validate_active_range(
-        immutable_plan_words,
-        immutable_plan_base,
-        &ranges.route_index_words,
-        record.recurrent_synapse_count as usize,
-    )?;
-    let mut route_has_withdrawn = vec![false; route_metadata.len()];
-    for (index, row) in synapse_metadata.iter().enumerate() {
-        let index = u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let recurrent = index < record.recurrent_synapse_count;
-        let expected_eligibility = if recurrent { index } else { index - record.recurrent_synapse_count };
-        let expected_decoder_metadata = if recurrent { u32::MAX } else { expected_eligibility };
-        if row.global_synapse_id != index
-            || row.kind != if recurrent { 1 } else { 2 }
-            || row.source_neuron >= record.neuron_count
-            || row.target_neuron >= record.neuron_count
-            || usize::try_from(row.receptor_index).ok().is_none_or(|value| value >= receptors.len())
-            || row.eligibility_local_index != expected_eligibility
-            || row.decoder_metadata_local_or_max != expected_decoder_metadata
-            || (row.reserved != 0 && !(recurrent && row.reserved == 1 && row.receptor_index == 0))
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    let route_indices = validate_active_range(plan_words, plan_base, &ranges.route_index_words, recurrent_count)?;
+    let mut route_has_withdrawn = vec![false; route_meta.len()];
+    for (i, row) in synapse_meta.iter().enumerate() {
+        let idx = to_u32(i)?;
+        let recurrent = idx < record.recurrent_synapse_count;
+        let expected_elig = if recurrent { idx } else { idx - record.recurrent_synapse_count };
+        bail_if!(
+            row.global_synapse_id != idx
+                || row.kind != if recurrent { 1 } else { 2 }
+                || row.source_neuron >= record.neuron_count
+                || row.target_neuron >= record.neuron_count
+                || usize::try_from(row.receptor_index).ok().is_none_or(|v| v >= receptors.len())
+                || row.eligibility_local_index != expected_elig
+                || row.decoder_metadata_local_or_max != if recurrent { u32::MAX } else { expected_elig }
+                || (row.reserved != 0 && !(recurrent && row.reserved == 1 && row.receptor_index == 0)),
+            BAD
+        );
         if recurrent && row.reserved != 0 {
-            let route_index = *route_indices.get(index as usize).ok_or(GpuClosedLoopError::MalformedUpload)?;
-            let slot = route_metadata
-                .get(route_index as usize)
-                .filter(|entry| entry.route_index == route_index)
-                .map(|_| route_index as usize)
-                .or_else(|| route_metadata.iter().position(|entry| entry.route_index == route_index))
-                .ok_or(GpuClosedLoopError::MalformedUpload)?;
+            let ri = *route_indices.get(i).ok_or(BAD)?;
+            let slot = route_meta
+                .get(ri as usize)
+                .filter(|e| e.route_index == ri)
+                .map(|_| ri as usize)
+                .or_else(|| route_meta.iter().position(|e| e.route_index == ri))
+                .ok_or(BAD)?;
             route_has_withdrawn[slot] = true;
         }
     }
-    for (entry, &has_withdrawn) in route_metadata.iter().zip(&route_has_withdrawn) {
-        if entry.reserved0 != u32::from(has_withdrawn) || entry.reserved1 != 0 {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-    }
+    bail_if!(
+        route_meta.iter().zip(&route_has_withdrawn).any(|(e, &w)| e.reserved0 != u32::from(w) || e.reserved1 != 0),
+        BAD
+    );
 
-    let decoder_metadata = read_pod_prefix::<GpuDecoderEligibilityMetadata>(
-        immutable_plan_words,
-        immutable_plan_base,
+    let decoder_meta = read_pod_prefix::<GpuDecoderEligibilityMetadata>(
+        plan_words,
+        plan_base,
         &ranges.decoder_eligibility_metadata_words,
         decoder_count,
     )?;
-    for (index, row) in decoder_metadata.iter().enumerate() {
-        let local = u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let global = record.recurrent_synapse_count.checked_add(local).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let synapse = synapse_metadata.get(global as usize).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        if row.global_synapse_id != global
-            || !(1..=4).contains(&row.decoder_head)
-            || (row.decoder_head == 4 && !(36..54).contains(&row.input_lane))
-            || row.family >= 8
-            || row.receptor_index != synapse.receptor_index
-            || row.eligibility_local_index != local
-            || row.reserved != 0
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    for (i, row) in decoder_meta.iter().enumerate() {
+        let local = to_u32(i)?;
+        let global = add_u32(record.recurrent_synapse_count, local)?;
+        let syn = synapse_meta.get(global as usize).ok_or(BAD)?;
+        bail_if!(
+            row.global_synapse_id != global
+                || !(1..=4).contains(&row.decoder_head)
+                || (row.decoder_head == 4 && !(36..54).contains(&row.input_lane))
+                || row.family >= 8
+                || row.receptor_index != syn.receptor_index
+                || row.eligibility_local_index != local
+                || row.reserved != 0,
+            BAD
+        );
     }
 
-    let memory_plan: GpuMemoryChannelPlan =
-        read_pod_at(immutable_plan_words, immutable_plan_base, ranges.memory_channel_plan_words.start)?;
-    if !memory_plan.has_valid_gain_contract()
-        || memory_plan.target_latent_lane_start != 24
-        || memory_plan.family_value_lane_start != 32
-        || memory_plan.decoder_input_stride != 36
-        || memory_plan.memory_decoder_synapse_count as usize != counts.memory_weight_indices
-        || counts.memory_weight_indices < 96
-        || !counts.memory_weight_indices.is_multiple_of(8)
-        || memory_plan.reserved != [0; 2]
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let memory_map = validate_active_range(
-        immutable_plan_words,
-        immutable_plan_base,
-        &ranges.memory_weight_index_words,
-        counts.memory_weight_indices,
-    )?;
+    let mem_plan: GpuMemoryChannelPlan = read_pod_at(plan_words, plan_base, ranges.memory_channel_plan_words.start)?;
+    bail_if!(
+        !mem_plan.has_valid_gain_contract()
+            || mem_plan.target_latent_lane_start != 24
+            || mem_plan.family_value_lane_start != 32
+            || mem_plan.decoder_input_stride != 36
+            || mem_plan.memory_decoder_synapse_count as usize != counts.memory_weight_indices
+            || counts.memory_weight_indices < 96
+            || !counts.memory_weight_indices.is_multiple_of(8)
+            || mem_plan.reserved != [0; 2],
+        BAD
+    );
+    let mem_map =
+        validate_active_range(plan_words, plan_base, &ranges.memory_weight_index_words, counts.memory_weight_indices)?;
     let rows_per_family = counts.memory_weight_indices / 8;
-    let mut seen_memory_rows = vec![false; decoder_count];
-    for (map_index, global_synapse_id) in memory_map.iter().copied().enumerate() {
-        let decoder_local = global_synapse_id
-            .checked_sub(record.recurrent_synapse_count)
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or(GpuClosedLoopError::MalformedUpload)?;
-        let expected_family = map_index / rows_per_family;
-        let metadata = decoder_metadata.get(decoder_local).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        if seen_memory_rows[decoder_local]
-            || metadata.global_synapse_id != global_synapse_id
-            || metadata.decoder_head != 2
-            || metadata.family as usize != expected_family
-            || !(24..36).contains(&metadata.input_lane)
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        seen_memory_rows[decoder_local] = true;
+    let mut seen_mem = vec![false; decoder_count];
+    for (mi, &global_id) in mem_map.iter().enumerate() {
+        let dec_local =
+            global_id.checked_sub(record.recurrent_synapse_count).and_then(|v| usize::try_from(v).ok()).ok_or(BAD)?;
+        let meta = decoder_meta.get(dec_local).ok_or(BAD)?;
+        bail_if!(
+            seen_mem[dec_local]
+                || meta.global_synapse_id != global_id
+                || meta.decoder_head != 2
+                || meta.family as usize != mi / rows_per_family
+                || !(24..36).contains(&meta.input_lane),
+            BAD
+        );
+        seen_mem[dec_local] = true;
     }
-    if decoder_metadata
-        .iter()
-        .enumerate()
-        .any(|(index, metadata)| (metadata.decoder_head == 2) != seen_memory_rows[index])
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    bail_if!(decoder_meta.iter().enumerate().any(|(i, m)| (m.decoder_head == 2) != seen_mem[i]), BAD);
 
-    let replay_identity: GpuReplayCaptureIdentityRecord =
-        read_pod_at(immutable_plan_words, immutable_plan_base, ranges.replay_plan_identity_words.start)?;
-    if replay_identity.replay_capture_plan_digest.iter().all(|word| *word == 0) {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-
-    if counts.sleep_parameters != 1 {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let sleep: GpuSleepParameterRecord =
-        read_pod_at(immutable_plan_words, immutable_plan_base, ranges.sleep_parameter_words.start)?;
-    if sleep.schema_version != crate::GPU_SLEEP_PARAMETER_SCHEMA_VERSION
-        || ![sleep.staging_rate, sleep.weight_limit, sleep.fast_decay_rate].into_iter().all(f32::is_finite)
-        || !(0.0..=1.0).contains(&sleep.staging_rate)
-        || !(0.0..=8.0).contains(&sleep.weight_limit)
-        || sleep.weight_limit == 0.0
-        || !(0.0..=1.0).contains(&sleep.fast_decay_rate)
-        || sleep.eligibility_reset_policy != 1
-        || sleep.replay_consume_policy != 1
-        || sleep.reserved != [0; 2]
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
+    let replay_id: GpuReplayCaptureIdentityRecord =
+        read_pod_at(plan_words, plan_base, ranges.replay_plan_identity_words.start)?;
+    bail_if!(replay_id.replay_capture_plan_digest == [0; 8] || counts.sleep_parameters != 1, BAD);
+    let sleep: GpuSleepParameterRecord = read_pod_at(plan_words, plan_base, ranges.sleep_parameter_words.start)?;
+    bail_if!(
+        sleep.schema_version != crate::GPU_SLEEP_PARAMETER_SCHEMA_VERSION
+            || ![sleep.staging_rate, sleep.weight_limit, sleep.fast_decay_rate].into_iter().all(f32::is_finite)
+            || !(0.0..=1.0).contains(&sleep.staging_rate)
+            || !(0.0..=8.0).contains(&sleep.weight_limit)
+            || sleep.weight_limit == 0.0
+            || !(0.0..=1.0).contains(&sleep.fast_decay_rate)
+            || sleep.eligibility_reset_policy != 1
+            || sleep.replay_consume_policy != 1
+            || sleep.reserved != [0; 2],
+        BAD
+    );
 
     let replay_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
-        mutable_state_words,
-        mutable_state_base,
+        mutable_words,
+        mutable_base,
         &ranges.replay_span_words,
         counts.replay_capture_synapses,
     )?;
     let mut seen = vec![false; synapse_count];
-    for (index, span) in replay_spans.iter().enumerate() {
-        let local = usize::try_from(span.local_synapse_id).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let expected_start = u32::try_from(index)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_mul(state.replay_event_capacity)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let receptor = synapse_metadata.get(local).and_then(|metadata| receptors.get(metadata.receptor_index as usize));
-        if local >= seen.len()
-            || seen[local]
-            || span.sample_start != expected_start
-            || span.sample_count > state.replay_event_count
-            || span.sample_count > state.replay_event_capacity
-            || span.reserved != 0
-            || receptor.is_none_or(|row| {
-                row.learning_rate == 0.0 && row.sleep_replay_rate == 0.0 && row.normalization_rate == 0.0
-            })
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    for (i, span) in replay_spans.iter().enumerate() {
+        let local = to_usize(span.local_synapse_id)?;
+        let expected_start = mul_u32(to_u32(i)?, state.replay_event_capacity)?;
+        let receptor = synapse_meta.get(local).and_then(|m| receptors.get(m.receptor_index as usize));
+        bail_if!(
+            local >= seen.len()
+                || seen[local]
+                || span.sample_start != expected_start
+                || span.sample_count > state.replay_event_count
+                || span.sample_count > state.replay_event_capacity
+                || span.reserved != 0
+                || receptor.is_none_or(|r| r.learning_rate == 0.0
+                    && r.sleep_replay_rate == 0.0
+                    && r.normalization_rate == 0.0),
+            BAD
+        );
         seen[local] = true;
     }
     Ok(())
@@ -1047,42 +851,23 @@ pub(crate) fn validate_active_range<'a>(
     heap_base: u32,
     range: &Range<u32>,
     active_words: usize,
-) -> Result<&'a [u32], GpuClosedLoopError> {
-    if range.start > range.end || range.start < heap_base {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let heap_words = u32::try_from(heap.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let heap_end = heap_base.checked_add(heap_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    if range.end > heap_end {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let local_start = usize::try_from(range.start - heap_base).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    let allocated_words =
-        usize::try_from(range.end - range.start).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-    if allocated_words < active_words {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let active_end = local_start.checked_add(active_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let allocated_end = local_start.checked_add(allocated_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let allocated = heap.get(local_start..allocated_end).ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if allocated[active_words..].iter().any(|word| *word != 0) {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    heap.get(local_start..active_end).ok_or(GpuClosedLoopError::MalformedUpload)
+) -> GpuResult<&'a [u32]> {
+    bail_if!(
+        range.start > range.end || range.start < heap_base || range.end > add_u32(heap_base, to_u32(heap.len())?)?,
+        BAD
+    );
+    let (local_start, allocated_words) = (to_usize(range.start - heap_base)?, to_usize(range.end - range.start)?);
+    bail_if!(allocated_words < active_words, BAD);
+    let allocated = heap.get(local_start..add_usize(local_start, allocated_words)?).ok_or(BAD)?;
+    bail_if!(allocated[active_words..].iter().any(|&w| w != 0), BAD);
+    Ok(&allocated[..active_words])
 }
 
-fn read_pod_at<T: bytemuck::Pod + Copy>(
-    heap: &[u32],
-    heap_base: u32,
-    absolute_start: u32,
-) -> Result<T, GpuClosedLoopError> {
-    let words = std::mem::size_of::<T>() / 4;
-    let range = absolute_start
-        ..absolute_start
-            .checked_add(u32::try_from(words).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let words = validate_active_range(heap, heap_base, &range, words)?;
-    Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(words)))
+fn read_pod_at<T: bytemuck::Pod + Copy>(heap: &[u32], heap_base: u32, absolute_start: u32) -> GpuResult<T> {
+    let words = words_of::<T>();
+    let slice =
+        validate_active_range(heap, heap_base, &(absolute_start..add_u32(absolute_start, to_u32(words)?)?), words)?;
+    Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(slice)))
 }
 
 fn read_pod_prefix<T: bytemuck::Pod + Copy>(
@@ -1090,18 +875,22 @@ fn read_pod_prefix<T: bytemuck::Pod + Copy>(
     heap_base: u32,
     range: &Range<u32>,
     count: usize,
-) -> Result<Vec<T>, GpuClosedLoopError> {
-    let words_per_record = std::mem::size_of::<T>() / 4;
-    let active_words = count.checked_mul(words_per_record).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let words = validate_active_range(heap, heap_base, range, active_words)?;
-    Ok(words
-        .chunks_exact(words_per_record)
-        .map(|chunk| bytemuck::pod_read_unaligned(bytemuck::cast_slice(chunk)))
-        .collect())
+) -> GpuResult<Vec<T>> {
+    let wpr = words_of::<T>();
+    let words = validate_active_range(heap, heap_base, range, mul_usize(count, wpr)?)?;
+    Ok(words.chunks_exact(wpr).map(|c| bytemuck::pod_read_unaligned(bytemuck::cast_slice(c))).collect())
 }
 
-const fn join_u64(lo: u32, hi: u32) -> u64 {
-    lo as u64 | ((hi as u64) << 32)
+fn map_pod_prefix<T: bytemuck::Pod + Copy>(
+    heap: &mut [u32],
+    heap_base: u32,
+    range: &Range<u32>,
+    count: usize,
+    f: impl FnOnce(&mut [T]) -> GpuResult<()>,
+) -> GpuResult<()> {
+    let mut rows = read_pod_prefix::<T>(heap, heap_base, range, count)?;
+    f(&mut rows)?;
+    store_pod_slice_at(heap, heap_base, range.start, &rows)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1109,6 +898,7 @@ pub enum GpuBufferAccess {
     ReadOnly,
     ReadWrite,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuClassBucketBufferRole {
     BrainSlots,
@@ -1121,11 +911,13 @@ pub enum GpuClassBucketBufferRole {
     UploadStaging,
     CompactReadback,
 }
+
 impl GpuClassBucketBufferRole {
     pub const fn is_staging_or_readback(self) -> bool {
         matches!(self, Self::UploadStaging | Self::CompactReadback)
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuClassBucketBufferManifestEntry {
     pub group: u32,
@@ -1139,11 +931,11 @@ pub struct GpuClassBucketBufferManifestEntry {
 pub const fn neural_binding_manifest() -> [GpuClassBucketBufferManifestEntry; 7] {
     use GpuBufferAccess::*;
     use GpuClassBucketBufferRole::*;
-    const fn entry(
+    const fn e(
         binding: u32,
         role: GpuClassBucketBufferRole,
         access: GpuBufferAccess,
-        minimum_binding_size_bytes: u64,
+        min: u64,
     ) -> GpuClassBucketBufferManifestEntry {
         GpuClassBucketBufferManifestEntry {
             group: 0,
@@ -1151,17 +943,17 @@ pub const fn neural_binding_manifest() -> [GpuClassBucketBufferManifestEntry; 7]
             role,
             access,
             neural_pipeline_bindable: true,
-            minimum_binding_size_bytes,
+            minimum_binding_size_bytes: min,
         }
     }
     [
-        entry(0, BrainSlots, ReadOnly, 144),
-        entry(1, PhenotypeIdentities, ReadOnly, 32),
-        entry(2, ImmutablePlanWords, ReadOnly, 4),
-        entry(3, ImmutableWeightWords, ReadOnly, 4),
-        entry(4, DispatchHeaderWords, ReadOnly, 4),
-        entry(5, FramePayloadWords, ReadWrite, 4),
-        entry(6, MutableStateWords, ReadWrite, 4),
+        e(0, BrainSlots, ReadOnly, 144),
+        e(1, PhenotypeIdentities, ReadOnly, 32),
+        e(2, ImmutablePlanWords, ReadOnly, 4),
+        e(3, ImmutableWeightWords, ReadOnly, 4),
+        e(4, DispatchHeaderWords, ReadOnly, 4),
+        e(5, FramePayloadWords, ReadWrite, 4),
+        e(6, MutableStateWords, ReadWrite, 4),
     ]
 }
 
@@ -1197,26 +989,22 @@ pub(crate) struct GpuFixedSlotRanges {
 }
 
 impl GpuFixedSlotRanges {
-    /// The following 16 scratch words are used during a tick. They are
-    /// neither checkpoint data nor zero padding in a full mutable capture.
-    pub(crate) fn kv_words(&self) -> Result<Range<u32>, GpuClosedLoopError> {
+    pub(crate) fn kv_words(&self) -> GpuResult<Range<u32>> {
         let all = &self.layout.vnext_state_words;
-        if all.start < self.mutable_state_words.start
-            || all.end > self.mutable_state_words.end
-            || all.len() < GPU_VNEXT_KV_WORDS as usize
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+        bail_if!(
+            all.start < self.mutable_state_words.start
+                || all.end > self.mutable_state_words.end
+                || all.len() < GPU_VNEXT_KV_WORDS as usize,
+            BAD
+        );
         Ok(all.start..all.start + GPU_VNEXT_KV_WORDS)
     }
 
-    /// Decode the persistent matrix from the same device cut as the weights.
-    /// The resident host topology only describes the initial matrix.
     pub(crate) fn capture_vnext_kv(
         &self,
         mutable_words: &[u32],
         checkpoint: &mut crate::GpuV11Checkpoint,
-    ) -> Result<(), GpuClosedLoopError> {
+    ) -> GpuResult<()> {
         if checkpoint.vnext_config.kv_scratchpad_enabled {
             let bits = validate_active_range(
                 mutable_words,
@@ -1225,9 +1013,7 @@ impl GpuFixedSlotRanges {
                 GPU_VNEXT_KV_WORDS as usize,
             )?;
             let values: &[f32] = bytemuck::cast_slice(bits);
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(GpuClosedLoopError::MalformedUpload);
-            }
+            bail_if!(values.iter().any(|v| !v.is_finite()), BAD);
             checkpoint.vnext_kv_scratchpad.clear();
             checkpoint.vnext_kv_scratchpad.extend_from_slice(values);
         }
@@ -1240,24 +1026,13 @@ impl GpuFixedSlotRanges {
     }
 
     pub(crate) fn full_scrub_ranges(&self) -> [(GpuFixedArenaHeap, Range<u64>); 5] {
+        let to_bytes = |r: &Range<u32>| u64::from(r.start) * 4..u64::from(r.end) * 4;
         [
             (GpuFixedArenaHeap::BrainSlots, self.brain_slot_bytes.clone()),
             (GpuFixedArenaHeap::PhenotypeIdentities, self.identity_bytes.clone()),
-            (
-                GpuFixedArenaHeap::ImmutablePlanWords,
-                words_to_bytes(self.immutable_plan_words.clone())
-                    .expect("validated fixed plan word range converts to bytes"),
-            ),
-            (
-                GpuFixedArenaHeap::ImmutableWeightWords,
-                words_to_bytes(self.immutable_weight_words.clone())
-                    .expect("validated fixed weight word range converts to bytes"),
-            ),
-            (
-                GpuFixedArenaHeap::MutableStateWords,
-                words_to_bytes(self.mutable_state_words.clone())
-                    .expect("validated fixed mutable word range converts to bytes"),
-            ),
+            (GpuFixedArenaHeap::ImmutablePlanWords, to_bytes(&self.immutable_plan_words)),
+            (GpuFixedArenaHeap::ImmutableWeightWords, to_bytes(&self.immutable_weight_words)),
+            (GpuFixedArenaHeap::MutableStateWords, to_bytes(&self.mutable_state_words)),
         ]
     }
 }
@@ -1275,6 +1050,20 @@ pub(crate) struct GpuFixedArenaBufferSizes {
     pub(crate) aggregate: u64,
 }
 
+impl GpuFixedArenaBufferSizes {
+    const fn storage_buffers(self) -> [u64; 7] {
+        [
+            self.brain_slots,
+            self.phenotype_identities,
+            self.immutable_plan_words,
+            self.immutable_weight_words,
+            self.dispatch_header_words,
+            self.frame_payload_words,
+            self.mutable_state_words,
+        ]
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct GpuFixedClassArenaPlan {
     capacity: BrainCapacityClass,
@@ -1290,232 +1079,113 @@ impl GpuFixedClassArenaPlan {
         capacity: BrainCapacityClass,
         slot_capacity: u32,
         aggregate_resident_ceiling_bytes: u64,
-    ) -> Result<Self, GpuClosedLoopError> {
+    ) -> GpuResult<Self> {
         capacity.validate_contract().map_err(|_| GpuClosedLoopError::LayoutMismatch)?;
-        if slot_capacity == 0 {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
-        let execution = capacity.execution();
-        if slot_capacity > execution.required_max_compute_workgroups_per_dimension() {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
-        let n = execution.max_neurons();
-        let total = execution.max_total_synapses();
-        let recurrent = execution.max_recurrent_synapses();
-        let candidate_decoder = execution.max_action_decoder_synapses();
-        let decoder = candidate_decoder
-            .checked_add(execution.max_memory_decoder_synapses())
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let tiles = execution.max_active_tiles();
-        let candidates = u32::from(execution.max_candidates());
-        let encoder_assignments = n.checked_mul(2).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let exec = capacity.execution();
+        bail_if!(slot_capacity == 0 || slot_capacity > exec.required_max_compute_workgroups_per_dimension(), CAP);
+        let (n, total, recurrent) = (exec.max_neurons(), exec.max_total_synapses(), exec.max_recurrent_synapses());
+        let cand_dec = exec.max_action_decoder_synapses();
+        let decoder = add_u32(cand_dec, exec.max_memory_decoder_synapses())?;
+        let (tiles, candidates) = (exec.max_active_tiles(), u32::from(exec.max_candidates()));
+        let enc_assigns = mul_u32(n, 2)?;
+        let align = exec.storage_offset_alignment_bytes();
 
-        let mut cursor = 0_u32;
-        let encoder_plan_words = span_u32(&mut cursor, 8)?;
-        let encoder_assignment_words =
-            span_u32(&mut cursor, encoder_assignments.checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let encoder_target_offset_words =
-            span_u32(&mut cursor, encoder_assignments.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let neuron_dynamics_words =
-            span_u32(&mut cursor, n.checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let projection_words =
-            span_u32(&mut cursor, tiles.checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let route_metadata_words =
-            span_u32(&mut cursor, tiles.checked_mul(12).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let target_offset_words =
-            span_u32(&mut cursor, n.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let source_index_words = span_u32(&mut cursor, recurrent)?;
-        let route_index_words = span_u32(&mut cursor, recurrent)?;
-        let decoder_plan_words = span_u32(&mut cursor, 8)?;
-        let decoder_family_words = span_u32(&mut cursor, 8 * 8)?;
-        let decoder_weight_index_words =
-            span_u32(&mut cursor, candidate_decoder.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let memory_channel_plan_words = span_u32(&mut cursor, 8)?;
-        let memory_weight_index_words = span_u32(&mut cursor, execution.max_memory_decoder_synapses())?;
-        let receptor_words = span_u32(
-            &mut cursor,
-            tiles
-                .checked_add(4)
-                .and_then(|count| count.checked_mul(16))
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let synapse_learning_metadata_words =
-            span_u32(&mut cursor, total.checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let decoder_eligibility_metadata_words =
-            span_u32(&mut cursor, decoder.checked_mul(8).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let replay_plan_identity_words = span_u32(&mut cursor, 8)?;
-        let sleep_parameter_words = span_u32(
-            &mut cursor,
-            u32::try_from(std::mem::size_of::<GpuSleepParameterRecord>() / 4)
-                .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let dendritic_branch_words = span_u32(&mut cursor, dendritic_branch_plan_words(n)?)?;
-        let vnext_plan_words = span_u32(&mut cursor, vnext_plan_words(n)?)?;
-        let immutable_plan_stride = align_words(cursor, execution.storage_offset_alignment_bytes())?;
-
-        cursor = 0;
-        let genetic_weight_words = span_u32(&mut cursor, total)?;
-        let alpha_words = span_u32(&mut cursor, total)?;
-        let immutable_weight_stride = align_words(cursor, execution.storage_offset_alignment_bytes())?;
-
-        cursor = 0;
-        let activation_a_words = span_u32(&mut cursor, n)?;
-        let activation_b_words = span_u32(&mut cursor, n)?;
-        let accumulator_words = span_u32(&mut cursor, n)?;
-        let homeostasis_words = span_u32(&mut cursor, n.checked_mul(2).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)?;
-        let lifetime_weight_words = span_u32(&mut cursor, total)?;
-        let fast_weight_words = span_u32(&mut cursor, total)?;
-        let recurrent_eligibility_words = span_u32(&mut cursor, recurrent)?;
-        let decoder_eligibility_words = span_u32(&mut cursor, decoder)?;
-        let lifetime_weight_bank_1_words = span_u32(&mut cursor, total)?;
-        let fast_weight_bank_1_words = span_u32(&mut cursor, total)?;
-        let recurrent_eligibility_bank_1_words = span_u32(&mut cursor, recurrent)?;
-        let decoder_eligibility_bank_1_words = span_u32(&mut cursor, decoder)?;
-        let encoded_input_words = span_u32(&mut cursor, n)?;
-        let candidate_logit_words = span_u32(&mut cursor, candidates)?;
-        let diagnostic_words = span_u32(&mut cursor, 4)?;
-        let selection_words = span_u32(&mut cursor, 16)?;
-        let speech_payload_words = span_u32(&mut cursor, 4)?;
-        let extension_words = span_u32(&mut cursor, 20)?;
-        let learning_state_words = span_u32(&mut cursor, 24)?;
-        let pending_eligibility_words = span_u32(&mut cursor, GPU_PENDING_ELIGIBILITY_RECORD_WORDS)?;
-        let replay_event_words = span_u32(
-            &mut cursor,
-            execution
-                .max_replay_events()
-                .checked_mul(GPU_REPLAY_EVENT_RECORD_WORDS)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let replay_sample_words = span_u32(&mut cursor, execution.max_replay_eligibility_samples())?;
-        let replay_span_words = span_u32(
-            &mut cursor,
-            MAX_REPLAY_CAPTURE_SYNAPSES.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let vnext_state_words = span_u32(&mut cursor, GPU_VNEXT_STATE_WORDS)?;
-        let mutable_state_stride = align_words(cursor, execution.storage_offset_alignment_bytes())?;
-
+        let (mut pc, mut wc, mut mc) = (0_u32, 0_u32, 0_u32);
         let relative_layout = GpuSlotWordRanges {
-            encoder_plan_words,
-            encoder_assignment_words,
-            encoder_target_offset_words,
-            neuron_dynamics_words,
-            projection_words,
-            route_metadata_words,
-            target_offset_words,
-            source_index_words,
-            route_index_words,
-            decoder_plan_words,
-            decoder_family_words,
-            decoder_weight_index_words,
-            memory_channel_plan_words,
-            memory_weight_index_words,
-            receptor_words,
-            synapse_learning_metadata_words,
-            decoder_eligibility_metadata_words,
-            replay_plan_identity_words,
-            sleep_parameter_words,
-            dendritic_branch_words,
-            vnext_plan_words,
-            genetic_weight_words,
-            alpha_words,
-            activation_a_words,
-            activation_b_words,
-            accumulator_words,
-            homeostasis_words,
-            lifetime_weight_words,
-            fast_weight_words,
-            recurrent_eligibility_words,
-            decoder_eligibility_words,
-            lifetime_weight_bank_1_words,
-            fast_weight_bank_1_words,
-            recurrent_eligibility_bank_1_words,
-            decoder_eligibility_bank_1_words,
-            encoded_input_words,
-            candidate_logit_words,
-            diagnostic_words,
-            selection_words,
-            speech_payload_words,
-            extension_words,
-            learning_state_words,
-            pending_eligibility_words,
-            replay_event_words,
-            replay_sample_words,
-            replay_span_words,
-            vnext_state_words,
+            encoder_plan_words: span_u32(&mut pc, 8)?,
+            encoder_assignment_words: span_u32(&mut pc, mul_u32(enc_assigns, 8)?)?,
+            encoder_target_offset_words: span_u32(&mut pc, add_u32(enc_assigns, 1)?)?,
+            neuron_dynamics_words: span_u32(&mut pc, mul_u32(n, 8)?)?,
+            projection_words: span_u32(&mut pc, mul_u32(tiles, 8)?)?,
+            route_metadata_words: span_u32(&mut pc, mul_u32(tiles, 12)?)?,
+            target_offset_words: span_u32(&mut pc, add_u32(n, 1)?)?,
+            source_index_words: span_u32(&mut pc, recurrent)?,
+            route_index_words: span_u32(&mut pc, recurrent)?,
+            decoder_plan_words: span_u32(&mut pc, 8)?,
+            decoder_family_words: span_u32(&mut pc, 64)?,
+            decoder_weight_index_words: span_u32(&mut pc, mul_u32(cand_dec, 4)?)?,
+            memory_channel_plan_words: span_u32(&mut pc, 8)?,
+            memory_weight_index_words: span_u32(&mut pc, exec.max_memory_decoder_synapses())?,
+            receptor_words: span_u32(&mut pc, mul_u32(add_u32(tiles, 4)?, 16)?)?,
+            synapse_learning_metadata_words: span_u32(&mut pc, mul_u32(total, 8)?)?,
+            decoder_eligibility_metadata_words: span_u32(&mut pc, mul_u32(decoder, 8)?)?,
+            replay_plan_identity_words: span_u32(&mut pc, 8)?,
+            sleep_parameter_words: span_u32(&mut pc, to_u32(words_of::<GpuSleepParameterRecord>())?)?,
+            dendritic_branch_words: span_u32(&mut pc, dendritic_branch_plan_words(n)?)?,
+            vnext_plan_words: span_u32(&mut pc, vnext_plan_words(n)?)?,
+            genetic_weight_words: span_u32(&mut wc, total)?,
+            alpha_words: span_u32(&mut wc, total)?,
+            activation_a_words: span_u32(&mut mc, n)?,
+            activation_b_words: span_u32(&mut mc, n)?,
+            accumulator_words: span_u32(&mut mc, n)?,
+            homeostasis_words: span_u32(&mut mc, mul_u32(n, 2)?)?,
+            lifetime_weight_words: span_u32(&mut mc, total)?,
+            fast_weight_words: span_u32(&mut mc, total)?,
+            recurrent_eligibility_words: span_u32(&mut mc, recurrent)?,
+            decoder_eligibility_words: span_u32(&mut mc, decoder)?,
+            lifetime_weight_bank_1_words: span_u32(&mut mc, total)?,
+            fast_weight_bank_1_words: span_u32(&mut mc, total)?,
+            recurrent_eligibility_bank_1_words: span_u32(&mut mc, recurrent)?,
+            decoder_eligibility_bank_1_words: span_u32(&mut mc, decoder)?,
+            encoded_input_words: span_u32(&mut mc, n)?,
+            candidate_logit_words: span_u32(&mut mc, candidates)?,
+            diagnostic_words: span_u32(&mut mc, 4)?,
+            selection_words: span_u32(&mut mc, 16)?,
+            speech_payload_words: span_u32(&mut mc, 4)?,
+            extension_words: span_u32(&mut mc, 20)?,
+            learning_state_words: span_u32(&mut mc, 24)?,
+            pending_eligibility_words: span_u32(&mut mc, GPU_PENDING_ELIGIBILITY_RECORD_WORDS)?,
+            replay_event_words: span_u32(&mut mc, mul_u32(exec.max_replay_events(), GPU_REPLAY_EVENT_RECORD_WORDS)?)?,
+            replay_sample_words: span_u32(&mut mc, exec.max_replay_eligibility_samples())?,
+            replay_span_words: span_u32(&mut mc, mul_u32(MAX_REPLAY_CAPTURE_SYNAPSES, 4)?)?,
+            vnext_state_words: span_u32(&mut mc, GPU_VNEXT_STATE_WORDS)?,
         };
+        let (immutable_plan_stride, immutable_weight_stride, mutable_state_stride) =
+            (align_words(pc, align)?, align_words(wc, align)?, align_words(mc, align)?);
         let strides = GpuFixedSlotStrides {
-            encoder_assignment_count: encoder_assignments,
+            encoder_assignment_count: enc_assigns,
             projection_count: tiles,
             route_count: tiles,
             immutable_plan_words: immutable_plan_stride,
             immutable_weight_words: immutable_weight_stride,
             mutable_state_words: mutable_state_stride,
         };
-        let slot_count = u64::from(slot_capacity);
-        let brain_slots = checked_mul_bytes(slot_count, std::mem::size_of::<GpuBrainSlotRecord>() as u64)?;
-        let phenotype_identities =
-            checked_mul_bytes(slot_count, std::mem::size_of::<GpuPhenotypeIdentityRecord>() as u64)?;
-        let immutable_plan_words = checked_word_buffer_bytes(immutable_plan_stride, slot_capacity)?;
-        let immutable_weight_words = checked_word_buffer_bytes(immutable_weight_stride, slot_capacity)?;
-        let mutable_state_words = checked_word_buffer_bytes(mutable_state_stride, slot_capacity)?;
-        let dispatch_row_words =
-            u64::try_from(crate::GPU_ACTIVE_DISPATCH_ROW_WORDS).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let dispatch_header_words = checked_mul_bytes(
-            slot_count,
-            dispatch_row_words.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let frame_words_per_row = 77_u64
-            .checked_add(4 + u64::from(execution.max_active_tiles()))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-            // Language, visible objects, and receptor effects are frame-local.
-            .checked_add(
-                256 + alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u64
-                    + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS as u64,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(
-                u64::from(candidates)
-                    .checked_mul(u64::from(execution.max_decoder_input_lanes()))
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .and_then(|value| value.checked_add(u64::from(candidates) * 4))
-            .and_then(|value| value.checked_add(crate::GPU_PENDING_ELIGIBILITY_WORDS as u64))
-            .and_then(|value| {
-                value.checked_add(
-                    u64::from(candidates)
-                        * (crate::GAME_EXPLORATION_IDENTITY_WORDS
-                            + crate::GPU_CANDIDATE_MEMORY_RECORD_WORDS
-                            + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS
-                            + 1) as u64,
-                )
-            })
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        // Perception and outcome learning reuse the frame buffer. Budget
-        // for the larger row, including all route gains at full occupancy.
-        let developmental_words = crate::GpuDevelopmentalPlasticity::payload_words(tiles as usize) as u64;
-        let frame_words_per_row = frame_words_per_row.max(crate::GPU_OUTCOME_CREDIT_WORDS as u64 + developmental_words);
-        let active_frame_payload_words = checked_mul_bytes(
-            slot_count,
-            frame_words_per_row.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        let sleep_frame_words = 44_u64
-            .checked_add(developmental_words)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(
-                u64::from(execution.max_replay_events())
-                    .checked_mul(u64::from(GPU_REPLAY_EVENT_RECORD_WORDS))
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .and_then(|value| value.checked_add(u64::from(MAX_REPLAY_CAPTURE_SYNAPSES) * 4))
-            .and_then(|value| value.checked_add(u64::from(execution.max_replay_eligibility_samples())))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let sleep_frame_payload_bytes =
-            sleep_frame_words.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let frame_payload_words = active_frame_payload_words.max(sleep_frame_payload_bytes);
-        let compact_readback =
-            checked_mul_bytes(slot_count, crate::GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES as u64)?;
-        let mut aggregate = 0_u64;
-        for bytes in [
+        let sc = u64::from(slot_capacity);
+        let brain_slots = mul_u64(sc, size_of::<GpuBrainSlotRecord>() as u64)?;
+        let phenotype_identities = mul_u64(sc, size_of::<GpuPhenotypeIdentityRecord>() as u64)?;
+        let immutable_plan_words = mul_u64(u64::from(immutable_plan_stride), mul_u64(sc, 4)?)?;
+        let immutable_weight_words = mul_u64(u64::from(immutable_weight_stride), mul_u64(sc, 4)?)?;
+        let mutable_state_words = mul_u64(u64::from(mutable_state_stride), mul_u64(sc, 4)?)?;
+        let dispatch_row_words = u64::try_from(crate::GPU_ACTIVE_DISPATCH_ROW_WORDS).map_err(|_| OVF)?;
+        let dispatch_header_words = mul_u64(sc, mul_u64(dispatch_row_words, 4)?)?;
+        let cands = u64::from(candidates);
+        let extra_per_cand = (crate::GAME_EXPLORATION_IDENTITY_WORDS
+            + crate::GPU_CANDIDATE_MEMORY_RECORD_WORDS
+            + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS
+            + 1) as u64;
+        let frame_words_per_row = sum_u64(&[
+            77,
+            4 + u64::from(tiles),
+            256 + alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u64
+                + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS as u64,
+            mul_u64(cands, u64::from(exec.max_decoder_input_lanes()))?,
+            cands * 4,
+            crate::GPU_PENDING_ELIGIBILITY_WORDS as u64,
+            cands * extra_per_cand,
+        ])?;
+        let dev_words = crate::GpuDevelopmentalPlasticity::payload_words(tiles as usize) as u64;
+        let active_frame_bytes =
+            mul_u64(sc, mul_u64(frame_words_per_row.max(crate::GPU_OUTCOME_CREDIT_WORDS as u64 + dev_words), 4)?)?;
+        let sleep_words = sum_u64(&[
+            44,
+            dev_words,
+            mul_u64(u64::from(exec.max_replay_events()), u64::from(GPU_REPLAY_EVENT_RECORD_WORDS))?,
+            u64::from(MAX_REPLAY_CAPTURE_SYNAPSES) * 4,
+            u64::from(exec.max_replay_eligibility_samples()),
+        ])?;
+        let frame_payload_words = active_frame_bytes.max(mul_u64(sleep_words, 4)?);
+        let compact_readback = mul_u64(sc, crate::GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES as u64)?;
+        let storage_sizes = [
             brain_slots,
             phenotype_identities,
             immutable_plan_words,
@@ -1523,10 +1193,8 @@ impl GpuFixedClassArenaPlan {
             dispatch_header_words,
             frame_payload_words,
             mutable_state_words,
-            compact_readback,
-        ] {
-            aggregate = aggregate.checked_add(bytes).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        }
+        ];
+        let aggregate = add_u64(sum_u64(&storage_sizes)?, compact_readback)?;
         let sizes = GpuFixedArenaBufferSizes {
             brain_slots,
             phenotype_identities,
@@ -1538,26 +1206,15 @@ impl GpuFixedClassArenaPlan {
             compact_readback,
             aggregate,
         };
-        let storage_limit =
-            execution.required_max_buffer_size().min(execution.required_max_storage_buffer_binding_size());
-        if [
-            sizes.brain_slots,
-            sizes.phenotype_identities,
-            sizes.immutable_plan_words,
-            sizes.immutable_weight_words,
-            sizes.dispatch_header_words,
-            sizes.frame_payload_words,
-            sizes.mutable_state_words,
-        ]
-        .into_iter()
-        .any(|bytes| bytes == 0 || bytes > storage_limit)
-            || sizes.aggregate > aggregate_resident_ceiling_bytes
-        {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
+        let storage_limit = exec.required_max_buffer_size().min(exec.required_max_storage_buffer_binding_size());
+        bail_if!(
+            storage_sizes.into_iter().any(|b| b == 0 || b > storage_limit)
+                || aggregate > aggregate_resident_ceiling_bytes,
+            CAP
+        );
         let arena_ownership_token = NEXT_BUCKET_OWNERSHIP_TOKEN
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| OVF)?;
         Ok(Self { capacity, slot_capacity, strides, relative_layout, sizes, arena_ownership_token })
     }
 
@@ -1577,91 +1234,61 @@ impl GpuFixedClassArenaPlan {
     pub(crate) const fn aggregate_resident_bytes(&self) -> u64 {
         self.sizes.aggregate
     }
-    pub(crate) fn fits_device_limits(&self, limits: &wgpu::Limits) -> bool {
-        let sizes = self.sizes;
-        self.slot_capacity <= limits.max_compute_workgroups_per_dimension
-            && [
-                sizes.brain_slots,
-                sizes.phenotype_identities,
-                sizes.immutable_plan_words,
-                sizes.immutable_weight_words,
-                sizes.dispatch_header_words,
-                sizes.frame_payload_words,
-                sizes.mutable_state_words,
-            ]
-            .into_iter()
-            .all(|bytes| bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size)
-            && sizes.compact_readback <= limits.max_buffer_size
-    }
-    pub(crate) fn slot_allocation_receipt(&self) -> Result<crate::GpuSlotAllocationReceipt, GpuClosedLoopError> {
-        let layout = &self.relative_layout;
-        let range_bytes = |range: &Range<u32>| -> Result<u64, GpuClosedLoopError> {
-            u64::from(range.end.checked_sub(range.start).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)
-                .checked_mul(4)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)
-        };
-        let sum_ranges = |ranges: &[&Range<u32>]| -> Result<u64, GpuClosedLoopError> {
-            ranges.iter().try_fold(0_u64, |sum, range| {
-                sum.checked_add(range_bytes(range)?).ok_or(GpuClosedLoopError::ArithmeticOverflow)
-            })
-        };
 
-        let immutable_topology_bytes = (std::mem::size_of::<GpuBrainSlotRecord>() as u64)
-            .checked_add(std::mem::size_of::<GpuPhenotypeIdentityRecord>() as u64)
-            .and_then(|value| value.checked_add(u64::from(layout.vnext_plan_words.end) * 4))
-            .and_then(|value| value.checked_add(u64::from(layout.alpha_words.end) * 4))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let activation_bytes = sum_ranges(&[
-            &layout.activation_a_words,
-            &layout.activation_b_words,
-            &layout.accumulator_words,
-            &layout.encoded_input_words,
+    pub(crate) fn fits_device_limits(&self, limits: &wgpu::Limits) -> bool {
+        let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+        self.slot_capacity <= limits.max_compute_workgroups_per_dimension
+            && self.sizes.storage_buffers().into_iter().all(|b| b <= storage_limit)
+            && self.sizes.compact_readback <= limits.max_buffer_size
+    }
+
+    pub(crate) fn slot_allocation_receipt(&self) -> GpuResult<crate::GpuSlotAllocationReceipt> {
+        let l = &self.relative_layout;
+        let range_bytes = |r: &Range<u32>| mul_u64(u64::from(r.end.checked_sub(r.start).ok_or(OVF)?), 4);
+        let sum = |rs: &[&Range<u32>]| rs.iter().try_fold(0_u64, |acc, r| add_u64(acc, range_bytes(r)?));
+        let fixed_hdr =
+            add_u64(size_of::<GpuBrainSlotRecord>() as u64, size_of::<GpuPhenotypeIdentityRecord>() as u64)?;
+        let immutable_topology_bytes =
+            add_u64(add_u64(fixed_hdr, u64::from(l.vnext_plan_words.end) * 4)?, u64::from(l.alpha_words.end) * 4)?;
+        let activation_bytes =
+            sum(&[&l.activation_a_words, &l.activation_b_words, &l.accumulator_words, &l.encoded_input_words])?;
+        let learning_bytes = sum(&[
+            &l.homeostasis_words,
+            &l.lifetime_weight_words,
+            &l.fast_weight_words,
+            &l.recurrent_eligibility_words,
+            &l.decoder_eligibility_words,
+            &l.lifetime_weight_bank_1_words,
+            &l.fast_weight_bank_1_words,
+            &l.recurrent_eligibility_bank_1_words,
+            &l.decoder_eligibility_bank_1_words,
+            &l.learning_state_words,
+            &l.pending_eligibility_words,
+            &l.replay_event_words,
+            &l.replay_sample_words,
+            &l.replay_span_words,
+            &l.vnext_state_words,
         ])?;
-        let learning_bytes = sum_ranges(&[
-            &layout.homeostasis_words,
-            &layout.lifetime_weight_words,
-            &layout.fast_weight_words,
-            &layout.recurrent_eligibility_words,
-            &layout.decoder_eligibility_words,
-            &layout.lifetime_weight_bank_1_words,
-            &layout.fast_weight_bank_1_words,
-            &layout.recurrent_eligibility_bank_1_words,
-            &layout.decoder_eligibility_bank_1_words,
-            &layout.learning_state_words,
-            &layout.pending_eligibility_words,
-            &layout.replay_event_words,
-            &layout.replay_sample_words,
-            &layout.replay_span_words,
-            &layout.vnext_state_words,
-        ])?;
-        let candidate_and_memory_bytes = range_bytes(&layout.candidate_logit_words)?;
-        let dispatch_row_bytes = (crate::GPU_ACTIVE_DISPATCH_ROW_WORDS as u64)
-            .checked_mul(4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let candidate_and_memory_bytes = range_bytes(&l.candidate_logit_words)?;
+        let dispatch_row_bytes = mul_u64(crate::GPU_ACTIVE_DISPATCH_ROW_WORDS as u64, 4)?;
         let compact_readback_bytes = crate::GPU_COMPACT_READBACK_CAPACITY_PER_ROW_BYTES as u64;
-        let diagnostic_and_readback_bytes = sum_ranges(&[
-            &layout.diagnostic_words,
-            &layout.selection_words,
-            &layout.speech_payload_words,
-            &layout.extension_words,
-        ])?
-        .checked_add(dispatch_row_bytes)
-        .and_then(|value| value.checked_add(compact_readback_bytes))
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let candidates = u64::from(self.capacity.execution().max_candidates());
-        let staging_words = 77_u64
-            .checked_add(256)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(
-                candidates
-                    .checked_mul(u64::from(self.capacity.execution().max_decoder_input_lanes()))
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .and_then(|value| value.checked_add(candidates * 4))
-            .and_then(|value| value.checked_add(crate::GPU_PENDING_ELIGIBILITY_WORDS as u64))
-            .and_then(|value| value.checked_add(candidates * crate::GAME_EXPLORATION_IDENTITY_WORDS as u64))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let staging_bytes = staging_words.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let diagnostic_and_readback_bytes = sum_u64(&[
+            sum(&[&l.diagnostic_words, &l.selection_words, &l.speech_payload_words, &l.extension_words])?,
+            dispatch_row_bytes,
+            compact_readback_bytes,
+        ])?;
+        let cands = u64::from(self.capacity.execution().max_candidates());
+        let staging_bytes = mul_u64(
+            sum_u64(&[
+                77,
+                256,
+                mul_u64(cands, u64::from(self.capacity.execution().max_decoder_input_lanes()))?,
+                cands * 4,
+                crate::GPU_PENDING_ELIGIBILITY_WORDS as u64,
+                cands * crate::GAME_EXPLORATION_IDENTITY_WORDS as u64,
+            ])?,
+            4,
+        )?;
         let components = crate::GpuSlotComponentBytes {
             immutable_topology_bytes,
             activation_bytes,
@@ -1670,123 +1297,71 @@ impl GpuFixedClassArenaPlan {
             diagnostic_and_readback_bytes,
             staging_bytes,
         };
-        let logical_slot_commit_bytes = components.checked_sum().ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let slot_count = u64::from(self.slot_capacity);
-        let per_slot_physical_without_shared = (std::mem::size_of::<GpuBrainSlotRecord>() as u64)
-            .checked_add(std::mem::size_of::<GpuPhenotypeIdentityRecord>() as u64)
-            .and_then(|value| value.checked_add(u64::from(self.strides.immutable_plan_words) * 4))
-            .and_then(|value| value.checked_add(u64::from(self.strides.immutable_weight_words) * 4))
-            .and_then(|value| value.checked_add(u64::from(self.strides.mutable_state_words) * 4))
-            .and_then(|value| value.checked_add(dispatch_row_bytes))
-            .and_then(|value| value.checked_add(staging_bytes))
-            .and_then(|value| value.checked_add(compact_readback_bytes))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let alignment_padding_bytes = per_slot_physical_without_shared
-            .checked_sub(logical_slot_commit_bytes)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let active_frame_bytes = staging_bytes.checked_mul(slot_count).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let shared_class_bytes = self.sizes.frame_payload_words.saturating_sub(active_frame_bytes);
+        let logical = components.checked_sum().ok_or(OVF)?;
+        let sc = u64::from(self.slot_capacity);
+        let per_slot_phys = sum_u64(&[
+            fixed_hdr,
+            u64::from(self.strides.immutable_plan_words) * 4,
+            u64::from(self.strides.immutable_weight_words) * 4,
+            u64::from(self.strides.mutable_state_words) * 4,
+            dispatch_row_bytes,
+            staging_bytes,
+            compact_readback_bytes,
+        ])?;
+        let alignment_padding_bytes = sub_u64(per_slot_phys, logical)?;
+        let shared_class_bytes = self.sizes.frame_payload_words.saturating_sub(mul_u64(staging_bytes, sc)?);
         let receipt = crate::GpuSlotAllocationReceipt::new(
             self.capacity.id().raw(),
             components,
             alignment_padding_bytes,
             shared_class_bytes,
         )
-        .map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
-        let reconciled = shared_class_bytes
-            .checked_add(
-                logical_slot_commit_bytes
-                    .checked_add(alignment_padding_bytes)
-                    .and_then(|value| value.checked_mul(slot_count))
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        if reconciled != self.sizes.aggregate {
-            return Err(GpuClosedLoopError::LayoutMismatch);
-        }
+        .map_err(|_| CAP)?;
+        bail_if!(
+            add_u64(shared_class_bytes, mul_u64(add_u64(logical, alignment_padding_bytes)?, sc)?)?
+                != self.sizes.aggregate,
+            GpuClosedLoopError::LayoutMismatch
+        );
         Ok(receipt)
     }
-    pub(crate) fn slot_ranges(&self, slot: u32) -> Result<GpuFixedSlotRanges, GpuClosedLoopError> {
-        if slot >= self.slot_capacity {
-            return Err(GpuClosedLoopError::CapacityExceeded);
+
+    pub(crate) fn slot_ranges(&self, slot: u32) -> GpuResult<GpuFixedSlotRanges> {
+        bail_if!(slot >= self.slot_capacity, CAP);
+        let (brain_stride, id_stride) =
+            (size_of::<GpuBrainSlotRecord>() as u64, size_of::<GpuPhenotypeIdentityRecord>() as u64);
+        let (brain_start, id_start) = (mul_u64(u64::from(slot), brain_stride)?, mul_u64(u64::from(slot), id_stride)?);
+        let (plan_base, weight_base, mutable_base) = (
+            mul_u32(slot, self.strides.immutable_plan_words)?,
+            mul_u32(slot, self.strides.immutable_weight_words)?,
+            mul_u32(slot, self.strides.mutable_state_words)?,
+        );
+        macro_rules! shift {
+            ($l:expr, $b:expr; $($f:ident),+) => { $(shift_range(&mut $l.$f, $b)?;)+ };
         }
-        let brain_stride = std::mem::size_of::<GpuBrainSlotRecord>() as u64;
-        let identity_stride = std::mem::size_of::<GpuPhenotypeIdentityRecord>() as u64;
-        let brain_start = u64::from(slot).checked_mul(brain_stride).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let identity_start =
-            u64::from(slot).checked_mul(identity_stride).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let plan_base =
-            slot.checked_mul(self.strides.immutable_plan_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let weight_base =
-            slot.checked_mul(self.strides.immutable_weight_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let mutable_base =
-            slot.checked_mul(self.strides.mutable_state_words).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let mut layout = self.relative_layout.clone();
-        for range in [
-            &mut layout.encoder_plan_words,
-            &mut layout.encoder_assignment_words,
-            &mut layout.encoder_target_offset_words,
-            &mut layout.neuron_dynamics_words,
-            &mut layout.projection_words,
-            &mut layout.route_metadata_words,
-            &mut layout.target_offset_words,
-            &mut layout.source_index_words,
-            &mut layout.route_index_words,
-            &mut layout.decoder_plan_words,
-            &mut layout.decoder_family_words,
-            &mut layout.decoder_weight_index_words,
-            &mut layout.memory_channel_plan_words,
-            &mut layout.memory_weight_index_words,
-            &mut layout.receptor_words,
-            &mut layout.synapse_learning_metadata_words,
-            &mut layout.decoder_eligibility_metadata_words,
-            &mut layout.replay_plan_identity_words,
-            &mut layout.sleep_parameter_words,
-            &mut layout.dendritic_branch_words,
-            &mut layout.vnext_plan_words,
-        ] {
-            shift_range(range, plan_base)?;
-        }
-        for range in [&mut layout.genetic_weight_words, &mut layout.alpha_words] {
-            shift_range(range, weight_base)?;
-        }
-        for range in [
-            &mut layout.activation_a_words,
-            &mut layout.activation_b_words,
-            &mut layout.accumulator_words,
-            &mut layout.homeostasis_words,
-            &mut layout.lifetime_weight_words,
-            &mut layout.fast_weight_words,
-            &mut layout.recurrent_eligibility_words,
-            &mut layout.decoder_eligibility_words,
-            &mut layout.lifetime_weight_bank_1_words,
-            &mut layout.fast_weight_bank_1_words,
-            &mut layout.recurrent_eligibility_bank_1_words,
-            &mut layout.decoder_eligibility_bank_1_words,
-            &mut layout.encoded_input_words,
-            &mut layout.candidate_logit_words,
-            &mut layout.diagnostic_words,
-            &mut layout.selection_words,
-            &mut layout.speech_payload_words,
-            &mut layout.extension_words,
-            &mut layout.learning_state_words,
-            &mut layout.pending_eligibility_words,
-            &mut layout.replay_event_words,
-            &mut layout.replay_sample_words,
-            &mut layout.replay_span_words,
-            &mut layout.vnext_state_words,
-        ] {
-            shift_range(range, mutable_base)?;
-        }
+        let mut l = self.relative_layout.clone();
+        shift!(l, plan_base; encoder_plan_words, encoder_assignment_words, encoder_target_offset_words,
+            neuron_dynamics_words, projection_words, route_metadata_words, target_offset_words,
+            source_index_words, route_index_words, decoder_plan_words, decoder_family_words,
+            decoder_weight_index_words, memory_channel_plan_words, memory_weight_index_words, receptor_words,
+            synapse_learning_metadata_words, decoder_eligibility_metadata_words, replay_plan_identity_words,
+            sleep_parameter_words, dendritic_branch_words, vnext_plan_words);
+        shift!(l, weight_base; genetic_weight_words, alpha_words);
+        shift!(l, mutable_base; activation_a_words, activation_b_words, accumulator_words, homeostasis_words,
+            lifetime_weight_words, fast_weight_words, recurrent_eligibility_words, decoder_eligibility_words,
+            lifetime_weight_bank_1_words, fast_weight_bank_1_words, recurrent_eligibility_bank_1_words,
+            decoder_eligibility_bank_1_words, encoded_input_words, candidate_logit_words, diagnostic_words,
+            selection_words, speech_payload_words, extension_words, learning_state_words,
+            pending_eligibility_words, replay_event_words, replay_sample_words, replay_span_words,
+            vnext_state_words);
         Ok(GpuFixedSlotRanges {
             arena_ownership_token: self.arena_ownership_token,
             slot,
             brain_slot_bytes: brain_start..brain_start + brain_stride,
-            identity_bytes: identity_start..identity_start + identity_stride,
+            identity_bytes: id_start..id_start + id_stride,
             immutable_plan_words: plan_base..plan_base + self.strides.immutable_plan_words,
             immutable_weight_words: weight_base..weight_base + self.strides.immutable_weight_words,
             mutable_state_words: mutable_base..mutable_base + self.strides.mutable_state_words,
-            layout,
+            layout: l,
         })
     }
 
@@ -1795,278 +1370,150 @@ impl GpuFixedClassArenaPlan {
         slot: u32,
         generation: u32,
         phenotype: &BrainPhenotype,
-    ) -> Result<GpuFixedSlotUpload, GpuClosedLoopError> {
-        if generation == 0 || phenotype.brain_class_id() != self.capacity.id() {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
-        let upload = GpuPhenotypeUpload::try_from(phenotype)?;
-        let execution = self.capacity.execution();
-        let counts = GpuTypedCounts::from_upload(&upload);
-        let encoder_ceiling = usize::try_from(self.strides.encoder_assignment_count)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        if counts.encoder_plans != 1
-            || counts.encoder_assignments > encoder_ceiling
-            || counts.encoder_target_offsets > encoder_ceiling + 1
-            || counts.neuron_dynamics > execution.max_neurons() as usize
-            || counts.projections > execution.max_active_tiles() as usize
-            || counts.route_metadata > execution.max_active_tiles() as usize
-            || counts.target_offsets > execution.max_neurons() as usize + 1
-            || counts.source_indices > execution.max_recurrent_synapses() as usize
-            || counts.route_indices > execution.max_recurrent_synapses() as usize
-            || counts.decoder_plans != 1
-            || counts.decoder_families > 8
-            || counts.decoder_weight_indices > execution.max_action_decoder_synapses() as usize
-            || counts.memory_channel_plans != 1
-            || counts.memory_weight_indices == 0
-            || counts.memory_weight_indices > execution.max_memory_decoder_synapses() as usize
-            || counts.plasticity_receptors > execution.max_active_tiles() as usize + 4
-            || counts.synapse_learning_metadata > execution.max_total_synapses() as usize
-            || counts.decoder_eligibility_metadata
-                > execution.max_action_decoder_synapses().saturating_add(execution.max_memory_decoder_synapses())
-                    as usize
-            || counts.replay_capture_synapses > MAX_REPLAY_CAPTURE_SYNAPSES as usize
-            || counts.sleep_parameters != 1
-            || upload.genetic_weights.len() > execution.max_total_synapses() as usize
-            || upload.alpha.len() != upload.genetic_weights.len()
-        {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
+    ) -> GpuResult<GpuFixedSlotUpload> {
+        bail_if!(generation == 0 || phenotype.brain_class_id() != self.capacity.id(), STALE);
+        let u = GpuPhenotypeUpload::try_from(phenotype)?;
+        let exec = self.capacity.execution();
+        let counts = GpuTypedCounts::from_upload(&u);
+        let enc_ceil = to_usize(self.strides.encoder_assignment_count)?;
+        bail_if!(
+            counts.encoder_plans != 1
+                || counts.encoder_assignments > enc_ceil
+                || counts.encoder_target_offsets > enc_ceil + 1
+                || counts.neuron_dynamics > exec.max_neurons() as usize
+                || counts.projections > exec.max_active_tiles() as usize
+                || counts.route_metadata > exec.max_active_tiles() as usize
+                || counts.target_offsets > exec.max_neurons() as usize + 1
+                || counts.source_indices > exec.max_recurrent_synapses() as usize
+                || counts.route_indices > exec.max_recurrent_synapses() as usize
+                || counts.decoder_plans != 1
+                || counts.decoder_families > 8
+                || counts.decoder_weight_indices > exec.max_action_decoder_synapses() as usize
+                || counts.memory_channel_plans != 1
+                || counts.memory_weight_indices == 0
+                || counts.memory_weight_indices > exec.max_memory_decoder_synapses() as usize
+                || counts.plasticity_receptors > exec.max_active_tiles() as usize + 4
+                || counts.synapse_learning_metadata > exec.max_total_synapses() as usize
+                || counts.decoder_eligibility_metadata
+                    > exec.max_action_decoder_synapses().saturating_add(exec.max_memory_decoder_synapses()) as usize
+                || counts.replay_capture_synapses > MAX_REPLAY_CAPTURE_SYNAPSES as usize
+                || counts.sleep_parameters != 1
+                || u.genetic_weights.len() > exec.max_total_synapses() as usize
+                || u.alpha.len() != u.genetic_weights.len(),
+            CAP
+        );
         let ranges = self.slot_ranges(slot)?;
-        let mut immutable_plan_words = vec![0_u32; self.strides.immutable_plan_words as usize];
-        let plan_base = ranges.immutable_plan_words.start;
-        let mut encoder_plan = upload.encoder_plans[0];
-        encoder_plan.assignment_offset = ranges.layout.encoder_assignment_words.start;
-        encoder_plan.target_offsets_offset = ranges.layout.encoder_target_offset_words.start;
-        store_pod_at(&mut immutable_plan_words, plan_base, ranges.layout.encoder_plan_words.start, &encoder_plan)?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.encoder_assignment_words.start,
-            &upload.encoder_assignments,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.encoder_target_offset_words.start,
-            &upload.encoder_target_offsets,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.neuron_dynamics_words.start,
-            &upload.neuron_dynamics,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.projection_words.start,
-            &upload.projections,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.route_metadata_words.start,
-            &upload.route_metadata,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.target_offset_words.start,
-            &upload.target_offsets,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.source_index_words.start,
-            &upload.source_indices,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.route_index_words.start,
-            &upload.route_indices,
-        )?;
-        let mut decoder_plan = upload.decoder_plans[0];
-        decoder_plan.family_offset = ranges.layout.decoder_family_words.start;
-        store_pod_at(&mut immutable_plan_words, plan_base, ranges.layout.decoder_plan_words.start, &decoder_plan)?;
-        let relocated_families = upload
+        let l = &ranges.layout;
+        let mut plan = vec![0_u32; self.strides.immutable_plan_words as usize];
+        let pb = ranges.immutable_plan_words.start;
+        let mut enc_plan = u.encoder_plans[0];
+        enc_plan.assignment_offset = l.encoder_assignment_words.start;
+        enc_plan.target_offsets_offset = l.encoder_target_offset_words.start;
+        let mut dec_plan = u.decoder_plans[0];
+        dec_plan.family_offset = l.decoder_family_words.start;
+        let relocated_families = u
             .decoder_families
             .iter()
             .map(|row| {
-                let mut relocated = *row;
-                let local = row
-                    .weight_index_start
-                    .checked_sub(upload.decoder_weight_index_word_base)
-                    .ok_or(GpuClosedLoopError::MalformedUpload)?
-                    / 4;
-                relocated.weight_index_start = ranges
-                    .layout
-                    .decoder_weight_index_words
-                    .start
-                    .checked_add(local.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                Ok(relocated)
+                let local = row.weight_index_start.checked_sub(u.decoder_weight_index_word_base).ok_or(BAD)? / 4;
+                Ok(GpuDecoderFamilyRecord {
+                    weight_index_start: add_u32(l.decoder_weight_index_words.start, mul_u32(local, 4)?)?,
+                    ..*row
+                })
             })
             .collect::<Result<Vec<_>, GpuClosedLoopError>>()?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.decoder_family_words.start,
-            &relocated_families,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.decoder_weight_index_words.start,
-            &upload.decoder_weight_indices,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.memory_channel_plan_words.start,
-            &upload.memory_channel_plans,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.memory_weight_index_words.start,
-            &upload.memory_weight_indices,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.receptor_words.start,
-            &upload.plasticity_receptors,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.synapse_learning_metadata_words.start,
-            &upload.synapse_learning_metadata,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.decoder_eligibility_metadata_words.start,
-            &upload.decoder_eligibility_metadata,
-        )?;
-        store_pod_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.replay_plan_identity_words.start,
-            &upload.replay_capture_identity,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            ranges.layout.sleep_parameter_words.start,
-            &upload.sleep_parameters,
-        )?;
+        for (off, words) in [
+            (l.encoder_plan_words.start, bytemuck::cast_slice(std::slice::from_ref(&enc_plan))),
+            (l.encoder_assignment_words.start, bytemuck::cast_slice(&u.encoder_assignments)),
+            (l.encoder_target_offset_words.start, u.encoder_target_offsets.as_slice()),
+            (l.neuron_dynamics_words.start, bytemuck::cast_slice(&u.neuron_dynamics)),
+            (l.projection_words.start, bytemuck::cast_slice(&u.projections)),
+            (l.route_metadata_words.start, bytemuck::cast_slice(&u.route_metadata)),
+            (l.target_offset_words.start, u.target_offsets.as_slice()),
+            (l.source_index_words.start, u.source_indices.as_slice()),
+            (l.route_index_words.start, u.route_indices.as_slice()),
+            (l.decoder_plan_words.start, bytemuck::cast_slice(std::slice::from_ref(&dec_plan))),
+            (l.decoder_family_words.start, bytemuck::cast_slice(&relocated_families)),
+            (l.decoder_weight_index_words.start, bytemuck::cast_slice(&u.decoder_weight_indices)),
+            (l.memory_channel_plan_words.start, bytemuck::cast_slice(&u.memory_channel_plans)),
+            (l.memory_weight_index_words.start, u.memory_weight_indices.as_slice()),
+            (l.receptor_words.start, bytemuck::cast_slice(&u.plasticity_receptors)),
+            (l.synapse_learning_metadata_words.start, bytemuck::cast_slice(&u.synapse_learning_metadata)),
+            (l.decoder_eligibility_metadata_words.start, bytemuck::cast_slice(&u.decoder_eligibility_metadata)),
+            (
+                l.replay_plan_identity_words.start,
+                bytemuck::cast_slice(std::slice::from_ref(&u.replay_capture_identity)),
+            ),
+            (l.sleep_parameter_words.start, bytemuck::cast_slice(&u.sleep_parameters)),
+        ] {
+            store_words_at(&mut plan, pb, off, words)?;
+        }
 
-        let mut immutable_weight_words = vec![0_u32; self.strides.immutable_weight_words as usize];
-        let weight_base = ranges.immutable_weight_words.start;
-        store_words_at(
-            &mut immutable_weight_words,
-            weight_base,
-            ranges.layout.genetic_weight_words.start,
-            bytemuck::cast_slice(&upload.genetic_weights),
-        )?;
-        store_words_at(
-            &mut immutable_weight_words,
-            weight_base,
-            ranges.layout.alpha_words.start,
-            bytemuck::cast_slice(&upload.alpha),
-        )?;
-        let mut mutable_state_words = vec![0_u32; self.strides.mutable_state_words as usize];
-        let mutable_base = ranges.mutable_state_words.start;
-        let extension = make_slot_extension(
-            &ranges.layout,
-            &counts,
-            u32::try_from(upload.source_indices.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-        )?;
-        store_pod_at(&mut mutable_state_words, mutable_base, ranges.layout.extension_words.start, &extension)?;
+        let mut weights = vec![0_u32; self.strides.immutable_weight_words as usize];
+        let wb = ranges.immutable_weight_words.start;
+        store_words_at(&mut weights, wb, l.genetic_weight_words.start, bytemuck::cast_slice(&u.genetic_weights))?;
+        store_words_at(&mut weights, wb, l.alpha_words.start, bytemuck::cast_slice(&u.alpha))?;
+
+        let mut mutable = vec![0_u32; self.strides.mutable_state_words as usize];
+        let mb = ranges.mutable_state_words.start;
+        let extension = make_slot_extension(l, &counts, to_u32(u.source_indices.len())?)?;
         let learning_state = make_learning_state(
-            &ranges.layout,
+            l,
             phenotype.replay_capture_plan().event_capacity(),
             phenotype.replay_capture_plan().sample_capacity(),
-            u32::try_from(upload.replay_capture_local_synapse_ids.len())
-                .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+            to_u32(u.replay_capture_local_synapse_ids.len())?,
         );
-        store_pod_at(
-            &mut mutable_state_words,
-            mutable_base,
-            ranges.layout.learning_state_words.start,
-            &learning_state,
-        )?;
-        let replay_spans = make_replay_spans(
-            &upload.replay_capture_local_synapse_ids,
-            phenotype.replay_capture_plan().event_capacity(),
-        )?;
-        store_pod_slice_at(
-            &mut mutable_state_words,
-            mutable_base,
-            ranges.layout.replay_span_words.start,
-            &replay_spans,
-        )?;
+        let replay_spans =
+            make_replay_spans(&u.replay_capture_local_synapse_ids, phenotype.replay_capture_plan().event_capacity())?;
+        store_pod_at(&mut mutable, mb, l.extension_words.start, &extension)?;
+        store_pod_at(&mut mutable, mb, l.learning_state_words.start, &learning_state)?;
+        store_pod_slice_at(&mut mutable, mb, l.replay_span_words.start, &replay_spans)?;
+
         let record = GpuBrainSlotRecord {
-            schema_version: u32::from(upload.gpu_layout_version),
-            class_id: upload.class_id,
+            schema_version: u32::from(u.gpu_layout_version),
+            class_id: u.class_id,
             slot,
             slot_generation: generation,
-            neuron_count: upload.neuron_count,
-            microstep_count: upload.microstep_count,
-            synapse_count: upload.genetic_weights.len() as u32,
-            recurrent_synapse_count: upload.source_indices.len() as u32,
-            encoder_plan_offset: ranges.layout.encoder_plan_words.start,
-            neuron_dynamics_offset: ranges.layout.neuron_dynamics_words.start,
-            projection_offset: ranges.layout.projection_words.start,
-            route_metadata_offset: ranges.layout.route_metadata_words.start,
-            target_offsets_offset: ranges.layout.target_offset_words.start,
-            source_indices_offset: ranges.layout.source_index_words.start,
-            route_indices_offset: ranges.layout.route_index_words.start,
-            decoder_plan_offset: ranges.layout.decoder_plan_words.start,
-            decoder_family_offset: ranges.layout.decoder_family_words.start,
-            decoder_weight_indices_offset: ranges.layout.decoder_weight_index_words.start,
-            genetic_weight_offset: ranges.layout.genetic_weight_words.start,
-            alpha_offset: ranges.layout.alpha_words.start,
-            activation_a_offset: ranges.layout.activation_a_words.start,
-            activation_b_offset: ranges.layout.activation_b_words.start,
-            accumulator_offset: ranges.layout.accumulator_words.start,
-            lifetime_weight_offset: ranges.layout.lifetime_weight_words.start,
-            fast_weight_offset: ranges.layout.fast_weight_words.start,
-            recurrent_eligibility_offset: ranges.layout.recurrent_eligibility_words.start,
-            decoder_eligibility_offset: ranges.layout.decoder_eligibility_words.start,
-            encoded_input_offset: ranges.layout.encoded_input_words.start,
-            candidate_logit_offset: ranges.layout.candidate_logit_words.start,
-            diagnostic_offset: ranges.layout.diagnostic_words.start,
-            selection_offset: ranges.layout.selection_words.start,
-            neuron_homeostasis_offset: ranges.layout.homeostasis_words.start,
-            extension_record_offset: ranges.layout.extension_words.start,
-            reserved: [
-                upload.joint_motor_mode,
-                ranges.layout.vnext_plan_words.start,
-                ranges.layout.vnext_state_words.start,
-            ],
+            neuron_count: u.neuron_count,
+            microstep_count: u.microstep_count,
+            synapse_count: u.genetic_weights.len() as u32,
+            recurrent_synapse_count: u.source_indices.len() as u32,
+            encoder_plan_offset: l.encoder_plan_words.start,
+            neuron_dynamics_offset: l.neuron_dynamics_words.start,
+            projection_offset: l.projection_words.start,
+            route_metadata_offset: l.route_metadata_words.start,
+            target_offsets_offset: l.target_offset_words.start,
+            source_indices_offset: l.source_index_words.start,
+            route_indices_offset: l.route_index_words.start,
+            decoder_plan_offset: l.decoder_plan_words.start,
+            decoder_family_offset: l.decoder_family_words.start,
+            decoder_weight_indices_offset: l.decoder_weight_index_words.start,
+            genetic_weight_offset: l.genetic_weight_words.start,
+            alpha_offset: l.alpha_words.start,
+            activation_a_offset: l.activation_a_words.start,
+            activation_b_offset: l.activation_b_words.start,
+            accumulator_offset: l.accumulator_words.start,
+            lifetime_weight_offset: l.lifetime_weight_words.start,
+            fast_weight_offset: l.fast_weight_words.start,
+            recurrent_eligibility_offset: l.recurrent_eligibility_words.start,
+            decoder_eligibility_offset: l.decoder_eligibility_words.start,
+            encoded_input_offset: l.encoded_input_words.start,
+            candidate_logit_offset: l.candidate_logit_words.start,
+            diagnostic_offset: l.diagnostic_words.start,
+            selection_offset: l.selection_words.start,
+            neuron_homeostasis_offset: l.homeostasis_words.start,
+            extension_record_offset: l.extension_words.start,
+            reserved: [u.joint_motor_mode, l.vnext_plan_words.start, l.vnext_state_words.start],
         };
         record.validate_slice_a()?;
-        validate_learning_slot_layout(
-            &record,
-            &counts,
-            &ranges.layout,
-            &immutable_plan_words,
-            plan_base,
-            &immutable_weight_words,
-            weight_base,
-            &mutable_state_words,
-            mutable_base,
-        )?;
+        validate_learning_slot_layout(&record, &counts, l, &plan, pb, &weights, wb, &mutable, mb)?;
         let brain_slot = GpuBrainSlot {
             record,
-            identity: upload.identity,
+            identity: u.identity,
             counts,
-            ranges: ranges.layout.clone(),
-            decoder_input_stride: upload.decoder_plans[0].flattened_input_lane_count,
-            sensor_profile_raw: upload.encoder_plans[0].sensor_profile_raw,
+            ranges: l.clone(),
+            decoder_input_stride: u.decoder_plans[0].flattened_input_lane_count,
+            sensor_profile_raw: u.encoder_plans[0].sensor_profile_raw,
             cognitive_channels: phenotype.cognitive_channel_plan().is_some(),
             grounded_orientation_repertoire: phenotype.cognitive_architecture().grounded_orientation_repertoire()
                 && phenotype.sensor_profile() == alife_core::SensorProfile::GroundedObjectSlotsV1,
@@ -2077,24 +1524,50 @@ impl GpuFixedClassArenaPlan {
             arena_ownership_token: self.arena_ownership_token,
             brain_slot,
             ranges,
-            immutable_plan_words,
-            immutable_weight_words,
-            mutable_state_words,
+            immutable_plan_words: plan,
+            immutable_weight_words: weights,
+            mutable_state_words: mutable,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn validate_slot_handle(&self, slot: &GpuBrainSlot) -> Result<(), GpuClosedLoopError> {
-        if slot.bucket_ownership_token != self.arena_ownership_token
-            || slot.brain_slot_index >= self.slot_capacity
-            || slot.record.class_id != u32::from(self.capacity.id().raw())
-            || slot.record.slot != slot.brain_slot_index
-            || slot.record.slot_generation == 0
-            || self.slot_ranges(slot.brain_slot_index)?.layout != slot.ranges
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
-        Ok(())
+    pub(crate) fn validate_slot_handle(&self, slot: &GpuBrainSlot) -> GpuResult<()> {
+        alife_core::reject_if(
+            slot.bucket_ownership_token != self.arena_ownership_token
+                || slot.brain_slot_index >= self.slot_capacity
+                || slot.record.class_id != u32::from(self.capacity.id().raw())
+                || slot.record.slot != slot.brain_slot_index
+                || slot.record.slot_generation == 0
+                || self.slot_ranges(slot.brain_slot_index)?.layout != slot.ranges,
+            STALE,
+        )
+    }
+}
+
+struct LiveTopologySlices<'a> {
+    decoder_u32: u32,
+    family_words: &'a [u32],
+    weight_index_words: &'a [u32],
+    target_offsets: &'a [u32],
+    source_indices: &'a [u32],
+    route_indices: &'a [u32],
+    genetic_weight_bits: &'a [u32],
+    alpha_bits: &'a [u32],
+    synapse_learning_metadata_words: &'a [u32],
+    decoder_eligibility_metadata_words: &'a [u32],
+    memory_weight_indices: &'a [u32],
+}
+
+impl LiveTopologySlices<'_> {
+    fn decoder_synapse_starts(&self) -> impl Iterator<Item = u32> + '_ {
+        self.family_words.as_chunks::<{ words_of::<GpuDecoderFamilyRecord>() }>().0.iter().map(|c| {
+            bytemuck::pod_read_unaligned::<GpuDecoderFamilyRecord>(bytemuck::cast_slice(c)).decoder_synapse_start
+        })
+    }
+    fn decoder_weight_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.weight_index_words.as_chunks::<{ words_of::<GpuDecoderWeightIndexRecord>() }>().0.iter().map(|c| {
+            bytemuck::pod_read_unaligned::<GpuDecoderWeightIndexRecord>(bytemuck::cast_slice(c)).global_synapse_id
+        })
     }
 }
 
@@ -2110,32 +1583,31 @@ pub(crate) struct GpuFixedSlotUpload {
 
 impl GpuFixedSlotUpload {
     #[cfg_attr(not(feature = "hot-weight-workbench"), allow(dead_code))]
-    pub(crate) fn validate_weight_only_successor(&self, next: &Self) -> Result<Range<usize>, GpuClosedLoopError> {
-        if self.ranges != next.ranges
-            || self.brain_slot.grounded_orientation_repertoire != next.brain_slot.grounded_orientation_repertoire
-            || self.record() != next.record()
-            || self.immutable_plan_words != next.immutable_plan_words
-            || self.mutable_state_words.len() != next.mutable_state_words.len()
-            || self.immutable_weight_words.len() != next.immutable_weight_words.len()
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    pub(crate) fn validate_weight_only_successor(&self, next: &Self) -> GpuResult<Range<usize>> {
+        bail_if!(
+            self.ranges != next.ranges
+                || self.brain_slot.grounded_orientation_repertoire != next.brain_slot.grounded_orientation_repertoire
+                || self.record() != next.record()
+                || self.immutable_plan_words != next.immutable_plan_words
+                || self.mutable_state_words.len() != next.mutable_state_words.len()
+                || self.immutable_weight_words.len() != next.immutable_weight_words.len(),
+            BAD
+        );
         let start = self
             .ranges
             .layout
             .genetic_weight_words
             .start
             .checked_sub(self.ranges.immutable_weight_words.start)
-            .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        let end =
-            start.checked_add(self.record().synapse_count as usize).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        if end > self.immutable_weight_words.len()
-            || self.immutable_weight_words[..start] != next.immutable_weight_words[..start]
-            || self.immutable_weight_words[end..] != next.immutable_weight_words[end..]
-            || next.immutable_weight_words[start..end].iter().any(|v| !f32::from_bits(*v).is_finite())
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+            .ok_or(BAD)? as usize;
+        let end = add_usize(start, self.record().synapse_count as usize)?;
+        bail_if!(
+            end > self.immutable_weight_words.len()
+                || self.immutable_weight_words[..start] != next.immutable_weight_words[..start]
+                || self.immutable_weight_words[end..] != next.immutable_weight_words[end..]
+                || next.immutable_weight_words[start..end].iter().any(|&v| !f32::from_bits(v).is_finite()),
+            BAD
+        );
         Ok(start..end)
     }
 
@@ -2162,10 +1634,6 @@ impl GpuFixedSlotUpload {
     pub(crate) const fn identity(&self) -> &GpuPhenotypeIdentityRecord {
         self.brain_slot.identity()
     }
-    #[cfg(test)]
-    pub(crate) const fn counts(&self) -> &GpuTypedCounts {
-        self.brain_slot.typed_counts()
-    }
     pub(crate) const fn ranges(&self) -> &GpuFixedSlotRanges {
         &self.ranges
     }
@@ -2178,7 +1646,8 @@ impl GpuFixedSlotUpload {
     pub(crate) fn mutable_state_words_mut(&mut self) -> &mut [u32] {
         &mut self.mutable_state_words
     }
-    pub(crate) fn validate_learning_layout(&self) -> Result<(), GpuClosedLoopError> {
+
+    pub(crate) fn validate_learning_layout(&self) -> GpuResult<()> {
         validate_learning_slot_layout(
             &self.brain_slot.record,
             &self.brain_slot.counts,
@@ -2192,133 +1661,67 @@ impl GpuFixedSlotUpload {
         )
     }
 
-    /// Compares the semantic fixed-slot topology projection in-place without
-    /// allocating temporary vectors or recomputing the canonical digest.
-    /// Callers must validate `checkpoint.canonical_digest` via
-    /// `GpuLiveTopologyCheckpointV1::validate_for_capacity` before matching.
+    fn live_topology_slices(&self) -> GpuResult<LiveTopologySlices<'_>> {
+        let (rec, counts, l) = (self.brain_slot.record(), self.brain_slot.typed_counts(), &self.ranges.layout);
+        let (pb, wb) = (self.ranges.immutable_plan_words.start, self.ranges.immutable_weight_words.start);
+        let (recurrent, total) = (to_usize(rec.recurrent_synapse_count)?, to_usize(rec.synapse_count)?);
+        let decoder = total.checked_sub(recurrent).ok_or(BAD)?;
+        let plan = |r: &Range<u32>, n| validate_active_range(&self.immutable_plan_words, pb, r, n);
+        let wt = |r: &Range<u32>, n| validate_active_range(&self.immutable_weight_words, wb, r, n);
+        Ok(LiveTopologySlices {
+            decoder_u32: to_u32(decoder)?,
+            family_words: plan(
+                &l.decoder_family_words,
+                mul_usize(counts.decoder_families, words_of::<GpuDecoderFamilyRecord>())?,
+            )?,
+            weight_index_words: plan(
+                &l.decoder_weight_index_words,
+                mul_usize(counts.decoder_weight_indices, words_of::<GpuDecoderWeightIndexRecord>())?,
+            )?,
+            target_offsets: plan(&l.target_offset_words, add_usize(to_usize(rec.neuron_count)?, 1)?)?,
+            source_indices: plan(&l.source_index_words, recurrent)?,
+            route_indices: plan(&l.route_index_words, recurrent)?,
+            genetic_weight_bits: wt(&l.genetic_weight_words, total)?,
+            alpha_bits: wt(&l.alpha_words, total)?,
+            synapse_learning_metadata_words: plan(
+                &l.synapse_learning_metadata_words,
+                mul_usize(total, words_of::<GpuSynapseLearningMetadata>())?,
+            )?,
+            decoder_eligibility_metadata_words: plan(
+                &l.decoder_eligibility_metadata_words,
+                mul_usize(decoder, words_of::<GpuDecoderEligibilityMetadata>())?,
+            )?,
+            memory_weight_indices: plan(&l.memory_weight_index_words, counts.memory_weight_indices)?,
+        })
+    }
+
     pub(crate) fn matches_live_topology_checkpoint(
         &self,
         phenotype_hash: alife_core::PhenotypeHash,
         v11_checkpoint: &GpuV11Checkpoint,
         checkpoint: &GpuLiveTopologyCheckpointV1,
-    ) -> Result<bool, GpuClosedLoopError> {
-        let record = self.brain_slot.record();
-        let counts = self.brain_slot.typed_counts();
-        let plan_base = self.ranges.immutable_plan_words.start;
-        let weight_base = self.ranges.immutable_weight_words.start;
-        let recurrent =
-            usize::try_from(record.recurrent_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let total = usize::try_from(record.synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let decoder = total.checked_sub(recurrent).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        let decoder_u32 = u32::try_from(decoder).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let neuron_offsets = usize::try_from(record.neuron_count)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(1)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let synapse_metadata_words = recurrent
-            .checked_add(decoder)
-            .and_then(|count| count.checked_mul(std::mem::size_of::<GpuSynapseLearningMetadata>() / 4))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let decoder_metadata_words = decoder
-            .checked_mul(std::mem::size_of::<GpuDecoderEligibilityMetadata>() / 4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let family_words_per_record = std::mem::size_of::<GpuDecoderFamilyRecord>() / 4;
-        let family_active_words = counts
-            .decoder_families
-            .checked_mul(family_words_per_record)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let family_words = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_family_words,
-            family_active_words,
-        )?;
-        let weight_index_words_per_record = std::mem::size_of::<GpuDecoderWeightIndexRecord>() / 4;
-        let weight_index_active_words = counts
-            .decoder_weight_indices
-            .checked_mul(weight_index_words_per_record)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let weight_index_words = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_weight_index_words,
-            weight_index_active_words,
-        )?;
-        let target_offsets = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.target_offset_words,
-            neuron_offsets,
-        )?;
-        let source_indices = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.source_index_words,
-            recurrent,
-        )?;
-        let route_indices = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.route_index_words,
-            recurrent,
-        )?;
-        let genetic_weight_bits = validate_active_range(
-            &self.immutable_weight_words,
-            weight_base,
-            &self.ranges.layout.genetic_weight_words,
-            total,
-        )?;
-        let alpha_bits =
-            validate_active_range(&self.immutable_weight_words, weight_base, &self.ranges.layout.alpha_words, total)?;
-        let synapse_learning_metadata_words = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.synapse_learning_metadata_words,
-            synapse_metadata_words,
-        )?;
-        let decoder_eligibility_metadata_words = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_eligibility_metadata_words,
-            decoder_metadata_words,
-        )?;
-        let memory_weight_indices = validate_active_range(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.memory_weight_index_words,
-            counts.memory_weight_indices,
-        )?;
+    ) -> GpuResult<bool> {
+        let s = self.live_topology_slices()?;
+        let (rec, counts) = (self.brain_slot.record(), self.brain_slot.typed_counts());
         Ok(checkpoint.schema_version == GPU_LIVE_TOPOLOGY_CHECKPOINT_SCHEMA_VERSION
             && checkpoint.canonical_digest != [0; 4]
             && checkpoint.phenotype_hash == phenotype_hash
-            && checkpoint.neuron_count == record.neuron_count
-            && checkpoint.total_synapse_count == record.synapse_count
-            && checkpoint.recurrent_synapse_count == record.recurrent_synapse_count
-            && checkpoint.decoder_synapse_count == decoder_u32
-            && checkpoint.target_offsets.as_slice() == target_offsets
-            && checkpoint.source_indices.as_slice() == source_indices
-            && checkpoint.route_indices.as_slice() == route_indices
-            && checkpoint.genetic_weight_bits.as_slice() == genetic_weight_bits
-            && checkpoint.alpha_bits.as_slice() == alpha_bits
-            && checkpoint.synapse_learning_metadata_words.as_slice() == synapse_learning_metadata_words
-            && checkpoint.decoder_eligibility_metadata_words.as_slice() == decoder_eligibility_metadata_words
+            && checkpoint.neuron_count == rec.neuron_count
+            && checkpoint.total_synapse_count == rec.synapse_count
+            && checkpoint.recurrent_synapse_count == rec.recurrent_synapse_count
+            && checkpoint.decoder_synapse_count == s.decoder_u32
+            && checkpoint.target_offsets.as_slice() == s.target_offsets
+            && checkpoint.source_indices.as_slice() == s.source_indices
+            && checkpoint.route_indices.as_slice() == s.route_indices
+            && checkpoint.genetic_weight_bits.as_slice() == s.genetic_weight_bits
+            && checkpoint.alpha_bits.as_slice() == s.alpha_bits
+            && checkpoint.synapse_learning_metadata_words.as_slice() == s.synapse_learning_metadata_words
+            && checkpoint.decoder_eligibility_metadata_words.as_slice() == s.decoder_eligibility_metadata_words
             && checkpoint.decoder_synapse_starts.len() == counts.decoder_families
-            && family_words
-                .chunks_exact(family_words_per_record)
-                .map(|chunk| {
-                    bytemuck::pod_read_unaligned::<GpuDecoderFamilyRecord>(bytemuck::cast_slice(chunk))
-                        .decoder_synapse_start
-                })
-                .eq(checkpoint.decoder_synapse_starts.iter().copied())
+            && s.decoder_synapse_starts().eq(checkpoint.decoder_synapse_starts.iter().copied())
             && checkpoint.decoder_weight_global_synapse_ids.len() == counts.decoder_weight_indices
-            && weight_index_words
-                .chunks_exact(weight_index_words_per_record)
-                .map(|chunk| {
-                    bytemuck::pod_read_unaligned::<GpuDecoderWeightIndexRecord>(bytemuck::cast_slice(chunk))
-                        .global_synapse_id
-                })
-                .eq(checkpoint.decoder_weight_global_synapse_ids.iter().copied())
-            && checkpoint.memory_weight_indices.as_slice() == memory_weight_indices
+            && s.decoder_weight_ids().eq(checkpoint.decoder_weight_global_synapse_ids.iter().copied())
+            && checkpoint.memory_weight_indices.as_slice() == s.memory_weight_indices
             && checkpoint.v11_checkpoint == *v11_checkpoint)
     }
 
@@ -2326,190 +1729,103 @@ impl GpuFixedSlotUpload {
         &self,
         phenotype_hash: alife_core::PhenotypeHash,
         v11_checkpoint: GpuV11Checkpoint,
-    ) -> Result<GpuLiveTopologyCheckpointV1, GpuClosedLoopError> {
-        let record = self.brain_slot.record();
-        let counts = self.brain_slot.typed_counts();
-        let plan_base = self.ranges.immutable_plan_words.start;
-        let weight_base = self.ranges.immutable_weight_words.start;
-        let recurrent =
-            usize::try_from(record.recurrent_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let total = usize::try_from(record.synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let decoder = total.checked_sub(recurrent).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        let synapse_metadata_words = recurrent
-            .checked_add(decoder)
-            .and_then(|count| count.checked_mul(std::mem::size_of::<GpuSynapseLearningMetadata>() / 4))
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let decoder_metadata_words = decoder
-            .checked_mul(std::mem::size_of::<GpuDecoderEligibilityMetadata>() / 4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let decoder_families = read_pod_prefix::<GpuDecoderFamilyRecord>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_family_words,
-            counts.decoder_families,
-        )?;
-        let decoder_weight_indices = read_pod_prefix::<GpuDecoderWeightIndexRecord>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_weight_index_words,
-            counts.decoder_weight_indices,
-        )?;
+    ) -> GpuResult<GpuLiveTopologyCheckpointV1> {
+        let s = self.live_topology_slices()?;
+        let rec = self.brain_slot.record();
         let mut checkpoint = GpuLiveTopologyCheckpointV1 {
             schema_version: GPU_LIVE_TOPOLOGY_CHECKPOINT_SCHEMA_VERSION,
             phenotype_hash,
-            neuron_count: record.neuron_count,
-            total_synapse_count: record.synapse_count,
-            recurrent_synapse_count: record.recurrent_synapse_count,
-            decoder_synapse_count: u32::try_from(decoder).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-            target_offsets: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.target_offset_words,
-                usize::try_from(record.neuron_count)
-                    .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-                    .checked_add(1)
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )?,
-            source_indices: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.source_index_words,
-                recurrent,
-            )?,
-            route_indices: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.route_index_words,
-                recurrent,
-            )?,
-            genetic_weight_bits: active_words_copy(
-                &self.immutable_weight_words,
-                weight_base,
-                &self.ranges.layout.genetic_weight_words,
-                total,
-            )?,
-            alpha_bits: active_words_copy(
-                &self.immutable_weight_words,
-                weight_base,
-                &self.ranges.layout.alpha_words,
-                total,
-            )?,
-            synapse_learning_metadata_words: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.synapse_learning_metadata_words,
-                synapse_metadata_words,
-            )?,
-            decoder_eligibility_metadata_words: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.decoder_eligibility_metadata_words,
-                decoder_metadata_words,
-            )?,
-            decoder_synapse_starts: decoder_families.iter().map(|family| family.decoder_synapse_start).collect(),
-            decoder_weight_global_synapse_ids: decoder_weight_indices
-                .iter()
-                .map(|index| index.global_synapse_id)
-                .collect(),
-            memory_weight_indices: active_words_copy(
-                &self.immutable_plan_words,
-                plan_base,
-                &self.ranges.layout.memory_weight_index_words,
-                counts.memory_weight_indices,
-            )?,
+            neuron_count: rec.neuron_count,
+            total_synapse_count: rec.synapse_count,
+            recurrent_synapse_count: rec.recurrent_synapse_count,
+            decoder_synapse_count: s.decoder_u32,
+            target_offsets: s.target_offsets.to_vec(),
+            source_indices: s.source_indices.to_vec(),
+            route_indices: s.route_indices.to_vec(),
+            genetic_weight_bits: s.genetic_weight_bits.to_vec(),
+            alpha_bits: s.alpha_bits.to_vec(),
+            synapse_learning_metadata_words: s.synapse_learning_metadata_words.to_vec(),
+            decoder_eligibility_metadata_words: s.decoder_eligibility_metadata_words.to_vec(),
+            decoder_synapse_starts: s.decoder_synapse_starts().collect(),
+            decoder_weight_global_synapse_ids: s.decoder_weight_ids().collect(),
+            memory_weight_indices: s.memory_weight_indices.to_vec(),
             v11_checkpoint,
             canonical_digest: [0; 4],
         };
-        checkpoint.canonical_digest =
-            checkpoint.recompute_canonical_digest().map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+        checkpoint.canonical_digest = checkpoint.recompute_canonical_digest().map_err(|_| BAD)?;
         Ok(checkpoint)
     }
 
-    pub(crate) fn with_live_topology_checkpoint(
-        mut self,
-        checkpoint: &GpuLiveTopologyCheckpointV1,
-    ) -> Result<Self, GpuClosedLoopError> {
-        if self.brain_slot.record.neuron_count != checkpoint.neuron_count
-            || self.brain_slot.record.synapse_count != checkpoint.total_synapse_count
-            || self.brain_slot.record.recurrent_synapse_count != checkpoint.recurrent_synapse_count
-            || self.brain_slot.counts.decoder_families != checkpoint.decoder_synapse_starts.len()
-            || self.brain_slot.counts.decoder_weight_indices != checkpoint.decoder_weight_global_synapse_ids.len()
-            || self.brain_slot.counts.memory_weight_indices != checkpoint.memory_weight_indices.len()
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let plan_base = self.ranges.immutable_plan_words.start;
-        let weight_base = self.ranges.immutable_weight_words.start;
+    pub(crate) fn with_live_topology_checkpoint(mut self, cp: &GpuLiveTopologyCheckpointV1) -> GpuResult<Self> {
+        let (rec, counts, l) = (&self.brain_slot.record, &self.brain_slot.counts, &self.ranges.layout);
+        bail_if!(
+            rec.neuron_count != cp.neuron_count
+                || rec.synapse_count != cp.total_synapse_count
+                || rec.recurrent_synapse_count != cp.recurrent_synapse_count
+                || counts.decoder_families != cp.decoder_synapse_starts.len()
+                || counts.decoder_weight_indices != cp.decoder_weight_global_synapse_ids.len()
+                || counts.memory_weight_indices != cp.memory_weight_indices.len(),
+            BAD
+        );
+        let (pb, wb) = (self.ranges.immutable_plan_words.start, self.ranges.immutable_weight_words.start);
         let mut plan = std::mem::take(&mut self.immutable_plan_words);
-        // A portable checkpoint may carry acquired weights and structural
-        // additions. It cannot switch inherited connections on or off.
-        let expected = validate_active_range(
-            &plan,
-            plan_base,
-            &self.ranges.layout.synapse_learning_metadata_words,
-            self.brain_slot.counts.synapse_learning_metadata * 8,
-        )?;
-        if checkpoint.synapse_learning_metadata_words.len() != expected.len()
-            || expected
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .zip(checkpoint.synapse_learning_metadata_words.as_chunks::<8>().0.iter())
-                .any(|(original, stored)| original[7] != stored[7] || (original[7] != 0 && original != stored))
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+        let expected =
+            validate_active_range(&plan, pb, &l.synapse_learning_metadata_words, counts.synapse_learning_metadata * 8)?;
+        bail_if!(
+            cp.synapse_learning_metadata_words.len() != expected.len()
+                || expected
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(cp.synapse_learning_metadata_words.as_chunks::<8>().0.iter())
+                    .any(|(orig, stored)| orig[7] != stored[7] || (orig[7] != 0 && orig != stored)),
+            BAD
+        );
         for (range, words) in [
-            (&self.ranges.layout.target_offset_words, &checkpoint.target_offsets),
-            (&self.ranges.layout.source_index_words, &checkpoint.source_indices),
-            (&self.ranges.layout.route_index_words, &checkpoint.route_indices),
-            (&self.ranges.layout.synapse_learning_metadata_words, &checkpoint.synapse_learning_metadata_words),
-            (&self.ranges.layout.decoder_eligibility_metadata_words, &checkpoint.decoder_eligibility_metadata_words),
-            (&self.ranges.layout.memory_weight_index_words, &checkpoint.memory_weight_indices),
+            (&l.target_offset_words, &cp.target_offsets),
+            (&l.source_index_words, &cp.source_indices),
+            (&l.route_index_words, &cp.route_indices),
+            (&l.synapse_learning_metadata_words, &cp.synapse_learning_metadata_words),
+            (&l.decoder_eligibility_metadata_words, &cp.decoder_eligibility_metadata_words),
+            (&l.memory_weight_index_words, &cp.memory_weight_indices),
         ] {
-            store_words_at(&mut plan, plan_base, range.start, words)?;
+            store_words_at(&mut plan, pb, range.start, words)?;
         }
-        let mut families = read_pod_prefix::<GpuDecoderFamilyRecord>(
-            &plan,
-            plan_base,
-            &self.ranges.layout.decoder_family_words,
-            self.brain_slot.counts.decoder_families,
-        )?;
-        for (family, start) in families.iter_mut().zip(&checkpoint.decoder_synapse_starts) {
-            family.decoder_synapse_start = *start;
-        }
-        store_pod_slice_at(&mut plan, plan_base, self.ranges.layout.decoder_family_words.start, &families)?;
-        let mut decoder_indices = read_pod_prefix::<GpuDecoderWeightIndexRecord>(
-            &plan,
-            plan_base,
-            &self.ranges.layout.decoder_weight_index_words,
-            self.brain_slot.counts.decoder_weight_indices,
-        )?;
-        for (row, global_synapse_id) in decoder_indices.iter_mut().zip(&checkpoint.decoder_weight_global_synapse_ids) {
-            row.global_synapse_id = *global_synapse_id;
-        }
-        store_pod_slice_at(
+        map_pod_prefix::<GpuDecoderFamilyRecord>(
             &mut plan,
-            plan_base,
-            self.ranges.layout.decoder_weight_index_words.start,
-            &decoder_indices,
+            pb,
+            &l.decoder_family_words,
+            counts.decoder_families,
+            |rows| {
+                for (f, &s) in rows.iter_mut().zip(&cp.decoder_synapse_starts) {
+                    f.decoder_synapse_start = s;
+                }
+                Ok(())
+            },
+        )?;
+        map_pod_prefix::<GpuDecoderWeightIndexRecord>(
+            &mut plan,
+            pb,
+            &l.decoder_weight_index_words,
+            counts.decoder_weight_indices,
+            |rows| {
+                for (row, &gid) in rows.iter_mut().zip(&cp.decoder_weight_global_synapse_ids) {
+                    row.global_synapse_id = gid;
+                }
+                Ok(())
+            },
         )?;
         let mut weights = std::mem::take(&mut self.immutable_weight_words);
-        store_words_at(
-            &mut weights,
-            weight_base,
-            self.ranges.layout.genetic_weight_words.start,
-            &checkpoint.genetic_weight_bits,
-        )?;
-        store_words_at(&mut weights, weight_base, self.ranges.layout.alpha_words.start, &checkpoint.alpha_bits)?;
+        store_words_at(&mut weights, wb, l.genetic_weight_words.start, &cp.genetic_weight_bits)?;
+        store_words_at(&mut weights, wb, l.alpha_words.start, &cp.alpha_bits)?;
         validate_learning_slot_layout(
-            &self.brain_slot.record,
-            &self.brain_slot.counts,
-            &self.ranges.layout,
+            rec,
+            counts,
+            l,
             &plan,
-            plan_base,
+            pb,
             &weights,
-            weight_base,
+            wb,
             &self.mutable_state_words,
             self.ranges.mutable_state_words.start,
         )?;
@@ -2518,20 +1834,20 @@ impl GpuFixedSlotUpload {
         Ok(self)
     }
 
-    pub(crate) fn with_dendritic_branches(mut self, branches: &DendriticBranchSet) -> Result<Self, GpuClosedLoopError> {
-        let mut immutable_plan_words = std::mem::take(&mut self.immutable_plan_words);
+    pub(crate) fn with_dendritic_branches(mut self, branches: &DendriticBranchSet) -> GpuResult<Self> {
+        let mut plan = std::mem::take(&mut self.immutable_plan_words);
         write_dendritic_branch_plan(
-            &mut immutable_plan_words,
+            &mut plan,
             self.ranges.immutable_plan_words.start,
             &self.ranges.layout.dendritic_branch_words,
             self.brain_slot.record.neuron_count,
             branches,
         )?;
-        self.immutable_plan_words = immutable_plan_words;
+        self.immutable_plan_words = plan;
         Ok(self)
     }
 
-    pub(crate) fn capture_vnext_kv(&self, checkpoint: &mut crate::GpuV11Checkpoint) -> Result<(), GpuClosedLoopError> {
+    pub(crate) fn capture_vnext_kv(&self, checkpoint: &mut crate::GpuV11Checkpoint) -> GpuResult<()> {
         self.ranges.capture_vnext_kv(&self.mutable_state_words, checkpoint)
     }
 
@@ -2540,32 +1856,26 @@ impl GpuFixedSlotUpload {
         config: &alife_core::VNextNeuralConfig,
         sparse_edges: &[crate::GpuV11SparseEdge],
         kv_scratchpad: &[f32],
-    ) -> Result<Self, GpuClosedLoopError> {
-        let neuron_count = self.brain_slot.record.neuron_count;
-        let mut immutable_plan_words = std::mem::take(&mut self.immutable_plan_words);
+    ) -> GpuResult<Self> {
+        let mut plan = std::mem::take(&mut self.immutable_plan_words);
         write_vnext_plan_words(
-            &mut immutable_plan_words,
+            &mut plan,
             self.ranges.immutable_plan_words.start,
             &self.ranges.layout.vnext_plan_words,
-            neuron_count,
+            self.brain_slot.record.neuron_count,
             config,
             sparse_edges,
         )?;
-        self.immutable_plan_words = immutable_plan_words;
-
+        self.immutable_plan_words = plan;
         if !kv_scratchpad.is_empty() {
             self = self.with_restored_vnext_kv(kv_scratchpad)?;
         }
         Ok(self)
     }
 
-    /// Only the persistent K/V matrix is checkpoint state. Transient
-    /// per-tick scratch uses the remaining words of the same allocation.
-    pub(crate) fn with_restored_vnext_kv(mut self, kv: &[f32]) -> Result<Self, GpuClosedLoopError> {
+    pub(crate) fn with_restored_vnext_kv(mut self, kv: &[f32]) -> GpuResult<Self> {
         let kv = if kv.is_empty() { &[0.0; alife_core::VNEXT_KV_LEN] } else { kv };
-        if kv.len() != GPU_VNEXT_KV_WORDS as usize || kv.iter().any(|v| !v.is_finite()) {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+        bail_if!(kv.len() != GPU_VNEXT_KV_WORDS as usize || kv.iter().any(|v| !v.is_finite()), BAD);
         store_words_at(
             &mut self.mutable_state_words,
             self.ranges.mutable_state_words.start,
@@ -2575,300 +1885,184 @@ impl GpuFixedSlotUpload {
         Ok(self)
     }
 
-    pub(crate) fn with_added_lifetime_synapse(
-        mut self,
-        synapse: &AddLifetimeSynapse,
-    ) -> Result<Self, GpuClosedLoopError> {
-        let old_record = self.brain_slot.record;
-        let old_counts = self.brain_slot.counts;
-        let neuron_count =
-            usize::try_from(old_record.neuron_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let synapse_count =
-            usize::try_from(old_record.synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let recurrent_count =
-            usize::try_from(old_record.recurrent_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let target = usize::try_from(synapse.target).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let source = usize::try_from(synapse.source).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        if target >= neuron_count
-            || source >= neuron_count
-            || !synapse.initial_weight.is_finite()
-            || synapse.route as usize >= old_counts.route_metadata
-            || synapse.evidence.source != synapse.source
-            || synapse.evidence.target != synapse.target
-            || synapse.route != synapse.evidence.region as u32
-            || old_counts.target_offsets != neuron_count.saturating_add(1)
-            || old_counts.source_indices != recurrent_count
-            || old_counts.route_indices != recurrent_count
-            || old_counts.synapse_learning_metadata != synapse_count
-            || old_counts.decoder_eligibility_metadata != synapse_count.saturating_sub(recurrent_count)
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let new_synapse_count = synapse_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let new_recurrent_count = recurrent_count.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        for (range, count) in [
-            (&self.ranges.layout.genetic_weight_words, new_synapse_count),
-            (&self.ranges.layout.alpha_words, new_synapse_count),
-            (&self.ranges.layout.lifetime_weight_words, new_synapse_count),
-            (&self.ranges.layout.fast_weight_words, new_synapse_count),
-            (&self.ranges.layout.lifetime_weight_bank_1_words, new_synapse_count),
-            (&self.ranges.layout.fast_weight_bank_1_words, new_synapse_count),
-            (&self.ranges.layout.recurrent_eligibility_words, new_recurrent_count),
-            (&self.ranges.layout.recurrent_eligibility_bank_1_words, new_recurrent_count),
+    pub(crate) fn with_added_lifetime_synapse(mut self, syn: &AddLifetimeSynapse) -> GpuResult<Self> {
+        let (old_rec, old_counts) = (self.brain_slot.record, self.brain_slot.counts);
+        let (neuron_count, synapse_count, recurrent_count) = (
+            to_usize(old_rec.neuron_count)?,
+            to_usize(old_rec.synapse_count)?,
+            to_usize(old_rec.recurrent_synapse_count)?,
+        );
+        let (target, source) = (to_usize(syn.target)?, to_usize(syn.source)?);
+        bail_if!(
+            target >= neuron_count
+                || source >= neuron_count
+                || !syn.initial_weight.is_finite()
+                || syn.route as usize >= old_counts.route_metadata
+                || syn.evidence.source != syn.source
+                || syn.evidence.target != syn.target
+                || syn.route != syn.evidence.region as u32
+                || old_counts.target_offsets != neuron_count.saturating_add(1)
+                || old_counts.source_indices != recurrent_count
+                || old_counts.route_indices != recurrent_count
+                || old_counts.synapse_learning_metadata != synapse_count
+                || old_counts.decoder_eligibility_metadata != synapse_count.saturating_sub(recurrent_count),
+            BAD
+        );
+        let (new_syn, new_rec) = (add_usize(synapse_count, 1)?, add_usize(recurrent_count, 1)?);
+        let l = &self.ranges.layout;
+        for (r, count) in [
+            (&l.genetic_weight_words, new_syn),
+            (&l.alpha_words, new_syn),
+            (&l.lifetime_weight_words, new_syn),
+            (&l.fast_weight_words, new_syn),
+            (&l.lifetime_weight_bank_1_words, new_syn),
+            (&l.fast_weight_bank_1_words, new_syn),
+            (&l.recurrent_eligibility_words, new_rec),
+            (&l.recurrent_eligibility_bank_1_words, new_rec),
         ] {
-            if usize::try_from(range.end - range.start).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)? < count {
-                return Err(GpuClosedLoopError::CapacityExceeded);
-            }
+            bail_if!(to_usize(r.end - r.start)? < count, CAP);
         }
-
-        let plan_base = self.ranges.immutable_plan_words.start;
-        let weight_base = self.ranges.immutable_weight_words.start;
-        let mutable_base = self.ranges.mutable_state_words.start;
-        let mut target_offsets = active_words_copy(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.target_offset_words,
-            old_counts.target_offsets,
-        )?;
-        if target_offsets.first().copied() != Some(0)
-            || target_offsets.last().copied() != Some(old_record.recurrent_synapse_count)
-            || target_offsets.windows(2).any(|window| window[0] > window[1])
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
+        let (pb, wb, mb) = (
+            self.ranges.immutable_plan_words.start,
+            self.ranges.immutable_weight_words.start,
+            self.ranges.mutable_state_words.start,
+        );
+        let mut plan = std::mem::take(&mut self.immutable_plan_words);
+        let mut weights = std::mem::take(&mut self.immutable_weight_words);
+        let mut mutable = std::mem::take(&mut self.mutable_state_words);
+        let mut target_offsets = active_words_copy(&plan, pb, &l.target_offset_words, old_counts.target_offsets)?;
+        bail_if!(
+            target_offsets.first().copied() != Some(0)
+                || target_offsets.last().copied() != Some(old_rec.recurrent_synapse_count)
+                || target_offsets.windows(2).any(|w| w[0] > w[1]),
+            BAD
+        );
+        let insertion = to_usize(*target_offsets.get(target + 1).ok_or(BAD)?)?;
+        let target_start = to_usize(*target_offsets.get(target).ok_or(BAD)?)?;
+        let mut source_indices = active_words_copy(&plan, pb, &l.source_index_words, recurrent_count)?;
+        let mut route_indices = active_words_copy(&plan, pb, &l.route_index_words, recurrent_count)?;
+        let mut alpha = active_words_copy(&weights, wb, &l.alpha_words, synapse_count)?;
+        bail_if!(
+            insertion > recurrent_count
+                || target_start > insertion
+                || source_indices.iter().any(|&v| v >= old_rec.neuron_count)
+                || route_indices.iter().any(|&v| v as usize >= old_counts.route_metadata)
+                || (target_start..insertion)
+                    .any(|i| source_indices[i] == syn.source && alpha[i] == (-0.0_f32).to_bits()),
+            BAD
+        );
+        let ins_u32 = to_u32(insertion)?;
+        source_indices.insert(insertion, syn.source);
+        route_indices.insert(insertion, syn.route);
+        for o in target_offsets.iter_mut().skip(target + 1) {
+            *o = add_u32(*o, 1)?;
         }
-        let insertion = usize::try_from(*target_offsets.get(target + 1).ok_or(GpuClosedLoopError::MalformedUpload)?)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        if insertion > recurrent_count {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let mut source_indices = active_words_copy(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.source_index_words,
-            recurrent_count,
-        )?;
-        let mut route_indices = active_words_copy(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.route_index_words,
-            recurrent_count,
-        )?;
-        let mut alpha = active_words_copy(
-            &self.immutable_weight_words,
-            weight_base,
-            &self.ranges.layout.alpha_words,
-            synapse_count,
-        )?;
-        let target_start = usize::try_from(*target_offsets.get(target).ok_or(GpuClosedLoopError::MalformedUpload)?)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        if target_start > insertion
-            || source_indices.iter().any(|value| *value >= old_record.neuron_count)
-            || route_indices.iter().any(|value| *value as usize >= old_counts.route_metadata)
-            || (target_start..insertion)
-                .any(|index| source_indices[index] == synapse.source && alpha[index] == (-0.0_f32).to_bits())
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        source_indices.insert(insertion, synapse.source);
-        route_indices.insert(insertion, synapse.route);
-        for offset in target_offsets.iter_mut().skip(target + 1) {
-            *offset = offset.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        }
-
-        let mut genetic_weights = active_words_copy(
-            &self.immutable_weight_words,
-            weight_base,
-            &self.ranges.layout.genetic_weight_words,
-            synapse_count,
-        )?;
-        genetic_weights.insert(insertion, synapse.initial_weight.to_bits());
+        let mut genetic_weights = active_words_copy(&weights, wb, &l.genetic_weight_words, synapse_count)?;
+        genetic_weights.insert(insertion, syn.initial_weight.to_bits());
         alpha.insert(insertion, (-0.0_f32).to_bits());
 
-        let mut synapse_metadata = read_pod_prefix::<GpuSynapseLearningMetadata>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.synapse_learning_metadata_words,
+        let mut syn_meta = read_pod_prefix::<GpuSynapseLearningMetadata>(
+            &plan,
+            pb,
+            &l.synapse_learning_metadata_words,
             synapse_count,
         )?;
-        for (index, row) in synapse_metadata.iter_mut().enumerate() {
-            if index >= insertion {
-                row.global_synapse_id =
-                    row.global_synapse_id.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                if index < recurrent_count {
-                    row.eligibility_local_index =
-                        row.eligibility_local_index.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                }
+        for (i, row) in syn_meta.iter_mut().enumerate().skip(insertion) {
+            row.global_synapse_id = add_u32(row.global_synapse_id, 1)?;
+            if i < recurrent_count {
+                row.eligibility_local_index = add_u32(row.eligibility_local_index, 1)?;
             }
         }
-        synapse_metadata.insert(
+        syn_meta.insert(
             insertion,
             GpuSynapseLearningMetadata {
-                global_synapse_id: u32::try_from(insertion).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+                global_synapse_id: ins_u32,
                 kind: 1,
-                source_neuron: synapse.source,
-                target_neuron: synapse.target,
+                source_neuron: syn.source,
+                target_neuron: syn.target,
                 receptor_index: 0,
-                eligibility_local_index: u32::try_from(insertion)
-                    .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+                eligibility_local_index: ins_u32,
                 decoder_metadata_local_or_max: u32::MAX,
                 reserved: 0,
             },
         );
-        let mut decoder_metadata = read_pod_prefix::<GpuDecoderEligibilityMetadata>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_eligibility_metadata_words,
+        map_pod_prefix::<GpuDecoderEligibilityMetadata>(
+            &mut plan,
+            pb,
+            &l.decoder_eligibility_metadata_words,
             old_counts.decoder_eligibility_metadata,
+            |rows| {
+                rows.iter_mut().try_for_each(|r| add_u32(r.global_synapse_id, 1).map(|next| r.global_synapse_id = next))
+            },
         )?;
-        for row in &mut decoder_metadata {
-            row.global_synapse_id =
-                row.global_synapse_id.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        }
-        let mut decoder_families = read_pod_prefix::<GpuDecoderFamilyRecord>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_family_words,
+        map_pod_prefix::<GpuDecoderFamilyRecord>(
+            &mut plan,
+            pb,
+            &l.decoder_family_words,
             old_counts.decoder_families,
+            |rows| {
+                rows.iter_mut()
+                    .try_for_each(|f| add_u32(f.decoder_synapse_start, 1).map(|next| f.decoder_synapse_start = next))
+            },
         )?;
-        for family in &mut decoder_families {
-            family.decoder_synapse_start =
-                family.decoder_synapse_start.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        }
-        let mut decoder_weight_indices = read_pod_prefix::<GpuDecoderWeightIndexRecord>(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.decoder_weight_index_words,
+        map_pod_prefix::<GpuDecoderWeightIndexRecord>(
+            &mut plan,
+            pb,
+            &l.decoder_weight_index_words,
             old_counts.decoder_weight_indices,
+            |rows| {
+                rows.iter_mut().try_for_each(|r| add_u32(r.global_synapse_id, 1).map(|next| r.global_synapse_id = next))
+            },
         )?;
-        for index in &mut decoder_weight_indices {
-            index.global_synapse_id =
-                index.global_synapse_id.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        }
-        let mut memory_weight_indices = active_words_copy(
-            &self.immutable_plan_words,
-            plan_base,
-            &self.ranges.layout.memory_weight_index_words,
-            old_counts.memory_weight_indices,
-        )?;
-        for value in &mut memory_weight_indices {
-            if *value >= u32::try_from(insertion).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)? {
-                *value = value.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-            }
+        let mut mem_wi = active_words_copy(&plan, pb, &l.memory_weight_index_words, old_counts.memory_weight_indices)?;
+        for v in mem_wi.iter_mut().filter(|v| **v >= ins_u32) {
+            *v = add_u32(*v, 1)?;
         }
 
-        let mut mutable_state_words = std::mem::take(&mut self.mutable_state_words);
-        let mut extension = read_pod_at::<GpuBrainSlotExtensionRecord>(
-            &mutable_state_words,
-            mutable_base,
-            self.ranges.layout.extension_words.start,
-        )?;
-        if extension.decoder_synapse_local_start != old_record.recurrent_synapse_count {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        extension.decoder_synapse_local_start =
-            u32::try_from(new_recurrent_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        store_pod_at(&mut mutable_state_words, mutable_base, self.ranges.layout.extension_words.start, &extension)?;
-        let mut replay_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
-            &mutable_state_words,
-            mutable_base,
-            &self.ranges.layout.replay_span_words,
+        let mut ext = read_pod_at::<GpuBrainSlotExtensionRecord>(&mutable, mb, l.extension_words.start)?;
+        bail_if!(ext.decoder_synapse_local_start != old_rec.recurrent_synapse_count, BAD);
+        ext.decoder_synapse_local_start = to_u32(new_rec)?;
+        store_pod_at(&mut mutable, mb, l.extension_words.start, &ext)?;
+        map_pod_prefix::<GpuReplaySynapseSpanRecord>(
+            &mut mutable,
+            mb,
+            &l.replay_span_words,
             old_counts.replay_capture_synapses,
+            |rows| {
+                rows.iter_mut()
+                    .filter(|s| s.local_synapse_id >= ins_u32)
+                    .try_for_each(|s| add_u32(s.local_synapse_id, 1).map(|next| s.local_synapse_id = next))
+            },
         )?;
-        for span in &mut replay_spans {
-            if span.local_synapse_id >= u32::try_from(insertion).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)? {
-                span.local_synapse_id =
-                    span.local_synapse_id.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-            }
+
+        for (off, words) in [
+            (l.target_offset_words.start, target_offsets.as_slice()),
+            (l.source_index_words.start, source_indices.as_slice()),
+            (l.route_index_words.start, route_indices.as_slice()),
+            (l.synapse_learning_metadata_words.start, bytemuck::cast_slice(&syn_meta)),
+            (l.memory_weight_index_words.start, mem_wi.as_slice()),
+        ] {
+            store_words_at(&mut plan, pb, off, words)?;
         }
+        store_words_at(&mut weights, wb, l.genetic_weight_words.start, &genetic_weights)?;
+        store_words_at(&mut weights, wb, l.alpha_words.start, &alpha)?;
 
-        let mut immutable_plan_words = std::mem::take(&mut self.immutable_plan_words);
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.target_offset_words.start,
-            &target_offsets,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.source_index_words.start,
-            &source_indices,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.route_index_words.start,
-            &route_indices,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.synapse_learning_metadata_words.start,
-            &synapse_metadata,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.decoder_eligibility_metadata_words.start,
-            &decoder_metadata,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.decoder_family_words.start,
-            &decoder_families,
-        )?;
-        store_pod_slice_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.decoder_weight_index_words.start,
-            &decoder_weight_indices,
-        )?;
-        store_words_at(
-            &mut immutable_plan_words,
-            plan_base,
-            self.ranges.layout.memory_weight_index_words.start,
-            &memory_weight_indices,
-        )?;
-        let mut immutable_weight_words = std::mem::take(&mut self.immutable_weight_words);
-        store_words_at(
-            &mut immutable_weight_words,
-            weight_base,
-            self.ranges.layout.genetic_weight_words.start,
-            &genetic_weights,
-        )?;
-        store_words_at(&mut immutable_weight_words, weight_base, self.ranges.layout.alpha_words.start, &alpha)?;
-        store_pod_slice_at(
-            &mut mutable_state_words,
-            mutable_base,
-            self.ranges.layout.replay_span_words.start,
-            &replay_spans,
-        )?;
-
-        let mut record = old_record;
-        record.synapse_count = u32::try_from(new_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        record.recurrent_synapse_count =
-            u32::try_from(new_recurrent_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let mut counts = old_counts;
-        counts.source_indices = counts.source_indices.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        counts.route_indices = counts.route_indices.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        counts.synapse_learning_metadata =
-            counts.synapse_learning_metadata.checked_add(1).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let record = GpuBrainSlotRecord {
+            synapse_count: to_u32(new_syn)?,
+            recurrent_synapse_count: to_u32(new_rec)?,
+            ..old_rec
+        };
+        let counts = GpuTypedCounts {
+            source_indices: add_usize(old_counts.source_indices, 1)?,
+            route_indices: add_usize(old_counts.route_indices, 1)?,
+            synapse_learning_metadata: add_usize(old_counts.synapse_learning_metadata, 1)?,
+            ..old_counts
+        };
         record.validate_slice_a()?;
-        validate_learning_slot_layout(
-            &record,
-            &counts,
-            &self.ranges.layout,
-            &immutable_plan_words,
-            plan_base,
-            &immutable_weight_words,
-            weight_base,
-            &mutable_state_words,
-            mutable_base,
-        )?;
-        self.immutable_plan_words = immutable_plan_words;
-        self.immutable_weight_words = immutable_weight_words;
-        self.mutable_state_words = mutable_state_words;
+        validate_learning_slot_layout(&record, &counts, l, &plan, pb, &weights, wb, &mutable, mb)?;
+        self.immutable_plan_words = plan;
+        self.immutable_weight_words = weights;
+        self.mutable_state_words = mutable;
         self.brain_slot.record = record;
         self.brain_slot.counts = counts;
         Ok(self)
@@ -2878,264 +2072,175 @@ impl GpuFixedSlotUpload {
         mut self,
         previous: &GpuFixedSlotUpload,
         live_words: Vec<u32>,
-    ) -> Result<Self, GpuClosedLoopError> {
-        if self.arena_ownership_token != previous.arena_ownership_token
-            || self.ranges != previous.ranges
-            || self.brain_slot.record.slot_generation != previous.brain_slot.record.slot_generation
-            || live_words.len() != self.mutable_state_words.len()
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
+    ) -> GpuResult<Self> {
+        bail_if!(
+            self.arena_ownership_token != previous.arena_ownership_token
+                || self.ranges != previous.ranges
+                || self.brain_slot.record.slot_generation != previous.brain_slot.record.slot_generation
+                || live_words.len() != self.mutable_state_words.len(),
+            STALE
+        );
         let base = self.ranges.mutable_state_words.start;
-        let fresh_extension = read_pod_at::<GpuBrainSlotExtensionRecord>(
+        let fresh_ext = read_pod_at::<GpuBrainSlotExtensionRecord>(
             &self.mutable_state_words,
             base,
             self.ranges.layout.extension_words.start,
         )?;
-        let mut fresh_replay_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
+        let mut fresh_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
             &self.mutable_state_words,
             base,
             &self.ranges.layout.replay_span_words,
             self.brain_slot.counts.replay_capture_synapses,
         )?;
-        let live_replay_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
+        let live_spans = read_pod_prefix::<GpuReplaySynapseSpanRecord>(
             &live_words,
             base,
             &previous.ranges.layout.replay_span_words,
             previous.brain_slot.counts.replay_capture_synapses,
         )?;
-        let old_edges = recurrent_edge_identities(previous)?;
-        let new_edges = recurrent_edge_identities(&self)?;
-        let mut old_by_identity = BTreeMap::<(u32, u32, u32), VecDeque<usize>>::new();
-        for (index, identity) in old_edges.into_iter().enumerate() {
-            old_by_identity.entry(identity).or_default().push_back(index);
+        let mut old_by_id = BTreeMap::<(u32, u32, u32), VecDeque<usize>>::new();
+        for (i, id) in recurrent_edge_identities(previous)?.into_iter().enumerate() {
+            old_by_id.entry(id).or_default().push_back(i);
         }
-        let old_recurrent = previous.brain_slot.record.recurrent_synapse_count as usize;
-        let new_recurrent = self.brain_slot.record.recurrent_synapse_count as usize;
-        let old_total = previous.brain_slot.record.synapse_count as usize;
-        let new_total = self.brain_slot.record.synapse_count as usize;
-        let decoder_count = old_total
-            .checked_sub(old_recurrent)
-            .filter(|count| *count == new_total.saturating_sub(new_recurrent))
-            .ok_or(GpuClosedLoopError::MalformedUpload)?;
-        let mut old_global_for_new = vec![None; new_total];
-        for (new_index, identity) in new_edges.into_iter().enumerate() {
-            old_global_for_new[new_index] = old_by_identity.get_mut(&identity).and_then(VecDeque::pop_front);
+        let (old_rec, new_rec) = (
+            previous.brain_slot.record.recurrent_synapse_count as usize,
+            self.brain_slot.record.recurrent_synapse_count as usize,
+        );
+        let (old_tot, new_tot) =
+            (previous.brain_slot.record.synapse_count as usize, self.brain_slot.record.synapse_count as usize);
+        let dec_count = old_tot.checked_sub(old_rec).filter(|&c| c == new_tot.saturating_sub(new_rec)).ok_or(BAD)?;
+        let mut old_for_new = vec![None; new_tot];
+        for (ni, id) in recurrent_edge_identities(&self)?.into_iter().enumerate() {
+            old_for_new[ni] = old_by_id.get_mut(&id).and_then(VecDeque::pop_front);
         }
-        for local in 0..decoder_count {
-            old_global_for_new[new_recurrent + local] = Some(old_recurrent + local);
+        for local in 0..dec_count {
+            old_for_new[new_rec + local] = Some(old_rec + local);
         }
-        // Replay samples belong to the *live* capture spans, not the freshly
-        // compiled canonical plan. Preserve their slot/order/count and remap
-        // only the addressed synapse identity. Re-selecting canonical spans
-        // would attach historical eligibility samples to different synapses.
-        if fresh_replay_spans.len() != live_replay_spans.len() {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let mut new_global_for_old = vec![None; old_total];
-        for (new, old) in old_global_for_new.iter().enumerate() {
-            if let Some(old) = old {
-                new_global_for_old[*old] = Some(new);
+        bail_if!(fresh_spans.len() != live_spans.len(), BAD);
+        let mut new_for_old = vec![None; old_tot];
+        for (n, &o) in old_for_new.iter().enumerate() {
+            if let Some(o) = o {
+                new_for_old[o] = Some(n);
             }
         }
-        for (fresh, live) in fresh_replay_spans.iter_mut().zip(live_replay_spans) {
-            let new_id = new_global_for_old
-                .get(live.local_synapse_id as usize)
-                .copied()
-                .flatten()
-                .ok_or(GpuClosedLoopError::MalformedUpload)?;
+        for (fresh, live) in fresh_spans.iter_mut().zip(live_spans) {
+            let new_id = new_for_old.get(live.local_synapse_id as usize).copied().flatten().ok_or(BAD)?;
             *fresh = live;
-            fresh.local_synapse_id = u32::try_from(new_id).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+            fresh.local_synapse_id = to_u32(new_id)?;
         }
 
-        // Reuse the fresh upload as scratch for one bank at a time. Replay,
-        // activation and homeostatic state stay in the original live buffer.
         let mut scratch = std::mem::replace(&mut self.mutable_state_words, live_words);
         let layout = &self.ranges.layout;
-        let mut remap = |range: &Range<u32>, indices: &[Option<usize>]| -> Result<(), GpuClosedLoopError> {
+        let mut remap = |range: &Range<u32>, indices: &[Option<usize>]| -> GpuResult<()> {
             let bank = mutable_bank(&mut self.mutable_state_words, base, range)?;
-            let source = scratch.get_mut(..bank.len()).ok_or(GpuClosedLoopError::CapacityExceeded)?;
-            source.copy_from_slice(bank);
-            let (active, padding) =
-                bank.split_at_mut_checked(indices.len()).ok_or(GpuClosedLoopError::CapacityExceeded)?;
-            for (value, index) in active.iter_mut().zip(indices) {
-                *value = match index {
-                    Some(i) => *source.get(*i).ok_or(GpuClosedLoopError::MalformedUpload)?,
+            let src = scratch.get_mut(..bank.len()).ok_or(CAP)?;
+            src.copy_from_slice(bank);
+            let (active, pad) = bank.split_at_mut_checked(indices.len()).ok_or(CAP)?;
+            for (v, idx) in active.iter_mut().zip(indices) {
+                *v = match idx {
+                    Some(i) => *src.get(*i).ok_or(BAD)?,
                     None => 0,
                 };
             }
-            padding.fill(0);
+            pad.fill(0);
             Ok(())
         };
-        for range in [
+        for r in [
             &layout.lifetime_weight_words,
             &layout.fast_weight_words,
             &layout.lifetime_weight_bank_1_words,
             &layout.fast_weight_bank_1_words,
         ] {
-            remap(range, &old_global_for_new)?;
+            remap(r, &old_for_new)?;
         }
-        for range in [&layout.recurrent_eligibility_words, &layout.recurrent_eligibility_bank_1_words] {
-            remap(range, &old_global_for_new[..new_recurrent])?;
+        for r in [&layout.recurrent_eligibility_words, &layout.recurrent_eligibility_bank_1_words] {
+            remap(r, &old_for_new[..new_rec])?;
         }
-        // Decoder eligibility uses decoder-local indices, unchanged by recurrent edits.
-        for range in [&layout.decoder_eligibility_words, &layout.decoder_eligibility_bank_1_words] {
-            mutable_bank(&mut self.mutable_state_words, base, range)?
-                .get_mut(decoder_count..)
-                .ok_or(GpuClosedLoopError::CapacityExceeded)?
-                .fill(0);
+        for r in [&layout.decoder_eligibility_words, &layout.decoder_eligibility_bank_1_words] {
+            mutable_bank(&mut self.mutable_state_words, base, r)?.get_mut(dec_count..).ok_or(CAP)?.fill(0);
         }
-        store_pod_at(&mut self.mutable_state_words, base, self.ranges.layout.extension_words.start, &fresh_extension)?;
-        store_pod_slice_at(
-            &mut self.mutable_state_words,
-            base,
-            self.ranges.layout.replay_span_words.start,
-            &fresh_replay_spans,
-        )?;
-        validate_learning_slot_layout(
-            &self.brain_slot.record,
-            &self.brain_slot.counts,
-            &self.ranges.layout,
-            &self.immutable_plan_words,
-            self.ranges.immutable_plan_words.start,
-            &self.immutable_weight_words,
-            self.ranges.immutable_weight_words.start,
-            &self.mutable_state_words,
-            base,
-        )?;
+        store_pod_at(&mut self.mutable_state_words, base, layout.extension_words.start, &fresh_ext)?;
+        store_pod_slice_at(&mut self.mutable_state_words, base, layout.replay_span_words.start, &fresh_spans)?;
+        self.validate_learning_layout()?;
         Ok(self)
     }
 }
 
-fn recurrent_edge_identities(upload: &GpuFixedSlotUpload) -> Result<Vec<(u32, u32, u32)>, GpuClosedLoopError> {
-    let plan_base = upload.ranges.immutable_plan_words.start;
-    let recurrent = upload.brain_slot.record.recurrent_synapse_count as usize;
-    let targets = active_words_copy(
-        &upload.immutable_plan_words,
-        plan_base,
-        &upload.ranges.layout.target_offset_words,
-        upload.brain_slot.counts.target_offsets,
+fn recurrent_edge_identities(u: &GpuFixedSlotUpload) -> GpuResult<Vec<(u32, u32, u32)>> {
+    let pb = u.ranges.immutable_plan_words.start;
+    let rec = u.brain_slot.record.recurrent_synapse_count as usize;
+    let targets = validate_active_range(
+        &u.immutable_plan_words,
+        pb,
+        &u.ranges.layout.target_offset_words,
+        u.brain_slot.counts.target_offsets,
     )?;
-    let sources = active_words_copy(
-        &upload.immutable_plan_words,
-        plan_base,
-        &upload.ranges.layout.source_index_words,
-        recurrent,
-    )?;
-    let routes =
-        active_words_copy(&upload.immutable_plan_words, plan_base, &upload.ranges.layout.route_index_words, recurrent)?;
-    let mut identities = vec![(0, 0, 0); recurrent];
-    for target in 0..upload.brain_slot.record.neuron_count as usize {
-        let begin = *targets.get(target).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        let end = *targets.get(target + 1).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        if begin > end || end > recurrent {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        for index in begin..end {
-            identities[index] = (sources[index], target as u32, routes[index]);
+    let sources = validate_active_range(&u.immutable_plan_words, pb, &u.ranges.layout.source_index_words, rec)?;
+    let routes = validate_active_range(&u.immutable_plan_words, pb, &u.ranges.layout.route_index_words, rec)?;
+    let mut ids = vec![(0, 0, 0); rec];
+    for t in 0..u.brain_slot.record.neuron_count as usize {
+        let (begin, end) = (*targets.get(t).ok_or(BAD)? as usize, *targets.get(t + 1).ok_or(BAD)? as usize);
+        bail_if!(begin > end || end > rec, BAD);
+        for i in begin..end {
+            ids[i] = (sources[i], t as u32, routes[i]);
         }
     }
-    Ok(identities)
+    Ok(ids)
 }
 
-fn mutable_bank<'a>(words: &'a mut [u32], base: u32, range: &Range<u32>) -> Result<&'a mut [u32], GpuClosedLoopError> {
-    let offset = |word: u32| word.checked_sub(base).map(|n| n as usize).ok_or(GpuClosedLoopError::MalformedUpload);
-    words.get_mut(offset(range.start)?..offset(range.end)?).ok_or(GpuClosedLoopError::CapacityExceeded)
+fn mutable_bank<'a>(words: &'a mut [u32], base: u32, range: &Range<u32>) -> GpuResult<&'a mut [u32]> {
+    let off = |w: u32| w.checked_sub(base).map(|n| n as usize).ok_or(BAD);
+    words.get_mut(off(range.start)?..off(range.end)?).ok_or(CAP)
 }
 
 #[cfg(feature = "gpu-tests")]
-fn v11_probe_offsets(
-    upload: &GpuFixedSlotUpload,
-    decoder_local: u32,
-    neuron: u32,
-) -> Result<[u32; 8], GpuClosedLoopError> {
-    let decoder_count = upload
-        .brain_slot
-        .record
-        .synapse_count
-        .checked_sub(upload.brain_slot.record.recurrent_synapse_count)
-        .ok_or(GpuClosedLoopError::MalformedUpload)?;
-    if decoder_local >= decoder_count || neuron >= upload.brain_slot.record.neuron_count {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let global = upload
-        .brain_slot
-        .record
-        .recurrent_synapse_count
-        .checked_add(decoder_local)
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let add = |start: u32, index: u32| start.checked_add(index).ok_or(GpuClosedLoopError::ArithmeticOverflow);
+fn v11_probe_offsets(u: &GpuFixedSlotUpload, decoder_local: u32, neuron: u32) -> GpuResult<[u32; 8]> {
+    let dec_count =
+        u.brain_slot.record.synapse_count.checked_sub(u.brain_slot.record.recurrent_synapse_count).ok_or(BAD)?;
+    bail_if!(decoder_local >= dec_count || neuron >= u.brain_slot.record.neuron_count, BAD);
+    let global = add_u32(u.brain_slot.record.recurrent_synapse_count, decoder_local)?;
+    let l = &u.ranges.layout;
     Ok([
-        add(upload.ranges.layout.lifetime_weight_words.start, global)?,
-        add(upload.ranges.layout.lifetime_weight_bank_1_words.start, global)?,
-        add(upload.ranges.layout.fast_weight_words.start, global)?,
-        add(upload.ranges.layout.fast_weight_bank_1_words.start, global)?,
-        add(upload.ranges.layout.decoder_eligibility_words.start, decoder_local)?,
-        add(upload.ranges.layout.decoder_eligibility_bank_1_words.start, decoder_local)?,
-        add(upload.ranges.layout.activation_a_words.start, neuron)?,
-        add(upload.ranges.layout.activation_b_words.start, neuron)?,
+        add_u32(l.lifetime_weight_words.start, global)?,
+        add_u32(l.lifetime_weight_bank_1_words.start, global)?,
+        add_u32(l.fast_weight_words.start, global)?,
+        add_u32(l.fast_weight_bank_1_words.start, global)?,
+        add_u32(l.decoder_eligibility_words.start, decoder_local)?,
+        add_u32(l.decoder_eligibility_bank_1_words.start, decoder_local)?,
+        add_u32(l.activation_a_words.start, neuron)?,
+        add_u32(l.activation_b_words.start, neuron)?,
     ])
 }
 
-fn active_words_copy(
-    heap: &[u32],
-    heap_base: u32,
-    range: &Range<u32>,
-    count: usize,
-) -> Result<Vec<u32>, GpuClosedLoopError> {
-    Ok(validate_active_range(heap, heap_base, range, count)?.to_vec())
+fn active_words_copy(heap: &[u32], base: u32, range: &Range<u32>, count: usize) -> GpuResult<Vec<u32>> {
+    Ok(validate_active_range(heap, base, range, count)?.to_vec())
 }
 
-fn store_pod_at<T: bytemuck::Pod>(
-    destination: &mut [u32],
-    destination_base: u32,
-    absolute_start: u32,
-    value: &T,
-) -> Result<(), GpuClosedLoopError> {
-    store_words_at(destination, destination_base, absolute_start, bytemuck::cast_slice(std::slice::from_ref(value)))
+fn store_pod_at<T: bytemuck::Pod>(dest: &mut [u32], base: u32, start: u32, value: &T) -> GpuResult<()> {
+    store_words_at(dest, base, start, bytemuck::cast_slice(std::slice::from_ref(value)))
 }
 
-fn store_pod_slice_at<T: bytemuck::Pod>(
-    destination: &mut [u32],
-    destination_base: u32,
-    absolute_start: u32,
-    values: &[T],
-) -> Result<(), GpuClosedLoopError> {
-    store_words_at(destination, destination_base, absolute_start, bytemuck::cast_slice(values))
+fn store_pod_slice_at<T: bytemuck::Pod>(dest: &mut [u32], base: u32, start: u32, values: &[T]) -> GpuResult<()> {
+    store_words_at(dest, base, start, bytemuck::cast_slice(values))
 }
 
-fn store_words_at(
-    destination: &mut [u32],
-    destination_base: u32,
-    absolute_start: u32,
-    words: &[u32],
-) -> Result<(), GpuClosedLoopError> {
-    let local_start = absolute_start.checked_sub(destination_base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-    let local_end = local_start.checked_add(words.len()).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let target = destination.get_mut(local_start..local_end).ok_or(GpuClosedLoopError::CapacityExceeded)?;
-    target.copy_from_slice(words);
+fn store_words_at(dest: &mut [u32], base: u32, start: u32, words: &[u32]) -> GpuResult<()> {
+    let local_start = start.checked_sub(base).ok_or(BAD)? as usize;
+    dest.get_mut(local_start..add_usize(local_start, words.len())?).ok_or(CAP)?.copy_from_slice(words);
     Ok(())
 }
 
-/// Single-slot reusable `MAP_READ | COPY_DST` staging buffer pool.
-/// Borrows by move so no mutex is held during GPU submission/mapping, and
-/// retains the largest buffer to avoid per-call VRAM alloc/destroy churn.
 #[derive(Default)]
 pub(crate) struct ReusableReadbackPool(std::sync::Mutex<Option<wgpu::Buffer>>);
 
 impl ReusableReadbackPool {
     pub(crate) fn take(&self, device: &wgpu::Device, min_size: u64, label: &'static str) -> wgpu::Buffer {
-        if let Some(buffer) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if buffer.size() >= min_size {
-                return buffer;
+        if let Some(buf) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if buf.size() >= min_size {
+                return buf;
             }
         }
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: min_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        })
+        create_fixed_buffer(device, label, min_size, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ)
     }
 
     pub(crate) fn put(&self, buffer: wgpu::Buffer) {
@@ -3143,6 +2248,55 @@ impl ReusableReadbackPool {
         if slot.as_ref().is_none_or(|existing| buffer.size() >= existing.size()) {
             *slot = Some(buffer);
         }
+    }
+
+    pub(crate) fn read_mapped<R>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        byte_count: u64,
+        label: &'static str,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer) -> GpuResult<()>,
+        decode: impl FnOnce(&[u8]) -> GpuResult<R>,
+    ) -> (Result<R, GpuClosedLoopError>, u64, u64) {
+        let readback = self.take(device, byte_count, label);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        if let Err(err) = encode(&mut encoder, &readback) {
+            self.put(readback);
+            return (Err(err), 0, 0);
+        }
+        let command = encoder.finish();
+        let (tx, rx) = mpsc::channel();
+        command.map_buffer_on_submit(&readback, wgpu::MapMode::Read, 0..byte_count, move |r| {
+            let _ = tx.send(r);
+        });
+        let sub = queue.submit(Some(command));
+        let poll_started = std::time::Instant::now();
+        let poll_ok = device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).is_ok();
+        let poll_ns = u64::try_from(poll_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if !poll_ok {
+            readback.unmap();
+            return (Err(GpuClosedLoopError::SubmissionFailed), poll_ns, 0);
+        }
+        let recv_started = std::time::Instant::now();
+        let recv_ok = rx.recv().ok().and_then(Result::ok).is_some();
+        let recv_ns = u64::try_from(recv_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if !recv_ok {
+            readback.unmap();
+            return (Err(GpuClosedLoopError::SubmissionFailed), poll_ns, recv_ns);
+        }
+        let mapped = match readback.slice(..byte_count).get_mapped_range() {
+            Ok(m) => m,
+            Err(_) => {
+                readback.unmap();
+                return (Err(GpuClosedLoopError::SubmissionFailed), poll_ns, recv_ns);
+            }
+        };
+        let out = decode(&mapped);
+        drop(mapped);
+        readback.unmap();
+        self.put(readback);
+        (out, poll_ns, recv_ns)
     }
 }
 
@@ -3164,61 +2318,22 @@ pub(crate) struct GpuFixedClassArenaBuffers {
 }
 
 impl GpuFixedClassArenaBuffers {
-    pub(crate) fn allocate(device: &wgpu::Device, plan: &GpuFixedClassArenaPlan) -> Result<Self, GpuClosedLoopError> {
+    pub(crate) fn allocate(device: &wgpu::Device, plan: &GpuFixedClassArenaPlan) -> GpuResult<Self> {
         let sizes = plan.buffer_sizes();
-        let limits = device.limits();
-        if !plan.fits_device_limits(&limits) {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
-        let storage_read_only =
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let storage_mutable = storage_read_only;
+        bail_if!(!plan.fits_device_limits(&device.limits()), CAP);
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let buffer_set_token = NEXT_BUFFER_SET_TOKEN
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| OVF)?;
+        let mk = |label, size| create_fixed_buffer(device, label, size, storage);
         Ok(Self {
-            brain_slots: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-brain-slots",
-                sizes.brain_slots,
-                storage_read_only,
-            ),
-            phenotype_identities: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-identities",
-                sizes.phenotype_identities,
-                storage_read_only,
-            ),
-            immutable_plan_words: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-immutable-plan",
-                sizes.immutable_plan_words,
-                storage_read_only,
-            ),
-            immutable_weight_words: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-immutable-weights",
-                sizes.immutable_weight_words,
-                storage_read_only,
-            ),
-            dispatch_header_words: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-dispatch",
-                sizes.dispatch_header_words,
-                storage_read_only,
-            ),
-            frame_payload_words: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-frame-payload",
-                sizes.frame_payload_words,
-                storage_read_only,
-            ),
-            mutable_state_words: create_fixed_buffer(
-                device,
-                "closed-loop-runtime-mutable-state",
-                sizes.mutable_state_words,
-                storage_mutable,
-            ),
+            brain_slots: mk("closed-loop-runtime-brain-slots", sizes.brain_slots),
+            phenotype_identities: mk("closed-loop-runtime-identities", sizes.phenotype_identities),
+            immutable_plan_words: mk("closed-loop-runtime-immutable-plan", sizes.immutable_plan_words),
+            immutable_weight_words: mk("closed-loop-runtime-immutable-weights", sizes.immutable_weight_words),
+            dispatch_header_words: mk("closed-loop-runtime-dispatch", sizes.dispatch_header_words),
+            frame_payload_words: mk("closed-loop-runtime-frame-payload", sizes.frame_payload_words),
+            mutable_state_words: mk("closed-loop-runtime-mutable-state", sizes.mutable_state_words),
             compact_readback: create_fixed_buffer(
                 device,
                 "closed-loop-runtime-compact-readback",
@@ -3234,54 +2349,61 @@ impl GpuFixedClassArenaBuffers {
         })
     }
 
-    fn validate_slot_upload(&self, upload: &GpuFixedSlotUpload) -> Result<(), GpuClosedLoopError> {
-        if upload.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.slot >= self.slot_capacity
-            || upload.immutable_plan_words.len() as u64 * 4 != upload.ranges.immutable_plan_words.len() as u64 * 4
-            || upload.immutable_weight_words.len() as u64 * 4 != upload.ranges.immutable_weight_words.len() as u64 * 4
-            || upload.mutable_state_words.len() as u64 * 4 != upload.ranges.mutable_state_words.len() as u64 * 4
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
+    fn validate_slot_upload(&self, u: &GpuFixedSlotUpload) -> GpuResult<()> {
+        alife_core::reject_if(
+            u.arena_ownership_token != self.arena_ownership_token
+                || u.ranges.arena_ownership_token != self.arena_ownership_token
+                || u.ranges.slot >= self.slot_capacity
+                || u.immutable_plan_words.len() != u.ranges.immutable_plan_words.len()
+                || u.immutable_weight_words.len() != u.ranges.immutable_weight_words.len()
+                || u.mutable_state_words.len() != u.ranges.mutable_state_words.len(),
+            STALE,
+        )
+    }
+
+    pub(crate) fn write_slot_upload(&self, queue: &wgpu::Queue, u: &GpuFixedSlotUpload) -> GpuResult<()> {
+        self.validate_slot_upload(u)?;
+        self.write_immutable_slot(queue, u);
         Ok(())
     }
 
-    pub(crate) fn write_slot_upload(
-        &self,
-        queue: &wgpu::Queue,
-        upload: &GpuFixedSlotUpload,
-    ) -> Result<(), GpuClosedLoopError> {
-        self.validate_slot_upload(upload)?;
-        self.write_immutable_slot(queue, upload);
-        Ok(())
-    }
-
-    fn write_immutable_slot(&self, queue: &wgpu::Queue, upload: &GpuFixedSlotUpload) {
-        queue.write_buffer(
-            &self.brain_slots,
-            upload.ranges.brain_slot_bytes.start,
-            bytemuck::bytes_of(upload.record()),
-        );
-        queue.write_buffer(
-            &self.phenotype_identities,
-            upload.ranges.identity_bytes.start,
-            bytemuck::bytes_of(upload.identity()),
-        );
+    fn write_immutable_slot(&self, queue: &wgpu::Queue, u: &GpuFixedSlotUpload) {
+        queue.write_buffer(&self.brain_slots, u.ranges.brain_slot_bytes.start, bytemuck::bytes_of(u.record()));
+        queue.write_buffer(&self.phenotype_identities, u.ranges.identity_bytes.start, bytemuck::bytes_of(u.identity()));
         queue.write_buffer(
             &self.immutable_plan_words,
-            u64::from(upload.ranges.immutable_plan_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_plan_words),
+            u64::from(u.ranges.immutable_plan_words.start) * 4,
+            bytemuck::cast_slice(&u.immutable_plan_words),
         );
         queue.write_buffer(
             &self.immutable_weight_words,
-            u64::from(upload.ranges.immutable_weight_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_weight_words),
+            u64::from(u.ranges.immutable_weight_words.start) * 4,
+            bytemuck::cast_slice(&u.immutable_weight_words),
         );
     }
 
-    /// One queue transaction updates only the immutable learned base and its
-    /// compiled identity. No mutable buffer is referenced by these copies.
+    #[cfg_attr(not(feature = "hot-weight-workbench"), allow(dead_code))]
+    fn stage_copy(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        staging: &mut Vec<wgpu::Buffer>,
+        label: &'static str,
+        contents: &[u8],
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+    ) {
+        use wgpu::util::DeviceExt;
+        if !contents.is_empty() {
+            let src = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+            encoder.copy_buffer_to_buffer(&src, 0, dst, dst_off, contents.len() as u64);
+            staging.push(src);
+        }
+    }
+
     #[cfg_attr(not(feature = "hot-weight-workbench"), allow(dead_code))]
     pub(crate) fn record_weight_only_policy_upload(
         &self,
@@ -3290,65 +2412,53 @@ impl GpuFixedClassArenaBuffers {
         previous: &GpuFixedSlotUpload,
         next: &GpuFixedSlotUpload,
         staging: &mut Vec<wgpu::Buffer>,
-    ) -> Result<(), GpuClosedLoopError> {
-        use wgpu::util::DeviceExt;
+    ) -> GpuResult<()> {
         self.validate_ranges(previous.ranges())?;
         let weights = previous.validate_weight_only_successor(next)?;
-        let identity = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("live-policy-compiled-identity"),
-            contents: bytemuck::bytes_of(next.identity()),
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-        encoder.copy_buffer_to_buffer(
-            &identity,
-            0,
+        Self::stage_copy(
+            device,
+            encoder,
+            staging,
+            "live-policy-compiled-identity",
+            bytemuck::bytes_of(next.identity()),
             &self.phenotype_identities,
             next.ranges.identity_bytes.start,
-            std::mem::size_of::<GpuPhenotypeIdentityRecord>() as u64,
         );
-        staging.push(identity);
-        let contents = bytemuck::cast_slice(&next.immutable_weight_words[weights]);
-        let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("live-policy-learned-base-weights"),
-            contents,
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-        encoder.copy_buffer_to_buffer(
-            &source,
-            0,
+        Self::stage_copy(
+            device,
+            encoder,
+            staging,
+            "live-policy-learned-base-weights",
+            bytemuck::cast_slice(&next.immutable_weight_words[weights]),
             &self.immutable_weight_words,
             u64::from(next.ranges.layout.genetic_weight_words.start) * 4,
-            contents.len() as u64,
         );
-        staging.push(source);
         Ok(())
     }
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn validate_dendritic_successor(
-        previous: &GpuFixedSlotUpload,
+        prev: &GpuFixedSlotUpload,
         next: &GpuFixedSlotUpload,
-    ) -> Result<std::ops::Range<usize>, GpuClosedLoopError> {
-        if previous.ranges != next.ranges
-            || previous.record() != next.record()
-            || previous.identity() != next.identity()
-            || previous.immutable_weight_words != next.immutable_weight_words
-            || previous.immutable_plan_words.len() != next.immutable_plan_words.len()
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let base = previous.ranges.immutable_plan_words.start;
-        let branch = &previous.ranges.layout.dendritic_branch_words;
-        let vnext = &previous.ranges.layout.vnext_plan_words;
-        let start = branch.start.checked_sub(base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        let end = vnext.end.checked_sub(base).ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        if end > previous.immutable_plan_words.len()
-            || start > end
-            || previous.immutable_plan_words[..start] != next.immutable_plan_words[..start]
-            || previous.immutable_plan_words[end..] != next.immutable_plan_words[end..]
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+    ) -> GpuResult<Range<usize>> {
+        bail_if!(
+            prev.ranges != next.ranges
+                || prev.record() != next.record()
+                || prev.identity() != next.identity()
+                || prev.immutable_weight_words != next.immutable_weight_words
+                || prev.immutable_plan_words.len() != next.immutable_plan_words.len(),
+            BAD
+        );
+        let base = prev.ranges.immutable_plan_words.start;
+        let start = prev.ranges.layout.dendritic_branch_words.start.checked_sub(base).ok_or(BAD)? as usize;
+        let end = prev.ranges.layout.vnext_plan_words.end.checked_sub(base).ok_or(BAD)? as usize;
+        bail_if!(
+            end > prev.immutable_plan_words.len()
+                || start > end
+                || prev.immutable_plan_words[..start] != next.immutable_plan_words[..start]
+                || prev.immutable_plan_words[end..] != next.immutable_plan_words[end..],
+            BAD
+        );
         Ok(start..end)
     }
 
@@ -3360,26 +2470,18 @@ impl GpuFixedClassArenaBuffers {
         previous: &GpuFixedSlotUpload,
         next: &GpuFixedSlotUpload,
         staging: &mut Vec<wgpu::Buffer>,
-    ) -> Result<(), GpuClosedLoopError> {
-        use wgpu::util::DeviceExt;
+    ) -> GpuResult<()> {
         self.validate_ranges(next.ranges())?;
         let words = Self::validate_dendritic_successor(previous, next)?;
-        let contents = bytemuck::cast_slice(&next.immutable_plan_words[words]);
-        if !contents.is_empty() {
-            let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("workbench-dendritic-plan"),
-                contents,
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-            encoder.copy_buffer_to_buffer(
-                &source,
-                0,
-                &self.immutable_plan_words,
-                u64::from(next.ranges.layout.dendritic_branch_words.start) * 4,
-                contents.len() as u64,
-            );
-            staging.push(source);
-        }
+        Self::stage_copy(
+            device,
+            encoder,
+            staging,
+            "workbench-dendritic-plan",
+            bytemuck::cast_slice(&next.immutable_plan_words[words]),
+            &self.immutable_plan_words,
+            u64::from(next.ranges.layout.dendritic_branch_words.start) * 4,
+        );
         Ok(())
     }
 
@@ -3390,17 +2492,11 @@ impl GpuFixedClassArenaBuffers {
         ranges: &GpuFixedSlotRanges,
         source: &wgpu::Buffer,
         byte_len: u64,
-    ) -> Result<(), GpuClosedLoopError> {
+    ) -> GpuResult<()> {
         self.validate_ranges(ranges)?;
-        let expected_words = ranges
-            .layout
-            .vnext_plan_words
-            .end
-            .checked_sub(ranges.layout.dendritic_branch_words.start)
-            .ok_or(GpuClosedLoopError::MalformedUpload)?;
-        if u64::from(expected_words) * 4 != byte_len {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
+        let expected_words =
+            ranges.layout.vnext_plan_words.end.checked_sub(ranges.layout.dendritic_branch_words.start).ok_or(BAD)?;
+        bail_if!(u64::from(expected_words) * 4 != byte_len, BAD);
         if byte_len > 0 {
             encoder.copy_buffer_to_buffer(
                 source,
@@ -3413,44 +2509,35 @@ impl GpuFixedClassArenaBuffers {
         Ok(())
     }
 
-    pub(crate) fn write_mutable_slot_upload(
-        &self,
-        queue: &wgpu::Queue,
-        upload: &GpuFixedSlotUpload,
-    ) -> Result<(), GpuClosedLoopError> {
-        if upload.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.arena_ownership_token != self.arena_ownership_token
-            || upload.ranges.slot >= self.slot_capacity
-            || upload.mutable_state_words.len() as u64 * 4 != upload.ranges.mutable_state_words.len() as u64 * 4
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
-        self.write_mutable_slot(queue, upload);
+    pub(crate) fn write_mutable_slot_upload(&self, queue: &wgpu::Queue, u: &GpuFixedSlotUpload) -> GpuResult<()> {
+        bail_if!(
+            u.arena_ownership_token != self.arena_ownership_token
+                || u.ranges.arena_ownership_token != self.arena_ownership_token
+                || u.ranges.slot >= self.slot_capacity
+                || u.mutable_state_words.len() != u.ranges.mutable_state_words.len(),
+            STALE
+        );
+        self.write_mutable_slot(queue, u);
         Ok(())
     }
 
-    fn write_mutable_slot(&self, queue: &wgpu::Queue, upload: &GpuFixedSlotUpload) {
+    fn write_mutable_slot(&self, queue: &wgpu::Queue, u: &GpuFixedSlotUpload) {
         queue.write_buffer(
             &self.mutable_state_words,
-            u64::from(upload.ranges.mutable_state_words.start) * 4,
-            bytemuck::cast_slice(&upload.mutable_state_words),
+            u64::from(u.ranges.mutable_state_words.start) * 4,
+            bytemuck::cast_slice(&u.mutable_state_words),
         );
     }
 
-    pub(crate) fn validate_v11_topology_upload(&self, upload: &GpuFixedSlotUpload) -> Result<(), GpuClosedLoopError> {
-        self.validate_slot_upload(upload)?;
-        self.validate_ranges(&upload.ranges)?;
-        Ok(())
+    pub(crate) fn validate_v11_topology_upload(&self, u: &GpuFixedSlotUpload) -> GpuResult<()> {
+        self.validate_slot_upload(u)?;
+        self.validate_ranges(&u.ranges)
     }
 
-    pub(crate) fn write_v11_topology_upload(
-        &self,
-        queue: &wgpu::Queue,
-        upload: &GpuFixedSlotUpload,
-    ) -> Result<(), GpuClosedLoopError> {
-        self.validate_v11_topology_upload(upload)?;
-        self.write_immutable_slot(queue, upload);
-        self.write_mutable_slot(queue, upload);
+    pub(crate) fn write_v11_topology_upload(&self, queue: &wgpu::Queue, u: &GpuFixedSlotUpload) -> GpuResult<()> {
+        self.validate_v11_topology_upload(u)?;
+        self.write_immutable_slot(queue, u);
+        self.write_mutable_slot(queue, u);
         Ok(())
     }
 
@@ -3459,41 +2546,28 @@ impl GpuFixedClassArenaBuffers {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         ranges: &GpuFixedSlotRanges,
-    ) -> Result<Vec<u32>, GpuClosedLoopError> {
+    ) -> GpuResult<Vec<u32>> {
         self.validate_ranges(ranges)?;
-        let byte_count = u64::from(ranges.mutable_state_words.end - ranges.mutable_state_words.start)
-            .checked_mul(4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let readback = self.readback_pool.take(device, byte_count, "closed-loop-v11-mutable-readback");
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("closed-loop-v11-mutable-readback-encoder"),
-        });
-        encoder.copy_buffer_to_buffer(
-            &self.mutable_state_words,
-            u64::from(ranges.mutable_state_words.start) * 4,
-            &readback,
-            0,
-            byte_count,
-        );
-        queue.submit(Some(encoder.finish()));
-        let (sender, receiver) = mpsc::channel();
-        readback.slice(..byte_count).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
-        receiver
-            .recv()
-            .map_err(|_| GpuClosedLoopError::SubmissionFailed)?
-            .map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
-        let mapped = readback.slice(..byte_count).get_mapped_range().map_err(|_| {
-            readback.unmap();
-            GpuClosedLoopError::SubmissionFailed
-        })?;
-        let words = bytemuck::cast_slice(&mapped).to_vec();
-        drop(mapped);
-        readback.unmap();
-        self.readback_pool.put(readback);
-        Ok(words)
+        let bytes = mul_u64(u64::from(ranges.mutable_state_words.end - ranges.mutable_state_words.start), 4)?;
+        self.readback_pool
+            .read_mapped(
+                device,
+                queue,
+                bytes,
+                "closed-loop-v11-mutable-readback",
+                |enc, rb| {
+                    enc.copy_buffer_to_buffer(
+                        &self.mutable_state_words,
+                        u64::from(ranges.mutable_state_words.start) * 4,
+                        rb,
+                        0,
+                        bytes,
+                    );
+                    Ok(())
+                },
+                |mapped| Ok(bytemuck::cast_slice::<u8, u32>(mapped).to_vec()),
+            )
+            .0
     }
 
     pub(crate) fn snapshot_fixed_slot_upload(
@@ -3503,89 +2577,68 @@ impl GpuFixedClassArenaBuffers {
         brain_slot: GpuBrainSlot,
         ranges: GpuFixedSlotRanges,
         include_kv: bool,
-    ) -> Result<(GpuFixedSlotUpload, u64, u64, u64), GpuClosedLoopError> {
+    ) -> GpuResult<(GpuFixedSlotUpload, u64, u64, u64)> {
         self.validate_ranges(&ranges)?;
-        let plan_byte_count = u64::from(ranges.immutable_plan_words.end - ranges.immutable_plan_words.start)
-            .checked_mul(4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let weight_byte_count = u64::from(ranges.immutable_weight_words.end - ranges.immutable_weight_words.start)
-            .checked_mul(4)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let immutable_bytes =
-            plan_byte_count.checked_add(weight_byte_count).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let plan_bytes = mul_u64(u64::from(ranges.immutable_plan_words.end - ranges.immutable_plan_words.start), 4)?;
+        let weight_bytes =
+            mul_u64(u64::from(ranges.immutable_weight_words.end - ranges.immutable_weight_words.start), 4)?;
+        let imm_bytes = add_u64(plan_bytes, weight_bytes)?;
         let kv_bytes = if include_kv { u64::from(GPU_VNEXT_KV_WORDS) * 4 } else { 0 };
-        let byte_count = immutable_bytes.checked_add(kv_bytes).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        let readback = self.readback_pool.take(device, byte_count, "closed-loop-live-topology-readback");
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("closed-loop-live-topology-readback-encoder"),
-        });
-        encoder.copy_buffer_to_buffer(
-            &self.immutable_plan_words,
-            u64::from(ranges.immutable_plan_words.start) * 4,
-            &readback,
-            0,
-            plan_byte_count,
+        let total_bytes = add_u64(imm_bytes, kv_bytes)?;
+        let plan_words_len = usize::try_from(plan_bytes / 4).map_err(|_| OVF)?;
+        let (res, poll_ns, recv_ns) = self.readback_pool.read_mapped(
+            device,
+            queue,
+            total_bytes,
+            "closed-loop-live-topology-readback",
+            |enc, rb| {
+                enc.copy_buffer_to_buffer(
+                    &self.immutable_plan_words,
+                    u64::from(ranges.immutable_plan_words.start) * 4,
+                    rb,
+                    0,
+                    plan_bytes,
+                );
+                enc.copy_buffer_to_buffer(
+                    &self.immutable_weight_words,
+                    u64::from(ranges.immutable_weight_words.start) * 4,
+                    rb,
+                    plan_bytes,
+                    weight_bytes,
+                );
+                if include_kv {
+                    enc.copy_buffer_to_buffer(
+                        &self.mutable_state_words,
+                        u64::from(ranges.kv_words()?.start) * 4,
+                        rb,
+                        imm_bytes,
+                        kv_bytes,
+                    );
+                }
+                Ok(())
+            },
+            |mapped| {
+                let words = bytemuck::cast_slice::<u8, u32>(mapped);
+                let (imm, kv) = words.split_at(words.len() - (kv_bytes / 4) as usize);
+                let (p, w) = imm.split_at(plan_words_len);
+                let mut mutable = vec![0; ranges.mutable_state_words.len()];
+                if include_kv {
+                    store_words_at(
+                        &mut mutable,
+                        ranges.mutable_state_words.start,
+                        ranges.layout.vnext_state_words.start,
+                        kv,
+                    )?;
+                }
+                Ok((p.to_vec(), w.to_vec(), mutable))
+            },
         );
-        encoder.copy_buffer_to_buffer(
-            &self.immutable_weight_words,
-            u64::from(ranges.immutable_weight_words.start) * 4,
-            &readback,
-            plan_byte_count,
-            weight_byte_count,
-        );
-        if include_kv {
-            let span = ranges.kv_words()?;
-            encoder.copy_buffer_to_buffer(
-                &self.mutable_state_words,
-                u64::from(span.start) * 4,
-                &readback,
-                immutable_bytes,
-                kv_bytes,
-            );
-        }
-        queue.submit(Some(encoder.finish()));
-        let (sender, receiver) = mpsc::channel();
-        readback.slice(..byte_count).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        let poll_started = std::time::Instant::now();
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
-        let poll_wait_ns = u64::try_from(poll_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let receive_started = std::time::Instant::now();
-        receiver
-            .recv()
-            .map_err(|_| GpuClosedLoopError::SubmissionFailed)?
-            .map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
-        let receive_wait_ns = u64::try_from(receive_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mapped = readback.slice(..byte_count).get_mapped_range().map_err(|_| {
-            readback.unmap();
-            GpuClosedLoopError::SubmissionFailed
-        })?;
-        let words = bytemuck::cast_slice::<u8, u32>(&mapped);
-        let plan_word_count =
-            usize::try_from(plan_byte_count / 4).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let (immutable, kv) = words.split_at(words.len() - (kv_bytes / 4) as usize);
-        let (immutable_plan_words, immutable_weight_words) = immutable.split_at(plan_word_count);
-        let immutable_plan_words = immutable_plan_words.to_vec();
-        let immutable_weight_words = immutable_weight_words.to_vec();
-        let mut mutable = vec![0; ranges.mutable_state_words.len()];
-        if include_kv {
-            store_words_at(&mut mutable, ranges.mutable_state_words.start, ranges.layout.vnext_state_words.start, kv)?;
-        }
-        drop(mapped);
-        readback.unmap();
-        self.readback_pool.put(readback);
+        let (plan, weights, mutable) = res?;
         Ok((
-            GpuFixedSlotUpload::from_existing_slot(
-                brain_slot,
-                ranges,
-                immutable_plan_words,
-                immutable_weight_words,
-                mutable,
-            ),
-            byte_count,
-            poll_wait_ns,
-            receive_wait_ns,
+            GpuFixedSlotUpload::from_existing_slot(brain_slot, ranges, plan, weights, mutable),
+            total_bytes,
+            poll_ns,
+            recv_ns,
         ))
     }
 
@@ -3597,17 +2650,16 @@ impl GpuFixedClassArenaBuffers {
         upload: &GpuFixedSlotUpload,
         decoder_local: u32,
         neuron: u32,
-    ) -> Result<GpuV11MutableStateProbe, GpuClosedLoopError> {
+    ) -> GpuResult<GpuV11MutableStateProbe> {
         let words = self.read_live_mutable_slot(device, queue, upload.ranges())?;
-        let offsets = v11_probe_offsets(upload, decoder_local, neuron)?;
+        let off = v11_probe_offsets(upload, decoder_local, neuron)?;
         let base = upload.ranges.mutable_state_words.start;
-        let read =
-            |absolute: u32| words.get((absolute - base) as usize).copied().ok_or(GpuClosedLoopError::CapacityExceeded);
+        let rd = |abs: u32| words.get((abs - base) as usize).copied().ok_or(GpuClosedLoopError::CapacityExceeded);
         Ok(GpuV11MutableStateProbe {
-            lifetime_weight_banks: [read(offsets[0])?, read(offsets[1])?],
-            fast_weight_banks: [read(offsets[2])?, read(offsets[3])?],
-            decoder_eligibility_banks: [read(offsets[4])?, read(offsets[5])?],
-            activation_sides: [read(offsets[6])?, read(offsets[7])?],
+            lifetime_weight_banks: [rd(off[0])?, rd(off[1])?],
+            fast_weight_banks: [rd(off[2])?, rd(off[3])?],
+            decoder_eligibility_banks: [rd(off[4])?, rd(off[5])?],
+            activation_sides: [rd(off[6])?, rd(off[7])?],
         })
     }
 
@@ -3619,20 +2671,16 @@ impl GpuFixedClassArenaBuffers {
         decoder_local: u32,
         neuron: u32,
         probe: GpuV11MutableStateProbe,
-    ) -> Result<(), GpuClosedLoopError> {
+    ) -> GpuResult<()> {
         self.validate_ranges(upload.ranges())?;
-        let offsets = v11_probe_offsets(upload, decoder_local, neuron)?;
         let values = [
-            probe.lifetime_weight_banks[0],
-            probe.lifetime_weight_banks[1],
-            probe.fast_weight_banks[0],
-            probe.fast_weight_banks[1],
-            probe.decoder_eligibility_banks[0],
-            probe.decoder_eligibility_banks[1],
-            probe.activation_sides[0],
-            probe.activation_sides[1],
-        ];
-        for (offset, value) in offsets.into_iter().zip(values) {
+            probe.lifetime_weight_banks,
+            probe.fast_weight_banks,
+            probe.decoder_eligibility_banks,
+            probe.activation_sides,
+        ]
+        .concat();
+        for (offset, value) in v11_probe_offsets(upload, decoder_local, neuron)?.into_iter().zip(values) {
             queue.write_buffer(&self.mutable_state_words, u64::from(offset) * 4, bytemuck::bytes_of(&value));
         }
         Ok(())
@@ -3642,7 +2690,7 @@ impl GpuFixedClassArenaBuffers {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         ranges: &GpuFixedSlotRanges,
-    ) -> Result<(), GpuClosedLoopError> {
+    ) -> GpuResult<()> {
         self.validate_ranges(ranges)?;
         for (heap, range) in ranges.full_scrub_ranges() {
             let buffer = match heap {
@@ -3657,18 +2705,17 @@ impl GpuFixedClassArenaBuffers {
         Ok(())
     }
 
-    fn validate_ranges(&self, ranges: &GpuFixedSlotRanges) -> Result<(), GpuClosedLoopError> {
-        if ranges.arena_ownership_token != self.arena_ownership_token
-            || ranges.slot >= self.slot_capacity
-            || ranges.brain_slot_bytes.end > self.sizes.brain_slots
-            || ranges.identity_bytes.end > self.sizes.phenotype_identities
-            || u64::from(ranges.immutable_plan_words.end) * 4 > self.sizes.immutable_plan_words
-            || u64::from(ranges.immutable_weight_words.end) * 4 > self.sizes.immutable_weight_words
-            || u64::from(ranges.mutable_state_words.end) * 4 > self.sizes.mutable_state_words
-        {
-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
-        }
-        Ok(())
+    fn validate_ranges(&self, r: &GpuFixedSlotRanges) -> GpuResult<()> {
+        alife_core::reject_if(
+            r.arena_ownership_token != self.arena_ownership_token
+                || r.slot >= self.slot_capacity
+                || r.brain_slot_bytes.end > self.sizes.brain_slots
+                || r.identity_bytes.end > self.sizes.phenotype_identities
+                || u64::from(r.immutable_plan_words.end) * 4 > self.sizes.immutable_plan_words
+                || u64::from(r.immutable_weight_words.end) * 4 > self.sizes.immutable_weight_words
+                || u64::from(r.mutable_state_words.end) * 4 > self.sizes.mutable_state_words,
+            STALE,
+        )
     }
 
     pub(crate) fn neural_buffers(&self) -> [&wgpu::Buffer; 7] {
@@ -3682,7 +2729,6 @@ impl GpuFixedClassArenaBuffers {
             &self.mutable_state_words,
         ]
     }
-
     pub(crate) const fn compact_readback(&self) -> &wgpu::Buffer {
         &self.compact_readback
     }
@@ -3695,7 +2741,6 @@ impl GpuFixedClassArenaBuffers {
     pub(crate) const fn max_neurons(&self) -> u32 {
         self.max_neurons
     }
-
     pub(crate) fn dispatch_capacity_words(&self) -> usize {
         (self.sizes.dispatch_header_words / 4) as usize
     }
@@ -3716,44 +2761,28 @@ fn create_fixed_buffer(
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
 }
 
-fn span_u32(cursor: &mut u32, len: u32) -> Result<Range<u32>, GpuClosedLoopError> {
+fn span_u32(cursor: &mut u32, len: u32) -> GpuResult<Range<u32>> {
     let start = *cursor;
-    *cursor = cursor.checked_add(len).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+    *cursor = add_u32(start, len)?;
     Ok(start..*cursor)
 }
 
-fn align_words(words: u32, alignment_bytes: u32) -> Result<u32, GpuClosedLoopError> {
-    let alignment_words = alignment_bytes
+fn align_words(words: u32, alignment_bytes: u32) -> GpuResult<u32> {
+    let aw = alignment_bytes
         .checked_div(4)
-        .filter(|value| *value > 0 && alignment_bytes.is_multiple_of(4))
+        .filter(|&v| v > 0 && alignment_bytes.is_multiple_of(4))
         .ok_or(GpuClosedLoopError::LayoutMismatch)?;
-    let remainder = words % alignment_words;
-    if remainder == 0 {
+    let rem = words % aw;
+    if rem == 0 {
         Ok(words)
     } else {
-        words.checked_add(alignment_words - remainder).ok_or(GpuClosedLoopError::ArithmeticOverflow)
+        add_u32(words, aw - rem)
     }
 }
 
-fn checked_mul_bytes(left: u64, right: u64) -> Result<u64, GpuClosedLoopError> {
-    left.checked_mul(right).ok_or(GpuClosedLoopError::ArithmeticOverflow)
-}
-
-fn checked_word_buffer_bytes(stride_words: u32, slot_capacity: u32) -> Result<u64, GpuClosedLoopError> {
-    checked_mul_bytes(
-        u64::from(stride_words),
-        u64::from(slot_capacity).checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-    )
-}
-
-fn words_to_bytes(words: Range<u32>) -> Result<Range<u64>, GpuClosedLoopError> {
-    Ok(u64::from(words.start).checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-        ..u64::from(words.end).checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?)
-}
-
-fn shift_range(range: &mut Range<u32>, base: u32) -> Result<(), GpuClosedLoopError> {
-    range.start = range.start.checked_add(base).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    range.end = range.end.checked_add(base).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+fn shift_range(range: &mut Range<u32>, base: u32) -> GpuResult<()> {
+    range.start = add_u32(range.start, base)?;
+    range.end = add_u32(range.end, base)?;
     Ok(())
 }
 
@@ -3769,10 +2798,7 @@ mod fixed_arena_tests {
     fn fixed_slot_ranges_are_disjoint_and_ceiling_derived_for_every_promoted_class() {
         for capacity in BrainCapacityClass::production_classes() {
             let plan = GpuFixedClassArenaPlan::new(capacity, 4, 512 * 1024 * 1024).unwrap();
-            assert_eq!(
-                plan.relative_layout.replay_span_words.end - plan.relative_layout.replay_span_words.start,
-                MAX_REPLAY_CAPTURE_SYNAPSES * 4
-            );
+            assert_eq!(plan.relative_layout.replay_span_words.len(), (MAX_REPLAY_CAPTURE_SYNAPSES * 4) as usize);
             assert_eq!(plan.strides().encoder_assignment_count, capacity.execution().max_neurons() * 2);
             assert_eq!(plan.strides().projection_count, capacity.execution().max_active_tiles());
             assert_eq!(plan.strides().route_count, capacity.execution().max_active_tiles());
@@ -3780,12 +2806,12 @@ mod fixed_arena_tests {
                 let current = plan.slot_ranges(slot).unwrap();
                 assert_eq!(current.slot(), slot);
                 if slot > 0 {
-                    let previous = plan.slot_ranges(slot - 1).unwrap();
-                    assert!(previous.brain_slot_bytes.end <= current.brain_slot_bytes.start);
-                    assert!(previous.identity_bytes.end <= current.identity_bytes.start);
-                    assert!(previous.immutable_plan_words.end <= current.immutable_plan_words.start);
-                    assert!(previous.immutable_weight_words.end <= current.immutable_weight_words.start);
-                    assert!(previous.mutable_state_words.end <= current.mutable_state_words.start);
+                    let prev = plan.slot_ranges(slot - 1).unwrap();
+                    assert!(prev.brain_slot_bytes.end <= current.brain_slot_bytes.start);
+                    assert!(prev.identity_bytes.end <= current.identity_bytes.start);
+                    assert!(prev.immutable_plan_words.end <= current.immutable_plan_words.start);
+                    assert!(prev.immutable_weight_words.end <= current.immutable_weight_words.start);
+                    assert!(prev.mutable_state_words.end <= current.mutable_state_words.start);
                 }
             }
         }
@@ -3802,30 +2828,20 @@ mod fixed_arena_tests {
         }
         let capacity = BrainCapacityClass::n512();
         let genome = BrainGenome::scaffold(701, capacity.id());
-        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+        let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
         let phenotype =
-            PhenotypeCompiler::compile(&genome, &capacity, &development, SensorProfile::PrivilegedAffordanceV1)
-                .unwrap();
+            PhenotypeCompiler::compile(&genome, &capacity, &dev, SensorProfile::PrivilegedAffordanceV1).unwrap();
         let plan = GpuFixedClassArenaPlan::new(capacity, 2, 512 * 1024 * 1024).unwrap();
         let upload = plan.prepare_slot_upload(1, 9, &phenotype).unwrap();
         plan.validate_slot_handle(upload.brain_slot()).unwrap();
-        assert_eq!(upload.record().slot, 1);
-        assert_eq!(upload.record().slot_generation, 9);
+        assert_eq!((upload.record().slot, upload.record().slot_generation), (1, 9));
         assert_eq!(upload.record().encoder_plan_offset, upload.ranges().layout.encoder_plan_words.start);
-        let mutable_base = upload.ranges().mutable_state_words.start;
-        let extension_local = (upload.record().extension_record_offset - mutable_base) as usize;
-        let extension = GpuBrainSlotExtensionRecord::from_words(
-            &upload.mutable_state_words
-                [extension_local..extension_local + std::mem::size_of::<GpuBrainSlotExtensionRecord>() / 4],
-        )
-        .unwrap();
-        assert_eq!(extension.schema_version, GPU_CLOSED_LOOP_LAYOUT_VERSION);
-        let state_local = (extension.learning_state_offset - mutable_base) as usize;
-        let state = GpuSlotLearningStateRecord::from_words(
-            &upload.mutable_state_words
-                [state_local..state_local + std::mem::size_of::<GpuSlotLearningStateRecord>() / 4],
-        )
-        .unwrap();
+        let mb = upload.ranges().mutable_state_words.start;
+        let ext: GpuBrainSlotExtensionRecord =
+            read_pod_at(&upload.mutable_state_words, mb, upload.record().extension_record_offset).unwrap();
+        assert_eq!(ext.schema_version, GPU_CLOSED_LOOP_LAYOUT_VERSION);
+        let state: GpuSlotLearningStateRecord =
+            read_pod_at(&upload.mutable_state_words, mb, ext.learning_state_offset).unwrap();
         assert_eq!((state.active_weight_bank, state.active_eligibility_bank, state.pending_valid), (0, 0, 0));
     }
 
@@ -3833,9 +2849,9 @@ mod fixed_arena_tests {
     fn live_topology_checkpoint_matcher_agrees_with_projection_and_rejects_every_field_mutation() {
         let capacity = BrainCapacityClass::n2048();
         let genome = BrainGenome::scaffold(709, capacity.id());
-        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+        let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
         let phenotype =
-            PhenotypeCompiler::compile(&genome, &capacity, &development, SensorProfile::GroundedObjectSlotsV1).unwrap();
+            PhenotypeCompiler::compile(&genome, &capacity, &dev, SensorProfile::GroundedObjectSlotsV1).unwrap();
         let plan = GpuFixedClassArenaPlan::new(capacity, 1, 512 * 1024 * 1024).unwrap();
         let mut v11 = crate::GpuV11CausalState::for_phenotype(&phenotype).unwrap();
         v11.set_vnext_config(alife_core::VNextNeuralConfig {
@@ -3850,8 +2866,7 @@ mod fixed_arena_tests {
             crate::GpuV11SparseEdge { source: 1, target: 5, weight: -0.25, route: 0 },
         ])
         .unwrap();
-        let kv: Vec<f32> = (0..alife_core::VNEXT_KV_LEN).map(|i| (i as f32) * 0.015_625).collect();
-        v11.set_vnext_kv_scratchpad(kv).unwrap();
+        v11.set_vnext_kv_scratchpad((0..alife_core::VNEXT_KV_LEN).map(|i| (i as f32) * 0.015_625).collect()).unwrap();
         let inherited =
             phenotype.synapses().iter().find(|s| s.kind() == alife_core::CompiledSynapseKind::Recurrent).unwrap();
         let addition = AddLifetimeSynapse {
@@ -3878,12 +2893,10 @@ mod fixed_arena_tests {
             .with_added_lifetime_synapse(&addition)
             .unwrap();
         upload.validate_learning_layout().unwrap();
-        let v11_checkpoint = v11.checkpoint();
-        let expected = upload.live_topology_checkpoint(phenotype.phenotype_hash(), v11_checkpoint.clone()).unwrap();
+        let v11_cp = v11.checkpoint();
+        let expected = upload.live_topology_checkpoint(phenotype.phenotype_hash(), v11_cp.clone()).unwrap();
         expected.validate_for_capacity(&capacity).unwrap();
-        assert!(upload
-            .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &expected)
-            .unwrap());
+        assert!(upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_cp, &expected).unwrap());
 
         let mutations: [fn(&mut GpuLiveTopologyCheckpointV1); 18] = [
             |c| c.schema_version ^= 1,
@@ -3914,31 +2927,24 @@ mod fixed_arena_tests {
         for mutate in mutations {
             let mut mutated = expected.clone();
             mutate(&mut mutated);
-            assert!(!upload
-                .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &mutated)
-                .unwrap());
+            assert!(!upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_cp, &mutated).unwrap());
         }
-        // Unsorted vnext sparse edges must also be rejected when compared against restored V11.
-        let mut unsorted_vnext = expected.clone();
-        unsorted_vnext.v11_checkpoint.vnext_sparse_edges.reverse();
-        assert!(!upload
-            .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &unsorted_vnext)
-            .unwrap());
+        let mut unsorted = expected.clone();
+        unsorted.v11_checkpoint.vnext_sparse_edges.reverse();
+        assert!(!upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_cp, &unsorted).unwrap());
+        let mut tampered = expected.clone();
+        tampered.canonical_digest[0] ^= 1;
+        assert!(tampered.validate_for_capacity(&capacity).is_err());
 
-        let mut tampered_digest = expected.clone();
-        tampered_digest.canonical_digest[0] ^= 1;
-        assert!(tampered_digest.validate_for_capacity(&capacity).is_err());
-
-        // Non-zero trailing padding in an immutable active range must fail validation.
-        let active_synapses = upload.brain_slot.record.synapse_count as usize;
-        let genetic_local_end =
-            (upload.ranges.layout.genetic_weight_words.end - upload.ranges.immutable_weight_words.start) as usize;
-        let genetic_local_start =
+        let active_syn = upload.brain_slot.record.synapse_count as usize;
+        let g_start =
             (upload.ranges.layout.genetic_weight_words.start - upload.ranges.immutable_weight_words.start) as usize;
-        if genetic_local_start + active_synapses < genetic_local_end {
-            upload.immutable_weight_words[genetic_local_start + active_synapses] = 1;
+        let g_end =
+            (upload.ranges.layout.genetic_weight_words.end - upload.ranges.immutable_weight_words.start) as usize;
+        if g_start + active_syn < g_end {
+            upload.immutable_weight_words[g_start + active_syn] = 1;
             assert!(matches!(
-                upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &expected),
+                upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_cp, &expected),
                 Err(GpuClosedLoopError::MalformedUpload)
             ));
             assert!(matches!(upload.validate_learning_layout(), Err(GpuClosedLoopError::MalformedUpload)));

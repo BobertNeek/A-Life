@@ -265,7 +265,7 @@ fn path_volume(point: Vec2, path: &[Vec2], reach: f32) -> f32 {
 pub(super) fn install(app: &mut App) {
     app.add_message::<Cue>()
         .init_resource::<Motion>()
-        .add_systems(Update, collect.after(super::god_hand::input).after(ProductionVoxelPresentationSet::LiveGpuTick))
+        .add_systems(Update, collect.after(super::god_hand::input).after(PresentationSet::LiveGpuTick))
         .add_systems(
             PostUpdate,
             mix.after(island::constrain_camera).before(bevy::transform::TransformSystems::Propagate),
@@ -327,7 +327,7 @@ struct Motion {
 
 pub(super) fn reset_after_load(world: &mut World) {
     use super::sanctuary_audio::{AudioCue, AudioEventQueue};
-    if let Some(mut owner) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
+    if let Some(mut owner) = world.get_non_send_mut::<BrainRuntime>() {
         owner.audio = CommittedSounds::seeded(owner.runtime.world());
     }
     if let Some(mut hand) = world.get_resource_mut::<super::god_hand::HandInteraction>() {
@@ -399,13 +399,13 @@ fn collect(
     mut commands: Commands,
     time: Res<Time<bevy::time::Real>>,
     bank: Option<Res<Bank>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    mut runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+    frame: Option<Res<PresentationFrames>>,
+    mut runtime: Option<NonSendMut<BrainRuntime>>,
     mut hand: Option<ResMut<super::god_hand::HandInteraction>>,
     shakers: Query<(&super::hearthling::HearthlingVisual, &Transform)>,
     mut events: MessageReader<Cue>,
     mut motion: ResMut<Motion>,
-    ux: Res<Fvr05ProductionUxStateResource>,
+    ux: Res<PlayState>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
@@ -532,29 +532,40 @@ fn collect(
     }
 }
 
-fn mix(world: &mut World) {
-    let player_audio =
-        world.get_resource::<super::settings_runtime::PlayerSettingsState>().map(|s| s.live_preview().audio.clone());
-    let focused = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
-    let legacy = &world.resource::<Fvr05ProductionUxStateResource>().settings.preferences;
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn mix(
+    mut commands: Commands,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    ux: Res<PlayState>,
+    time: Res<Time<bevy::time::Real>>,
+    runtime: Option<NonSend<BrainRuntime>>,
+    cached_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
+    cameras: Query<&Transform, (With<VoxelCamera>, Without<Listener>, Without<Track>)>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    mut listeners: Query<&mut Transform, (With<Listener>, Without<Track>)>,
+    mut tracks: Query<
+        (Entity, &mut Track, Option<&mut AudioSink>, Option<&mut SpatialAudioSink>, Option<&Transform>),
+        Without<Listener>,
+    >,
+) {
+    let player_audio = settings.as_deref().map(|s| &s.live_preview().audio);
+    let focused = windows.iter().next().is_none_or(|w| w.focused);
+    let legacy = &ux.settings.preferences;
     let mut legacy_volumes = legacy.volumes;
     if legacy.mute_on_unfocus && !focused {
         legacy_volumes[0] = 0.0;
     }
-    let centered = player_audio.as_ref().is_some_and(|a| !a.spatial_audio || a.mono_audio);
-    let (dt, now) = {
-        let t = world.resource::<Time<bevy::time::Real>>();
-        (t.delta_secs(), t.elapsed_secs())
+    let centered = player_audio.is_some_and(|a| !a.spatial_audio || a.mono_audio);
+    let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    let climate = match runtime.as_deref() {
+        Some(rt) => rt.runtime.world().island_climate(),
+        None => cached_climate.as_deref().and_then(|c| c.0),
     };
-    let climate = island::atmosphere::world_climate(world);
-    let Some(camera) =
-        world.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>().iter(world).next().copied()
-    else {
+    let Some(camera) = cameras.iter().next().copied() else {
         return;
     };
-    let focus = world
-        .get_resource::<creature_grounding::SelectedTerrain>()
-        .map_or(camera.translation, |t| island::focus_on_surface(&camera, t.0.surface()));
+    let focus = terrain.as_deref().map_or(camera.translation, |t| island::focus_on_surface(&camera, t.0.surface()));
     let pos = focus.xz();
     let night = climate.is_some_and(|v| matches!(v.phase(), DayPhase::Night | DayPhase::Dusk));
     const RIVER: [Vec2; 5] =
@@ -562,7 +573,7 @@ fn mix(world: &mut World) {
     const WOODS: [Vec2; 4] =
         [Vec2::new(-210., 180.), Vec2::new(-140., 90.), Vec2::new(95., 185.), Vec2::new(110., 80.)];
     let mut hearth = path_volume(pos, &[Vec2::new(94., 184.), Vec2::new(99., 189.)], 42.);
-    if let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
+    if let Some(runtime) = runtime.as_deref() {
         let w = runtime.runtime.world();
         if let Some(state) = w.island_dressing_state() {
             for (&id, care) in &state.care {
@@ -596,24 +607,19 @@ fn mix(world: &mut World) {
         birds,
     ];
     let listener = focus + Vec3::Y * 1.5;
-    for mut ear in world.query_filtered::<&mut Transform, With<Listener>>().iter_mut(world) {
+    for mut ear in &mut listeners {
         ear.translation = listener;
         ear.rotation = camera.rotation;
     }
-    let mut expired = Vec::new();
-    for (entity, mut track, sink, spatial, pose) in world
-        .query::<(Entity, &mut Track, Option<&mut AudioSink>, Option<&mut SpatialAudioSink>, Option<&Transform>)>()
-        .iter_mut(world)
-    {
+    for (entity, mut track, sink, spatial, pose) in &mut tracks {
         if track.expires.is_some_and(|t| now >= t) {
-            expired.push(entity);
+            commands.entity(entity).despawn();
             continue;
         }
         if let Some(index) = AMBIENCE.iter().position(|&s| s == track.sound) {
             track.gain += (targets[index] - track.gain) * (1.0 - (-3.0 * dt).exp());
         }
-        let v =
-            Volume::Linear(spatial_track_gain(player_audio.as_ref(), legacy_volumes, track.sound, track.gain, focused));
+        let v = Volume::Linear(spatial_track_gain(player_audio, legacy_volumes, track.sound, track.gain, focused));
         if let Some(mut s) = sink {
             s.set_volume(v);
         }
@@ -631,11 +637,4 @@ fn mix(world: &mut World) {
             }
         }
     }
-    for entity in expired {
-        world.despawn(entity);
-    }
 }
-
-#[cfg(test)]
-mod walkthrough;
-

@@ -1,0 +1,237 @@
+//! Immutable per-owner CPU preparation with deterministic ordered collection.
+use super::*;
+use alife_gpu_backend::{GpuBrainSlot, GpuClosedLoopError};
+use rayon::prelude::*;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub(super) struct CapturedCpuPreparation {
+    pub forecast_enabled: bool,
+    pub canonical: CanonicalPreparationInput,
+    pub approximate_cache: Option<std::sync::Arc<super::approximate_cognition::ApproximateCognitionCache>>,
+}
+
+pub(super) struct CapturedLivePreparation {
+    pub handle: GpuBrainHandle,
+    pub world_entity_id: WorldEntityId,
+    pub input: CapturedCpuPreparation,
+}
+
+pub(super) struct CpuPreparationJob<'a> {
+    pub input: &'a CapturedCpuPreparation,
+    pub slot: Option<&'a GpuBrainSlot>,
+    pub memory: Option<&'a MemorySidecarState>,
+    pub topology: Option<&'a TopologySidecar>,
+    pub predictor: Option<&'a GroundedSuccessorPredictor>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct PreparedCpuFrame {
+    pub frame: PerceptionFrame,
+    pub memory_recall: FinalizedMemoryRecall,
+    pub memory_upload: GpuMemoryContextUpload,
+}
+
+pub(super) use alife_runtime::canonical_preparation::CanonicalPreparationTiming as CpuPreparationTiming;
+
+pub(super) struct CpuPreparationOutcome {
+    pub approximate_cache: Option<std::sync::Arc<super::approximate_cognition::ApproximateCognitionCache>>,
+    pub result: Result<PreparedCpuFrame, ContractError>,
+    pub stage: &'static str,
+    pub hysteresis: Option<alife_core::HysteresisState>,
+    pub timing: CpuPreparationTiming,
+}
+
+pub(super) fn preparation_worker_count(rows: usize, available: usize) -> usize {
+    if rows < 4 || available < 2 {
+        return 1;
+    }
+    // Keep one hardware thread free for the renderer/UI thread while saturating
+    // the remaining cores on medium and large populations.
+    let cap = if cfg!(feature = "hot-weight-workbench") {
+        available.clamp(1, 8)
+    } else {
+        available.saturating_sub(1).clamp(1, 7)
+    };
+    if rows >= 16 {
+        cap
+    } else {
+        cap.min(4)
+    }
+}
+
+fn upload_error(error: GpuClosedLoopError) -> ContractError {
+    match error {
+        GpuClosedLoopError::LayoutMismatch => ContractError::GpuLayoutMismatch,
+        GpuClosedLoopError::StaleOrForeignHandle => ContractError::BrainOwnershipMismatch,
+        GpuClosedLoopError::MalformedUpload
+        | GpuClosedLoopError::NonFinitePayload
+        | GpuClosedLoopError::InvalidOffsetDomain => ContractError::InvalidPerceptionFrame,
+        GpuClosedLoopError::CapacityExceeded
+        | GpuClosedLoopError::ArithmeticOverflow
+        | GpuClosedLoopError::SubmissionFailed => ContractError::NeuralBackendUnavailable,
+    }
+}
+
+impl CpuPreparationJob<'_> {
+    pub(super) fn upload(
+        &self,
+        frame: &PerceptionFrame,
+        memory_recall: &FinalizedMemoryRecall,
+    ) -> alife_core::ContractResult<GpuMemoryContextUpload> {
+        let slot = self.slot.ok_or(ContractError::BrainOwnershipMismatch)?;
+        let r = slot.record();
+        let binding = alife_gpu_backend::GpuPerceptionFrameBinding {
+            perception_header_index: 0,
+            slot: r.slot,
+            slot_generation: r.slot_generation,
+            tick: frame.tick(),
+            candidate_count: frame.candidates().len() as u16,
+            base_frame_digest: frame.base_digest(),
+            context_digest: frame.context().canonical_digest(),
+            final_frame_digest: frame.frame_digest(),
+        };
+        GpuMemoryContextUpload::try_from_finalized_runtime(
+            frame,
+            memory_recall,
+            binding,
+            slot,
+            self.input.forecast_enabled,
+        )
+        .map_err(upload_error)?
+        .bind_neural_receptor_effects(self.input.canonical.receptor_effects)
+        .map_err(|_| ContractError::InvalidDecisionEvidence)
+    }
+
+    pub(super) fn prepare(&self, measure: bool) -> alife_core::ContractResult<CpuPreparationOutcome> {
+        catch_unwind(AssertUnwindSafe(|| prepare_cpu_row(self, measure)))
+            .map_err(|_| ContractError::InvalidDecisionEvidence)
+    }
+}
+
+fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparationOutcome {
+    if job.input.approximate_cache.is_some() {
+        return super::approximate_cognition::prepare_row(job, measure);
+    }
+    let (Some(memory), Some(topology), Some(predictor)) = (job.memory, job.topology, job.predictor) else {
+        return CpuPreparationOutcome {
+            approximate_cache: None,
+            result: Err(ContractError::BrainOwnershipMismatch),
+            stage: "baseline recall",
+            hysteresis: None,
+            timing: Default::default(),
+        };
+    };
+    let outcome = alife_runtime::canonical_preparation::prepare_canonical_game_frame(
+        &job.input.canonical,
+        memory,
+        topology,
+        predictor,
+        measure,
+    );
+    let (mut timing, mut stage) = (outcome.timing, outcome.stage);
+    let result = outcome.result.and_then(|prepared| {
+        let started = measure.then(Instant::now);
+        stage = "GPU memory upload";
+        let memory_upload = job.upload(&prepared.frame, &prepared.memory_recall)?;
+        timing.gpu_upload_task_ns = timing.gpu_upload_task_ns.saturating_add(started.map_or(0, elapsed_ns));
+        Ok(PreparedCpuFrame { frame: prepared.frame, memory_recall: prepared.memory_recall, memory_upload })
+    });
+    CpuPreparationOutcome { approximate_cache: None, result, stage, hysteresis: outcome.hysteresis, timing }
+}
+
+// Both the live tick and the workbench borrow per-owner data only inside a
+// joined scope. An unavailable pool falls back to the identical serial path.
+pub(super) fn worker_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    if workers < 2 {
+        return None;
+    }
+    POOL.get_or_init(|| {
+        let available = thread::available_parallelism().map_or(1, usize::from);
+        let max_workers =
+            if cfg!(feature = "hot-weight-workbench") { 8 } else { available.saturating_sub(1).clamp(1, 7) };
+        let budget = available.min(max_workers);
+        (budget >= 2).then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(budget)
+                .thread_name(|i| format!("alife-preparation-{i}"))
+                .build()
+                .ok()
+        })?
+    })
+    .as_ref()
+}
+
+pub(super) fn run_parallel_mut<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], workers: usize, func: F) {
+    if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
+        let grain = items.len().div_ceil(workers);
+        let f = &func;
+        pool.install(|| items.par_chunks_mut(grain).for_each(|chunk| chunk.iter_mut().for_each(f)));
+    } else {
+        items.iter_mut().for_each(func);
+    }
+}
+
+pub(super) fn will_run_parallel_map(items_len: usize, workers: usize) -> bool {
+    worker_pool(workers.min(items_len / 2)).is_some()
+}
+
+pub(super) fn will_run_parallel_cpu_rows(jobs_len: usize, workers: usize) -> bool {
+    worker_pool(workers.min(jobs_len)).is_some()
+}
+
+pub(super) fn run_parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(
+    items: &[T],
+    workers: usize,
+    func: F,
+) -> Vec<R> {
+    run_parallel_map_with_chunk_local(items, workers, |item, _: &mut ()| func(item), |_| {})
+}
+
+/// Collect each chunk's measurements after all workers join, in input order.
+pub(super) fn run_parallel_map_with_chunk_local<T: Sync, R: Send, L: Default + Send>(
+    items: &[T],
+    workers: usize,
+    map_item: impl Fn(&T, &mut L) -> R + Sync,
+    mut finish_chunk: impl FnMut(L),
+) -> Vec<R> {
+    if let Some(pool) = worker_pool(workers.min(items.len() / 2)) {
+        let grain = items.len().div_ceil(workers);
+        let map_item = &map_item;
+        let mut locals: Vec<L> = std::iter::repeat_with(L::default).take(items.len().div_ceil(grain)).collect();
+        let out = pool.install(|| {
+            items
+                .par_chunks(grain)
+                .zip(locals.par_iter_mut())
+                .flat_map_iter(|(chunk, local)| chunk.iter().map(move |item| map_item(item, local)))
+                .collect()
+        });
+        locals.into_iter().for_each(finish_chunk);
+        out
+    } else {
+        let mut local = L::default();
+        let out = items.iter().map(|item| map_item(item, &mut local)).collect();
+        finish_chunk(local);
+        out
+    }
+}
+
+pub(super) fn prepare_cpu_rows(
+    jobs: &[CpuPreparationJob<'_>],
+    workers: usize,
+    measure: bool,
+) -> alife_core::ContractResult<Vec<CpuPreparationOutcome>> {
+    // Commit results in input order only after every task has joined. A panic
+    // on any row invalidates the entire batch before the staged tick can seal.
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(pool) = worker_pool(workers.min(jobs.len())) {
+            let grain = jobs.len().div_ceil(workers);
+            pool.install(|| {
+                jobs.par_chunks(grain).flat_map_iter(|rows| rows.iter().map(|r| prepare_cpu_row(r, measure))).collect()
+            })
+        } else {
+            jobs.iter().map(|r| prepare_cpu_row(r, measure)).collect()
+        }
+    }))
+    .map_err(|_| ContractError::InvalidDecisionEvidence)
+}

@@ -257,7 +257,6 @@ fn relief(surface: Option<&TerrainSurface>, map: &SurveyMap) -> RgbaImage {
     })
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(in crate::production_voxel_renderer::menu) fn overview(surface: &TerrainSurface) -> Image {
     let span = Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing;
     let survey = MapBounds {
@@ -271,4 +270,3 @@ pub(in crate::production_voxel_renderer::menu) fn overview(surface: &TerrainSurf
         RenderAssetUsages::default(),
     )
 }
-

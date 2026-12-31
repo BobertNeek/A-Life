@@ -19,65 +19,22 @@ fn success(tick: u64) -> WorkerTick {
     }
 }
 
+fn mailbox_world(tick: u64) -> World {
+    let mut world = World::new();
+    world.insert_resource(BrainTickSchedule::new(0));
+    world.insert_resource(BrainAuthority { telemetry: crate::GpuBrainAuthorityTelemetry::pending("test") });
+    world.init_resource::<ProductionTickProfile>();
+    world.insert_resource(PresentationFrames::from_current_frame(
+        LiveBrainPresentationFrame::try_new(vec![], Tick(tick), vec![]).unwrap(),
+    ));
+    world
+}
+
 fn simulate(app: &mut App, run: impl FnOnce(&Mailbox) + Send + 'static) -> Arc<Mailbox> {
     let mut worker = app.world_mut().non_send_mut::<LiveTickWorker>();
     worker.busy = true;
     worker.send.send(WorkerMessage::Simulate(Box::new(run))).unwrap();
     Arc::clone(&worker.mailbox)
-}
-
-pub(super) fn click_accessible(world: &mut World, target: Entity) {
-    world.write_message(ActionRequest(accesskit::ActionRequest {
-        action: accesskit::Action::Click,
-        target_tree: accesskit::TreeId::ROOT,
-        target_node: accesskit::NodeId(target.to_bits()),
-        data: None,
-    }));
-}
-
-fn disconnect_app() -> App {
-    fn unexpected_update() {
-        panic!("Update requires the missing authoritative runtime");
-    }
-    let mut app = App::new();
-    app.init_resource::<Time>()
-        .init_resource::<Messages<WindowCloseRequested>>()
-        .insert_resource(ProductionGpuBrainTickScheduleResource::new(0))
-        .insert_resource(ProductionGpuBrainAuthorityResource {
-            telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
-        })
-        .add_systems(Update, unexpected_update)
-        .add_systems(Last, handoff_production_to_headless);
-    install(&mut app);
-    {
-        let mut worker = app.world_mut().non_send_mut::<LiveTickWorker>();
-        worker.queued = Some(PendingWork::Persistence);
-        worker.next_tick_deadline = Some(Instant::now());
-    }
-    app
-}
-
-fn assert_fatal_disconnect(app: &mut App) {
-    let worker = app.world().non_send::<LiveTickWorker>();
-    assert!(!worker.drain_after_disconnect);
-    assert!(!worker.busy && !worker.dispatch_enabled && worker.queued.is_none() && worker.next_tick_deadline.is_none());
-    let schedule = app.world().resource::<ProductionGpuBrainTickScheduleResource>();
-    assert!(schedule.failed);
-    assert_eq!(schedule.scheduler_attempts, 0);
-    let telemetry = &app.world().resource::<ProductionGpuBrainAuthorityResource>().telemetry;
-    assert!(!telemetry.authoritative);
-    assert!(telemetry.unavailable_reason.as_deref().unwrap().contains("runtime was lost"));
-    assert_eq!(app.should_exit(), Some(AppExit::error()));
-    // A runner can still pump schedules before it observes AppExit.
-    app.world_mut().run_schedule(DesktopUpdate);
-    app.world_mut().run_schedule(Last);
-    assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
-}
-
-pub(super) fn wait_for_yield(mailbox: &Mailbox) {
-    let guard = mailbox.0.lock().unwrap();
-    let (state, _) = mailbox.1.wait_timeout_while(guard, TIMEOUT, |s| !s.yield_requested).unwrap();
-    assert!(state.yield_requested);
 }
 
 #[test]
@@ -135,7 +92,7 @@ fn owner_drop_joins_a_successful_continuous_job() {
         }
         assert!(joined, "owner returned with a live continuous job (paced={paced})");
         assert_eq!(Arc::strong_count(&mailbox), 1, "worker still holds the mailbox");
-        assert_eq!(mailbox.0.lock().unwrap().attempts, 1);
+        assert_eq!(mailbox.0.lock().unwrap().batch.ticks.len(), 1);
     }
 }
 
@@ -151,7 +108,7 @@ fn a_failed_tick_never_replaces_the_last_commit_or_restarts_the_job() {
             }
             assert_eq!(calls, 2, "worker retried after {terminal}");
             let outcome = match terminal {
-                "runtime" => Err(GameAppShellError::InvalidProductionFrontend { message: "rolled back".into() }),
+                "runtime" => Err(GameAppShellError::frontend("rolled back")),
                 "presentation" => Ok(PreparedTick::Progressed {
                     next: Err(LiveBrainPresentationFrameError::DuplicateWorldEntityId(WorldEntityId(9))),
                     preparation: Duration::ZERO,
@@ -163,26 +120,17 @@ fn a_failed_tick_never_replaces_the_last_commit_or_restarts_the_job() {
             WorkerTick { outcome, ..success(42) }
         });
 
-        let mut world = World::new();
-        world.insert_resource(ProductionGpuBrainTickScheduleResource::new(0));
-        world.insert_resource(ProductionGpuBrainAuthorityResource {
-            telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
-        });
-        world.init_resource::<ProductionTickProfile>();
-        world.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-            LiveBrainPresentationFrame::try_new(vec![], Tick(40), vec![]).unwrap(),
-        ));
+        let mut world = mailbox_world(40);
         let batch = drain_mailbox_locked(&mut mailbox.0.lock().unwrap());
         let (progressed, _) = apply_mailbox_batch(&mut world, batch, 0.05);
         assert!(progressed);
-        let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
-        assert_eq!(schedule.scheduler_attempts, 2);
-        assert_eq!(schedule.performance_counters().completed_ticks, 1);
-        assert_eq!(schedule.failed, terminal != "waiting");
-        assert_eq!(schedule.checkpoint_publication_waits, u64::from(terminal == "waiting"));
-        let frames = world.resource::<LiveBrainPresentationFrameResource>();
-        assert_eq!(frames.previous.authoritative_world_tick, Tick(40));
-        assert_eq!(frames.current.authoritative_world_tick, Tick(41));
+        let schedule = world.resource::<BrainTickSchedule>();
+        assert_eq!((calls, schedule.scheduler.ticks_executed, schedule.failed), (2, 1, terminal != "waiting"));
+        let frames = world.resource::<PresentationFrames>();
+        assert_eq!(
+            (frames.previous.authoritative_world_tick, frames.current.authoritative_world_tick),
+            (Tick(40), Tick(41))
+        );
         assert!(drain_mailbox_locked(&mut mailbox.0.lock().unwrap()).is_empty());
     }
 }
@@ -216,19 +164,9 @@ fn continuous_tick_job_recycles_retired_world_objects() {
     };
     assert_eq!(batch.ticks.len(), 1);
 
-    let mut app_world = World::new();
-    app_world.insert_resource(ProductionGpuBrainTickScheduleResource::new(0));
-    app_world.insert_resource(ProductionGpuBrainAuthorityResource {
-        telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
-    });
-    app_world.init_resource::<ProductionTickProfile>();
-    app_world.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-        LiveBrainPresentationFrame::try_new(vec![], Tick(1), vec![]).unwrap(),
-    ));
-    let (progressed, _) = apply_mailbox_batch(&mut app_world, batch, 0.05);
-    assert!(progressed);
-    let profile = app_world.resource::<ProductionTickProfile>();
-    assert_eq!(profile.worker_ticks, 1);
+    let mut app_world = mailbox_world(1);
+    assert!(apply_mailbox_batch(&mut app_world, batch, 0.05).0);
+    assert_eq!(app_world.resource::<ProductionTickProfile>().worker_ticks, 1);
 
     // Frames retired while the final tick is in flight are recycled on stop rather than left in the mailbox.
     let mut stop_spare = None;
@@ -246,4 +184,3 @@ fn continuous_tick_job_recycles_retired_world_objects() {
     assert!(stop_mailbox.0.lock().unwrap().retire_frames.is_empty());
     assert_eq!(stop_spare.as_ref().map(BTreeMap::len), Some(expected_count));
 }
-

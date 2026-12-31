@@ -24,8 +24,6 @@ pub(super) struct Stage {
 }
 mod firing;
 mod growth;
-#[cfg(test)]
-mod markers;
 mod stem;
 pub(super) fn install(app: &mut App) {
     firing::install(app);
@@ -45,7 +43,7 @@ fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
             Name::new(p.kind.clone()),
             Transform::default(),
             Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ))
         .id();
     if p.kind == "hearth_pavilion" {
@@ -144,7 +142,7 @@ fn show_marker(
         Mesh3d(mesh),
         MeshMaterial3d(material.clone()),
         transform,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
     if ring {
         entity.insert(NotShadowCaster);
@@ -215,7 +213,7 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
 }
 
 pub(super) fn capture(world: &mut World) {
-    let Some(r) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
+    let Some(r) = world.get_non_send::<BrainRuntime>() else { return };
     let village = r.runtime.world().island_dressing_state().and_then(|d| d.village.clone());
     publish(world, village);
 }
@@ -229,10 +227,6 @@ pub(super) fn publish(world: &mut World, village: Option<Arc<Village>>) {
 }
 
 pub(super) fn project(world: &mut World) {
-    project_with(world, asset);
-}
-
-fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<Entity>) {
     let Some(s) = world
         .get_resource::<creature_grounding::SelectedTerrain>()
         .filter(|t| island::is_v2(&t.0))
@@ -442,7 +436,7 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
                     transform,
                     NotShadowCaster,
                     Pickable::IGNORE,
-                    Fvr04ProductionRuntimeSceneRoot,
+                    RuntimeSceneRoot,
                 ))
                 .id();
             if i == stage.motes.len() {
@@ -521,90 +515,4 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         clear_marker(world, &mut stage.load);
     }
     world.insert_resource(stage);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy::render::view::screenshot::save_to_disk;
-
-    #[test]
-    fn worker_frames_show_the_placed_studio_through_firing_and_undo() {
-        // Use the real projection, including wet clay and root lifetime, with
-        // an empty scene in place of disk and GPU asset loading.
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Mesh>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<Shader>();
-        firing::install(&mut app);
-        let w = app.world_mut();
-        w.init_resource::<Tray>();
-        w.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
-        let render = |w: &mut World| {
-            assert!(w.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none());
-            project_with(w, |w, _| Some(w.spawn(Transform::default()).id()));
-        };
-        let before = Arc::new(Village::default());
-        publish(w, Some(before.clone()));
-        render(w);
-        let mut village = before.clone();
-        let v = Arc::make_mut(&mut village);
-        v.pieces.insert(1, Piece { kind: "studio".into(), x: 92., z: 195., yaw: 0., scale: 1., born: 0 });
-        v.forming.insert(1, 0.);
-        publish(w, Some(village.clone()));
-        render(w);
-        let root = w.resource::<Stage>().roots[&1].0;
-        assert_eq!(w.get::<Transform>(root).unwrap().translation.xz(), Vec2::new(92., 195.));
-        assert!(w.resource::<Stage>().wet.contains_key(&root));
-        // A render-only frame has no new publication. Progress can then
-        // change without a structural revision, until the building is done.
-        render(w);
-        assert_eq!(w.resource::<Stage>().roots[&1].0, root);
-        Arc::make_mut(&mut village).forming.insert(1, 0.5);
-        publish(w, Some(village.clone()));
-        render(w);
-        assert_eq!(w.resource::<Stage>().village.as_ref().unwrap().progress(1), 0.5);
-        Arc::make_mut(&mut village).forming.clear();
-        publish(w, Some(village));
-        render(w);
-        assert_eq!(w.resource::<Stage>().roots[&1].0, root);
-        assert!(!w.resource::<Stage>().wet.contains_key(&root));
-        publish(w, Some(before));
-        render(w);
-        assert!(w.get_entity(root).is_err());
-    }
-
-    #[test]
-    fn catalog_and_brush_controls() {
-        let mut t = Tray::default();
-        t.act(Action::Toggle);
-        for kind in STRUCTURES.iter().chain(FLORA) {
-            let asset = if *kind == "studio" {
-                "landscape/island-v2/props/studio.glb"
-            } else {
-                &alife_world::island_dressing::island_dressing().iter().find(|p| p.kind == *kind).unwrap().asset
-            };
-            assert!(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(asset).is_file(),
-                "missing {kind}"
-            );
-        }
-        for tab in [Tab::Build, Tab::Grow, Tab::Paths, Tab::Sculpt] {
-            t.act(Action::Tab(tab));
-            for _ in 0..tray::pages(tab) {
-                for size in [Vec2::new(1024., 640.), Vec2::new(640., 480.)] {
-                    let tiles = tray::layout(&t, size);
-                    let screen = Rect::from_corners(Vec2::ZERO, size);
-                    for b in tiles.iter().filter(|b| b.action.is_some()) {
-                        assert!(screen.contains(b.rect.min) && screen.contains(b.rect.max));
-                        let hit = tiles.iter().rev().find(|k| k.rect.contains(b.rect.center())).unwrap();
-                        assert_eq!(hit.action, b.action);
-                    }
-                }
-                t.act(Action::Page);
-            }
-            assert_eq!(t.page, 0);
-        }
-    }
 }

@@ -1,103 +1,22 @@
 //! Application launch, runtime scheduling, controls, and presentation.
-//! The default build is headless; Bevy and GPU support are feature-gated.
+//! Engine-free runtime, persistence, settings, and workbench live in `alife_live_runtime`.
 
 #![recursion_limit = "256"]
 
-mod prelude {
-    pub(crate) use std::path::{Path, PathBuf};
-
-    pub(crate) use alife_core::{
-        ActionId, ActionKind, BrainTickStatus, ContractDiagnostic, HomeostaticSnapshot, NormalizedScalar, OrganismId,
-        PhysicalContactKind, PolicyBackend, ReferenceActionFailure, ScaffoldContractError, SleepPhase, Tick, Validate,
-        Vec3f, WorldEntityId,
-    };
-    pub(crate) use alife_world::persistence::{
-        AssetManifest, GpuRuntimeActiveProfileCaps, GpuRuntimeAdapterIdentity, GpuRuntimeAuthorityState,
-        GpuRuntimeClassBucketAllocation, GpuRuntimeResidencySlots, GpuRuntimeSafeCheckpoint, GpuRuntimeSaveState,
-        GpuRuntimeShaderAbiVersions, PersistenceError, PortableSaveFile, RuntimeConfig, WorldObjectSaveState,
-        FVR06_GPU_RUNTIME_STATE_SCHEMA, FVR06_GPU_RUNTIME_STATE_SCHEMA_VERSION,
-    };
-    pub(crate) use alife_world::{
-        CreatureAppearanceGenome, CreatureWorldAnchor, PersistentVoxelProfileId, PersistentVoxelWorldBackend,
-        WorldObjectKind,
-    };
-    pub(crate) use serde::{Deserialize, Serialize};
-    pub(crate) use thiserror::Error;
-}
-
-mod schema;
-pub use schema::*;
-
-mod production_run_mode;
-pub use production_run_mode::*;
-
-mod app_shell;
-pub use app_shell::*;
-
-mod habitat_lab_commands;
-pub use habitat_lab_commands::*;
-
-mod brain_policy;
-pub use brain_policy::*;
-
-mod certified_founder;
-pub use certified_founder::*;
-
-mod app_bundle_ingestion;
-pub use app_bundle_ingestion::*;
-
-mod visible_world;
-pub use visible_world::*;
-
-mod creature_visuals;
-pub use creature_visuals::*;
-mod creature_visual_geometry;
-pub use creature_visual_geometry::*;
-
-mod live_brain_bridge;
-pub use live_brain_bridge::*;
-
-#[cfg(feature = "gpu-runtime")]
-pub use alife_runtime::{
-    initialize_owned_world_asset_root, is_owned_store_directory, materialize_owned_copy_assets,
-    merge_gpu_checkpoint_manifest_entries, owned_world_asset_root, resolve_save_asset_root, GpuBrainCheckpointWrite,
-    GpuBrainSidecarCapture, GpuCheckpointAssetStore, GpuDurableSaveManifest, GpuLoadedSaveManifest, GpuRuntimeError,
-    GpuSaveManifestCasOutcome, GpuSaveManifestDigest, GpuSleepConsolidationDriver, GpuSleepScheduleEvent,
-    GpuSleepScheduler, GpuVerifiedManifestProof, MaterializedOwnedCopy, RestoredGpuBrainCheckpoint,
-    RestoredRetainedLearning, RetainedLearningCapture,
+pub use alife_live_runtime::*;
+pub use alife_live_runtime::{
+    action_trace, new_game_lifecycle, player_settings, production_run_mode, production_voxel_frontend,
+    speech_presentation,
 };
-
 #[cfg(feature = "gpu-runtime")]
-mod founder_import;
-#[cfg(feature = "gpu-runtime")]
-mod founder_promotion;
-#[cfg(feature = "gpu-runtime")]
-pub use founder_import::*;
-
-mod runtime_prereq_diagnostics;
-pub use runtime_prereq_diagnostics::*;
-
-mod environment_launcher;
-pub use environment_launcher::*;
-
-mod production_voxel_frontend;
-pub use production_voxel_frontend::*;
-
-mod player_settings;
-pub use player_settings::*;
-
-pub(crate) mod speech_presentation;
-
-mod new_game_lifecycle;
-pub use new_game_lifecycle::*;
+pub use alife_live_runtime::{founder_promotion, gpu_live_runtime};
+#[cfg(feature = "hot-weight-workbench")]
+pub use alife_live_runtime::{generational_survivor, hot_weight_workbench, r86_checkpoint};
 
 #[cfg(feature = "bevy-app")]
 mod production_terrain;
 #[cfg(feature = "bevy-app")]
-pub use production_terrain::{
-    Fvr11ProductionTerrainLayer, Fvr11ProductionTerrainSceneResource, Fvr11TerrainSurfaceRole,
-    FVR11_PRODUCTION_TERRAIN_VISUAL_VERSION,
-};
+pub use production_terrain::TerrainSurfaceRole;
 
 #[cfg(feature = "bevy-app")]
 mod terrain_mesh;
@@ -105,7 +24,7 @@ mod terrain_mesh;
 #[cfg(feature = "bevy-app")]
 mod terrain_materials;
 #[cfg(feature = "bevy-app")]
-pub use terrain_materials::Fvr11ProductionTerrainMaterialContract;
+pub use terrain_materials::TerrainMaterialContract;
 
 #[cfg(feature = "bevy-app")]
 mod terrain_water;
@@ -113,36 +32,17 @@ mod terrain_water;
 #[cfg(feature = "bevy-app")]
 mod terrain_lighting;
 #[cfg(feature = "bevy-app")]
-pub use terrain_lighting::{Fvr11ProductionContactShadow, Fvr11ProductionTerrainLightingMarker};
+pub use terrain_lighting::ContactShadow;
 
-#[cfg(feature = "bevy-app")]
-mod action_trace;
 #[cfg(feature = "bevy-app")]
 mod production_voxel_renderer;
 #[cfg(feature = "bevy-app")]
 pub use production_voxel_renderer::*;
 
-#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+#[cfg(feature = "bevy-app")]
 mod production_conversation_lineage_ui;
-#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+#[cfg(feature = "bevy-app")]
 pub use production_conversation_lineage_ui::*;
-
-mod runtime_playback;
-pub use runtime_playback::RuntimePlaybackState;
-
-mod double_buffered_scheduler;
-pub use double_buffered_scheduler::*;
-
-mod production_assets;
-pub use production_assets::*;
-
-mod gpu_authority_telemetry;
-pub use gpu_authority_telemetry::*;
-
-#[cfg(feature = "gpu-runtime")]
-mod gpu_live_runtime;
-#[cfg(feature = "gpu-runtime")]
-pub use gpu_live_runtime::*;
 
 #[cfg(feature = "bevy-app")]
 mod bevy_entity_map;
@@ -152,12 +52,8 @@ pub use bevy_entity_map::BevyEntityMap;
 #[cfg(feature = "bevy-app")]
 pub mod bevy_shell;
 
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod production_new_game_tests;
+
 #[cfg(test)]
 mod tests;
-
-#[cfg(feature = "hot-weight-workbench")]
-pub mod r86_checkpoint;
-#[cfg(feature = "hot-weight-workbench")]
-pub mod generational_survivor;
-#[cfg(feature = "hot-weight-workbench")]
-pub mod hot_weight_workbench;

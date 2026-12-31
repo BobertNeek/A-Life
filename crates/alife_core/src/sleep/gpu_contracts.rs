@@ -2,9 +2,12 @@
 
 use core::num::NonZeroU64;
 
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-use crate::{BrainClassId, CanonicalDigestBuilder, OrganismId, PhenotypeHash, ScaffoldContractError, Validate};
+use crate::{
+    BrainClassId, CanonicalDigestBuilder, ContractError, ContractError::ConsolidationGenerationMismatch,
+    ContractResult, OrganismId, PhenotypeHash, Validate,
+};
 
 pub const GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION: u16 = 1;
 const REQUEST_DIGEST_DOMAIN: &[u8] = b"ALIFE-GPU-SLEEP-REQUEST-V1";
@@ -25,7 +28,7 @@ pub fn compute_gpu_sleep_input_weight_digest(
     active_weight_bank: u8,
     lifetime: &[f32],
     fast: &[f32],
-) -> Result<[u64; 4], ScaffoldContractError> {
+) -> ContractResult<[u64; 4]> {
     compute_weight_digest(
         INPUT_WEIGHT_DIGEST_DOMAIN,
         phenotype_hash,
@@ -46,7 +49,7 @@ pub fn compute_gpu_sleep_output_weight_digest(
     output_weight_bank: u8,
     lifetime: &[f32],
     fast: &[f32],
-) -> Result<[u64; 4], ScaffoldContractError> {
+) -> ContractResult<[u64; 4]> {
     compute_weight_digest(
         OUTPUT_WEIGHT_DIGEST_DOMAIN,
         phenotype_hash,
@@ -60,12 +63,9 @@ pub fn compute_gpu_sleep_output_weight_digest(
 
 /// Canonical digest of the complete post-commit mutable GPU slot image.
 pub fn compute_gpu_sleep_mutable_state_digest(words: &[u32]) -> [u64; 4] {
-    let mut digest = CanonicalDigestBuilder::new(MUTABLE_STATE_DIGEST_DOMAIN);
-    digest.write_sequence_len(words.len());
-    for word in words {
-        digest.write_u32(*word);
-    }
-    digest.finish256()
+    let mut d = CanonicalDigestBuilder::new(MUTABLE_STATE_DIGEST_DOMAIN);
+    d.write_u32_seq(words);
+    d.finish256()
 }
 
 /// Canonical final receipt digest for an exactly-once sleep commit.
@@ -83,34 +83,31 @@ pub fn compute_gpu_sleep_commit_digest(
     replay_journal_cursor: u32,
     replay_journal_event_count: u32,
     post_commit_mutable_state_digest: [u64; 4],
-) -> Result<[u64; 4], ScaffoldContractError> {
+) -> ContractResult<[u64; 4]> {
     organism_id.validate()?;
-    if staging_digest == [0; 4]
-        || phenotype_hash == PhenotypeHash([0; 4])
-        || cycle_id == 0
-        || active_weight_generation == 0
-        || active_weight_bank > 1
-        || active_eligibility_generation == 0
-        || active_eligibility_bank > 1
-        || replay_journal_generation == 0
-        || post_commit_mutable_state_digest == [0; 4]
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
-    let mut digest = CanonicalDigestBuilder::new(COMMIT_DIGEST_DOMAIN);
-    write_digest(&mut digest, staging_digest);
-    write_digest(&mut digest, phenotype_hash.0);
-    digest.write_u64(organism_id.raw());
-    digest.write_u64(cycle_id);
-    digest.write_u64(active_weight_generation);
-    digest.write_u8(active_weight_bank);
-    digest.write_u64(active_eligibility_generation);
-    digest.write_u8(active_eligibility_bank);
-    digest.write_u64(replay_journal_generation);
-    digest.write_u32(replay_journal_cursor);
-    digest.write_u32(replay_journal_event_count);
-    write_digest(&mut digest, post_commit_mutable_state_digest);
-    Ok(digest.finish256())
+    bail_if!(
+        staging_digest == [0; 4]
+            || phenotype_hash == PhenotypeHash([0; 4])
+            || cycle_id == 0
+            || active_weight_generation == 0
+            || active_weight_bank > 1
+            || active_eligibility_generation == 0
+            || active_eligibility_bank > 1
+            || replay_journal_generation == 0
+            || post_commit_mutable_state_digest == [0; 4],
+        ConsolidationGenerationMismatch
+    );
+    let mut d = CanonicalDigestBuilder::new(COMMIT_DIGEST_DOMAIN);
+    d.write_u64s(&staging_digest);
+    d.write_u64s(&phenotype_hash.0);
+    d.write_u64s(&[organism_id.raw(), cycle_id, active_weight_generation]);
+    d.write_u8(active_weight_bank);
+    d.write_u64(active_eligibility_generation);
+    d.write_u8(active_eligibility_bank);
+    d.write_u64(replay_journal_generation);
+    d.write_u32s(&[replay_journal_cursor, replay_journal_event_count]);
+    d.write_u64s(&post_commit_mutable_state_digest);
+    Ok(d.finish256())
 }
 
 fn compute_weight_digest(
@@ -121,31 +118,25 @@ fn compute_weight_digest(
     weight_bank: u8,
     lifetime: &[f32],
     fast: &[f32],
-) -> Result<[u64; 4], ScaffoldContractError> {
-    if phenotype_hash == PhenotypeHash([0; 4])
-        || generation == 0
-        || weight_bank > 1
-        || lifetime.is_empty()
-        || lifetime.len() != fast.len()
-        || u32::try_from(lifetime.len()).is_err()
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
-    let mut digest = CanonicalDigestBuilder::new(domain);
-    write_digest(&mut digest, phenotype_hash.0);
-    digest.write_u16(class_id.raw());
-    digest.write_u64(generation);
-    digest.write_u8(weight_bank);
-    digest.write_u32(lifetime.len() as u32);
-    digest.write_sequence_len(lifetime.len());
-    for weight in lifetime {
-        digest.write_f32(*weight)?;
-    }
-    digest.write_sequence_len(fast.len());
-    for weight in fast {
-        digest.write_f32(*weight)?;
-    }
-    Ok(digest.finish256())
+) -> ContractResult<[u64; 4]> {
+    bail_if!(
+        phenotype_hash == PhenotypeHash([0; 4])
+            || generation == 0
+            || weight_bank > 1
+            || lifetime.is_empty()
+            || lifetime.len() != fast.len()
+            || u32::try_from(lifetime.len()).is_err(),
+        ConsolidationGenerationMismatch
+    );
+    let mut d = CanonicalDigestBuilder::new(domain);
+    d.write_u64s(&phenotype_hash.0);
+    d.write_u16(class_id.raw());
+    d.write_u64(generation);
+    d.write_u8(weight_bank);
+    d.write_u32(lifetime.len() as u32);
+    d.write_f32_seq(lifetime)?;
+    d.write_f32_seq(fast)?;
+    Ok(d.finish256())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,44 +145,22 @@ pub struct ConsolidationIntent {
 }
 
 impl Validate for ConsolidationIntent {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.cycle_id == 0 {
-            Err(ScaffoldContractError::InvalidId)
-        } else {
-            Ok(())
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(self.cycle_id == 0, ContractError::InvalidId)
     }
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ConsolidationJobId(NonZeroU64);
 
 impl ConsolidationJobId {
-    pub fn try_from_raw(value: u64) -> Result<Self, ScaffoldContractError> {
-        NonZeroU64::new(value).map(Self).ok_or(ScaffoldContractError::InvalidId)
+    pub fn try_from_raw(value: u64) -> ContractResult<Self> {
+        NonZeroU64::new(value).map(Self).ok_or(ContractError::InvalidId)
     }
     pub const fn raw(self) -> u64 {
         self.0.get()
-    }
-}
-
-impl Serialize for ConsolidationJobId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_u64(self.raw())
-    }
-}
-
-impl<'de> Deserialize<'de> for ConsolidationJobId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = u64::deserialize(deserializer)?;
-        Self::try_from_raw(raw).map_err(D::Error::custom)
     }
 }
 
@@ -211,43 +180,37 @@ pub struct GpuConsolidationRequest {
 }
 
 impl GpuConsolidationRequest {
-    pub fn recompute_request_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        if self.schema_version != GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION
-            || self.request_flags != 0
-            || self.cycle_id == 0
-            || self.phenotype_hash == PhenotypeHash([0; 4])
-            || self.input_generation == 0
-            || self.expected_output_generation
-                != self.input_generation.checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?
-            || self.input_digest == [0; 4]
-            || self.replay_digest == [0; 4]
-            || self.max_replay_events == 0
-            || self.max_replay_events > 65_536
-            || self.max_replay_eligibility_samples == 0
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        let mut digest = CanonicalDigestBuilder::new(REQUEST_DIGEST_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_u16(self.request_flags);
-        digest.write_u64(self.cycle_id);
-        write_digest(&mut digest, self.phenotype_hash.0);
-        digest.write_u64(self.input_generation);
-        digest.write_u64(self.expected_output_generation);
-        write_digest(&mut digest, self.input_digest);
-        write_digest(&mut digest, self.replay_digest);
-        digest.write_u32(self.max_replay_events);
-        digest.write_u32(self.max_replay_eligibility_samples);
-        Ok(digest.finish256())
+    pub fn recompute_request_digest(&self) -> ContractResult<[u64; 4]> {
+        bail_if!(
+            self.schema_version != GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION
+                || self.request_flags != 0
+                || self.cycle_id == 0
+                || self.phenotype_hash == PhenotypeHash([0; 4])
+                || self.input_generation == 0
+                || self.expected_output_generation
+                    != self.input_generation.checked_add(1).ok_or(ConsolidationGenerationMismatch)?
+                || self.input_digest == [0; 4]
+                || self.replay_digest == [0; 4]
+                || self.max_replay_events == 0
+                || self.max_replay_events > 65_536
+                || self.max_replay_eligibility_samples == 0,
+            ConsolidationGenerationMismatch
+        );
+        let mut d = CanonicalDigestBuilder::new(REQUEST_DIGEST_DOMAIN);
+        d.write_u16s(&[self.schema_version, self.request_flags]);
+        d.write_u64(self.cycle_id);
+        d.write_u64s(&self.phenotype_hash.0);
+        d.write_u64s(&[self.input_generation, self.expected_output_generation]);
+        d.write_u64s(&self.input_digest);
+        d.write_u64s(&self.replay_digest);
+        d.write_u32s(&[self.max_replay_events, self.max_replay_eligibility_samples]);
+        Ok(d.finish256())
     }
 }
 
 impl Validate for GpuConsolidationRequest {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.request_digest != self.recompute_request_digest()? {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(self.request_digest != self.recompute_request_digest()?, ConsolidationGenerationMismatch)
     }
 }
 
@@ -275,45 +238,40 @@ impl ConsolidationStagedOutput {
         request: &GpuConsolidationRequest,
         eligibility_reset_policy_raw: u16,
         replay_consume_policy_raw: u16,
-    ) -> Result<[u64; 4], ScaffoldContractError> {
+    ) -> ContractResult<[u64; 4]> {
         request.validate_contract()?;
         self.validate_fields(request)?;
         if eligibility_reset_policy_raw != 1 || replay_consume_policy_raw != 1 {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+            return Err(ConsolidationGenerationMismatch);
         }
-        let mut digest = CanonicalDigestBuilder::new(STAGING_DIGEST_DOMAIN);
-        write_digest(&mut digest, request.request_digest);
-        digest.write_u64(self.job_id.raw());
-        digest.write_u64(request.cycle_id);
-        write_digest(&mut digest, request.phenotype_hash.0);
-        digest.write_u64(self.output_generation);
-        digest.write_u8(self.output_weight_bank);
-        write_digest(&mut digest, self.output_digest);
-        digest.write_u64(self.eligibility_reset_generation);
-        digest.write_u8(self.output_eligibility_bank);
-        write_digest(&mut digest, self.eligibility_output_digest);
-        digest.write_u64(self.replay_journal_generation);
-        digest.write_u32(self.replay_journal_cursor);
-        digest.write_u32(self.replay_journal_event_count);
-        write_digest(&mut digest, self.replay_journal_output_digest);
-        digest.write_u16(eligibility_reset_policy_raw);
-        digest.write_u16(replay_consume_policy_raw);
-        digest.write_u32(self.promoted_fast_l1_bits);
-        digest.write_u32(self.replay_induced_fast_l1_bits);
-        Ok(digest.finish256())
+        let mut d = CanonicalDigestBuilder::new(STAGING_DIGEST_DOMAIN);
+        d.write_u64s(&request.request_digest);
+        d.write_u64s(&[self.job_id.raw(), request.cycle_id]);
+        d.write_u64s(&request.phenotype_hash.0);
+        d.write_u64(self.output_generation);
+        d.write_u8(self.output_weight_bank);
+        d.write_u64s(&self.output_digest);
+        d.write_u64(self.eligibility_reset_generation);
+        d.write_u8(self.output_eligibility_bank);
+        d.write_u64s(&self.eligibility_output_digest);
+        d.write_u64(self.replay_journal_generation);
+        d.write_u32s(&[self.replay_journal_cursor, self.replay_journal_event_count]);
+        d.write_u64s(&self.replay_journal_output_digest);
+        d.write_u16s(&[eligibility_reset_policy_raw, replay_consume_policy_raw]);
+        d.write_u32s(&[self.promoted_fast_l1_bits, self.replay_induced_fast_l1_bits]);
+        Ok(d.finish256())
     }
     pub fn validate_against(
         &self,
         request: &GpuConsolidationRequest,
         eligibility_reset_policy_raw: u16,
         replay_consume_policy_raw: u16,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.staging_digest
-            != self.recompute_staging_digest(request, eligibility_reset_policy_raw, replay_consume_policy_raw)?
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        Ok(())
+    ) -> ContractResult<()> {
+        crate::reject_if(
+            self.staging_digest
+                != self.recompute_staging_digest(request, eligibility_reset_policy_raw, replay_consume_policy_raw)?,
+            ConsolidationGenerationMismatch,
+        )
     }
     pub fn promoted_fast_l1(self) -> f32 {
         f32::from_bits(self.promoted_fast_l1_bits)
@@ -321,27 +279,26 @@ impl ConsolidationStagedOutput {
     pub fn replay_induced_fast_l1(self) -> f32 {
         f32::from_bits(self.replay_induced_fast_l1_bits)
     }
-    fn validate_fields(&self, request: &GpuConsolidationRequest) -> Result<(), ScaffoldContractError> {
+    fn validate_fields(&self, request: &GpuConsolidationRequest) -> ContractResult<()> {
         let promoted = self.promoted_fast_l1();
         let replay = self.replay_induced_fast_l1();
-        if self.output_generation != request.expected_output_generation
-            || self.output_weight_bank > 1
-            || self.output_digest == [0; 4]
-            || self.eligibility_reset_generation == 0
-            || self.output_eligibility_bank > 1
-            || self.eligibility_output_digest == [0; 4]
-            || self.replay_journal_generation == 0
-            || self.replay_journal_cursor > request.max_replay_events
-            || self.replay_journal_event_count > request.max_replay_events
-            || self.replay_journal_output_digest == [0; 4]
-            || !promoted.is_finite()
-            || promoted.is_sign_negative()
-            || !replay.is_finite()
-            || replay.is_sign_negative()
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        Ok(())
+        crate::reject_if(
+            self.output_generation != request.expected_output_generation
+                || self.output_weight_bank > 1
+                || self.output_digest == [0; 4]
+                || self.eligibility_reset_generation == 0
+                || self.output_eligibility_bank > 1
+                || self.eligibility_output_digest == [0; 4]
+                || self.replay_journal_generation == 0
+                || self.replay_journal_cursor > request.max_replay_events
+                || self.replay_journal_event_count > request.max_replay_events
+                || self.replay_journal_output_digest == [0; 4]
+                || !promoted.is_finite()
+                || promoted.is_sign_negative()
+                || !replay.is_finite()
+                || replay.is_sign_negative(),
+            ConsolidationGenerationMismatch,
+        )
     }
 }
 
@@ -384,7 +341,7 @@ impl ConsolidationState {
             Self::Committed { .. } => 5,
         }
     }
-    pub fn validate_for_cycle(&self, active_cycle_id: u64) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_cycle(&self, active_cycle_id: u64) -> ContractResult<()> {
         match *self {
             Self::None => Ok(()),
             Self::Pending { intent, replay_digest, replay_event_count, replay_eligibility_sample_count } => {
@@ -393,7 +350,7 @@ impl ConsolidationState {
                     || replay_digest == [0; 4]
                     || (replay_event_count == 0 && replay_eligibility_sample_count != 0)
                 {
-                    Err(ScaffoldContractError::ConsolidationGenerationMismatch)
+                    Err(ConsolidationGenerationMismatch)
                 } else {
                     Ok(())
                 }
@@ -403,7 +360,7 @@ impl ConsolidationState {
                 if request.cycle_id == active_cycle_id {
                     Ok(())
                 } else {
-                    Err(ScaffoldContractError::ConsolidationGenerationMismatch)
+                    Err(ConsolidationGenerationMismatch)
                 }
             }
             Self::Completed { request, staged } => {
@@ -412,7 +369,7 @@ impl ConsolidationState {
                 if request.cycle_id == active_cycle_id {
                     Ok(())
                 } else {
-                    Err(ScaffoldContractError::ConsolidationGenerationMismatch)
+                    Err(ConsolidationGenerationMismatch)
                 }
             }
             Self::Committed { cycle_id, output_generation, output_digest }
@@ -420,7 +377,7 @@ impl ConsolidationState {
             {
                 Ok(())
             }
-            Self::Committed { .. } => Err(ScaffoldContractError::ConsolidationGenerationMismatch),
+            Self::Committed { .. } => Err(ConsolidationGenerationMismatch),
         }
     }
 }
@@ -457,10 +414,4 @@ pub enum ConsolidationDriverEvent {
         output_generation: u64,
         output_digest: [u64; 4],
     },
-}
-
-fn write_digest(builder: &mut CanonicalDigestBuilder, words: [u64; 4]) {
-    for word in words {
-        builder.write_u64(word);
-    }
 }

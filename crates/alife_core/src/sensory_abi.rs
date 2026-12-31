@@ -5,8 +5,9 @@ use core::ops::{BitOr, BitOrAssign};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_optional_target, ConceptCellId, Confidence, GaussianClusterId, NormalizedScalar,
-    OrganismId, ScaffoldContractError, SchemaKind, SchemaVersions, SignedValence, Tick, Validate, Vec3f, WorldEntityId,
+    ensure_current_version, validate_optional_target, ConceptCellId, Confidence, ContractError, ContractResult,
+    GaussianClusterId, NormalizedScalar, OrganismId, SchemaKind, SchemaVersions, SignedValence, Tick, Validate, Vec3f,
+    WorldEntityId,
 };
 
 pub const SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT: usize = 16;
@@ -43,87 +44,52 @@ impl Default for SensoryAbiVersion {
     }
 }
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AffordanceBits(pub u32);
+macro_rules! define_u32_bitflags {
+    ($name:ident { $($const_name:ident = $expr:expr,)+ }) => {
+        #[repr(transparent)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub struct $name(pub u32);
 
-impl AffordanceBits {
-    pub const NONE: Self = Self(0);
-    pub const FOOD: Self = Self(1 << 0);
-    pub const WATER: Self = Self(1 << 1);
-    pub const HAZARD: Self = Self(1 << 2);
-    pub const MATE: Self = Self(1 << 3);
-    pub const SOCIAL_AGENT: Self = Self(1 << 4);
-    pub const SHELTER: Self = Self(1 << 5);
-    pub const TOOL: Self = Self(1 << 6);
-    pub const GLYPH_OR_WRITING: Self = Self(1 << 7);
-    pub const TEACHER_OBJECT: Self = Self(1 << 8);
-    pub const RESOURCE: Self = Self(1 << 9);
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
+        impl $name {
+            pub const NONE: Self = Self(0);
+            $(pub const $const_name: Self = Self($expr);)+
+            pub const fn raw(self) -> u32 { self.0 }
+            pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
+        }
+        impl Default for $name {
+            fn default() -> Self { Self::NONE }
+        }
+        impl BitOr for $name {
+            type Output = Self;
+            fn bitor(self, rhs: Self) -> Self::Output { Self(self.0 | rhs.0) }
+        }
+        impl BitOrAssign for $name {
+            fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+        }
+    };
 }
 
-impl Default for AffordanceBits {
-    fn default() -> Self {
-        Self::NONE
-    }
-}
+define_u32_bitflags!(AffordanceBits {
+    FOOD = 1 << 0,
+    WATER = 1 << 1,
+    HAZARD = 1 << 2,
+    MATE = 1 << 3,
+    SOCIAL_AGENT = 1 << 4,
+    SHELTER = 1 << 5,
+    TOOL = 1 << 6,
+    GLYPH_OR_WRITING = 1 << 7,
+    TEACHER_OBJECT = 1 << 8,
+    RESOURCE = 1 << 9,
+});
 
-impl BitOr for AffordanceBits {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for AffordanceBits {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ContextFeatureFlags(pub u32);
-
-impl ContextFeatureFlags {
-    pub const NONE: Self = Self(0);
-    pub const GAUSSIAN_CLUSTERS: Self = Self(1 << 0);
-    pub const EGOCENTRIC_BIN_HASH: Self = Self(1 << 1);
-    pub const SEMANTIC_CODES: Self = Self(1 << 2);
-    pub const INTERNAL_SLM_MODULATION: Self = Self(1 << 3);
-    pub const TEACHER_PERCEPTION_MARKER: Self = Self(1 << 4);
-    pub const SCHOOL_PERCEPTION_MARKER: Self = Self(1 << 5);
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-impl Default for ContextFeatureFlags {
-    fn default() -> Self {
-        Self::NONE
-    }
-}
-
-impl BitOr for ContextFeatureFlags {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for ContextFeatureFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
+define_u32_bitflags!(ContextFeatureFlags {
+    GAUSSIAN_CLUSTERS = 1 << 0,
+    EGOCENTRIC_BIN_HASH = 1 << 1,
+    SEMANTIC_CODES = 1 << 2,
+    INTERNAL_SLM_MODULATION = 1 << 3,
+    TEACHER_PERCEPTION_MARKER = 1 << 4,
+    SCHOOL_PERCEPTION_MARKER = 1 << 5,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SensoryChannels {
@@ -154,8 +120,8 @@ impl SensoryChannels {
         pain_signal: NormalizedScalar,
         novelty_signal: NormalizedScalar,
         nearby_affordances: AffordanceBits,
-    ) -> Result<Self, ScaffoldContractError> {
-        let channels = Self {
+    ) -> ContractResult<Self> {
+        Self {
             visual_affordance,
             auditory_acoustic,
             smell_chemistry,
@@ -163,21 +129,21 @@ impl SensoryChannels {
             pain_signal,
             novelty_signal,
             nearby_affordances,
-        };
-        channels.validate_contract()?;
-        Ok(channels)
+        }
+        .validated()
     }
     pub fn as_flat_array(&self) -> [f32; SENSORY_ABI_CHANNEL_COUNT] {
         let mut out = [0.0; SENSORY_ABI_CHANNEL_COUNT];
         let mut offset = 0;
-        out[offset..offset + SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT].copy_from_slice(&self.visual_affordance);
-        offset += SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT;
-        out[offset..offset + SENSORY_AUDITORY_CHANNEL_COUNT].copy_from_slice(&self.auditory_acoustic);
-        offset += SENSORY_AUDITORY_CHANNEL_COUNT;
-        out[offset..offset + SENSORY_SMELL_CHANNEL_COUNT].copy_from_slice(&self.smell_chemistry);
-        offset += SENSORY_SMELL_CHANNEL_COUNT;
-        out[offset..offset + SENSORY_TACTILE_CHANNEL_COUNT].copy_from_slice(&self.tactile_contact);
-        offset += SENSORY_TACTILE_CHANNEL_COUNT;
+        for slice in [
+            self.visual_affordance.as_slice(),
+            self.auditory_acoustic.as_slice(),
+            self.smell_chemistry.as_slice(),
+            self.tactile_contact.as_slice(),
+        ] {
+            out[offset..offset + slice.len()].copy_from_slice(slice);
+            offset += slice.len();
+        }
         out[offset] = self.pain_signal.raw();
         out[offset + 1] = self.novelty_signal.raw();
         out
@@ -191,14 +157,19 @@ impl Default for SensoryChannels {
 }
 
 impl Validate for SensoryChannels {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_normalized_slice(&self.visual_affordance)?;
-        validate_normalized_slice(&self.auditory_acoustic)?;
-        validate_normalized_slice(&self.smell_chemistry)?;
-        validate_normalized_slice(&self.tactile_contact)?;
-        validate_normalized(self.pain_signal.raw())?;
-        validate_normalized(self.novelty_signal.raw())?;
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        for slice in [
+            self.visual_affordance.as_slice(),
+            self.auditory_acoustic.as_slice(),
+            self.smell_chemistry.as_slice(),
+            self.tactile_contact.as_slice(),
+        ] {
+            for &v in slice {
+                validate_range(v, 0.0, 1.0)?;
+            }
+        }
+        validate_range(self.pain_signal.raw(), 0.0, 1.0)?;
+        validate_range(self.novelty_signal.raw(), 0.0, 1.0)
     }
 }
 
@@ -210,13 +181,10 @@ pub struct EnvironmentStreamEntry {
 }
 
 impl Validate for EnvironmentStreamEntry {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.stream_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        validate_normalized(self.value.raw())?;
-        validate_confidence(self.confidence)?;
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(self.stream_id == 0, ContractError::InvalidId);
+        validate_range(self.value.raw(), 0.0, 1.0)?;
+        validate_range(self.confidence.raw(), 0.0, 1.0)
     }
 }
 
@@ -228,11 +196,10 @@ pub struct SocialProximityEntry {
 }
 
 impl Validate for SocialProximityEntry {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.agent_id.validate()?;
-        validate_normalized(self.proximity.raw())?;
-        validate_confidence(self.confidence)?;
-        Ok(())
+        validate_range(self.proximity.raw(), 0.0, 1.0)?;
+        validate_range(self.confidence.raw(), 0.0, 1.0)
     }
 }
 
@@ -264,16 +231,19 @@ impl Default for ContextStreams {
 }
 
 impl Validate for ContextStreams {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::SensoryAbi, self.abi_version.raw())?;
-        validate_temperature_celsius(self.atmospheric_temperature_celsius)?;
-        validate_normalized(self.ambient_light.raw())?;
-        validate_signed_unit(self.energy_intake_trend.raw())?;
-        validate_signed_unit(self.blood_sugar_trend.raw())?;
-        validate_option_array(&self.vocal_tokens)?;
-        validate_option_array(&self.social_proximity)?;
-        validate_option_array(&self.optional_environment)?;
-        Ok(())
+        validate_range(
+            self.atmospheric_temperature_celsius,
+            MIN_ATMOSPHERIC_TEMPERATURE_CELSIUS,
+            MAX_ATMOSPHERIC_TEMPERATURE_CELSIUS,
+        )?;
+        validate_range(self.ambient_light.raw(), 0.0, 1.0)?;
+        validate_range(self.energy_intake_trend.raw(), -1.0, 1.0)?;
+        validate_range(self.blood_sugar_trend.raw(), -1.0, 1.0)?;
+        validate_option_slice(&self.vocal_tokens)?;
+        validate_option_slice(&self.social_proximity)?;
+        validate_option_slice(&self.optional_environment)
     }
 }
 
@@ -288,25 +258,12 @@ pub enum TeacherPerceptionChannel {
 }
 
 impl TeacherPerceptionChannel {
-    pub const ALL: [TeacherPerceptionChannel; 5] = [
-        TeacherPerceptionChannel::Hearing,
-        TeacherPerceptionChannel::Vision,
-        TeacherPerceptionChannel::Writing,
-        TeacherPerceptionChannel::Gesture,
-        TeacherPerceptionChannel::Object,
-    ];
+    pub const ALL: [Self; 5] = [Self::Hearing, Self::Vision, Self::Writing, Self::Gesture, Self::Object];
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Hearing),
-            1 => Ok(Self::Vision),
-            2 => Ok(Self::Writing),
-            3 => Ok(Self::Gesture),
-            4 => Ok(Self::Object),
-            _ => Err(ScaffoldContractError::InvalidPerceptionFrame),
-        }
+    pub fn try_from_raw(raw: u8) -> ContractResult<Self> {
+        Self::ALL.get(usize::from(raw)).copied().ok_or(ContractError::InvalidPerceptionFrame)
     }
 }
 
@@ -325,19 +282,22 @@ pub struct HeardToken {
 }
 
 impl Validate for HeardToken {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_optional_organism_id(self.speaker_id)?;
-        validate_optional_organism_id(self.addressee)?;
-        validate_optional_target(self.source_entity)?;
-        if self.token_id == 0
-            || self.token_id >= u32::from(crate::LanguageCodebookV1::CODE_COUNT)
-            || self.sequence_position >= crate::LanguageCodebookV1::MAX_HEARD_TOKENS
-        {
-            return Err(ScaffoldContractError::InvalidId);
+    fn validate_contract(&self) -> ContractResult<()> {
+        if let Some(id) = self.speaker_id {
+            id.validate()?;
         }
+        if let Some(id) = self.addressee {
+            id.validate()?;
+        }
+        validate_optional_target(self.source_entity)?;
+        bail_if!(
+            self.token_id == 0
+                || self.token_id >= u32::from(crate::LanguageCodebookV1::CODE_COUNT)
+                || self.sequence_position >= crate::LanguageCodebookV1::MAX_HEARD_TOKENS,
+            ContractError::InvalidId,
+        );
         self.source_position.validate()?;
-        validate_confidence(self.confidence)?;
-        Ok(())
+        validate_range(self.confidence.raw(), 0.0, 1.0)
     }
 }
 
@@ -348,12 +308,9 @@ pub struct VocalizedToken {
 }
 
 impl Validate for VocalizedToken {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.token_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        validate_confidence(self.confidence)?;
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(self.token_id == 0, ContractError::InvalidId);
+        validate_range(self.confidence.raw(), 0.0, 1.0)
     }
 }
 
@@ -377,13 +334,12 @@ impl Default for LanguageContextSnapshot {
 }
 
 impl Validate for LanguageContextSnapshot {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_option_array(&self.heard_tokens)?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        validate_option_slice(&self.heard_tokens)?;
         if let Some(token) = self.vocalized_token {
             token.validate_contract()?;
         }
-        validate_confidence(self.word_confidence)?;
-        Ok(())
+        validate_range(self.word_confidence.raw(), 0.0, 1.0)
     }
 }
 
@@ -399,15 +355,14 @@ pub struct SocialAgentSnapshot {
 }
 
 impl Validate for SocialAgentSnapshot {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.agent_id.validate()?;
         validate_optional_target(self.body_entity)?;
         self.relative_position.validate()?;
         self.gaze_direction.validate()?;
         self.orientation_forward.validate()?;
-        validate_signed_unit(self.affinity.raw())?;
-        validate_normalized(self.proximity.raw())?;
-        Ok(())
+        validate_range(self.affinity.raw(), -1.0, 1.0)?;
+        validate_range(self.proximity.raw(), 0.0, 1.0)
     }
 }
 
@@ -423,8 +378,8 @@ impl Default for SocialContextSnapshot {
 }
 
 impl Validate for SocialContextSnapshot {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_option_array(&self.nearest_agents)
+    fn validate_contract(&self) -> ContractResult<()> {
+        validate_option_slice(&self.nearest_agents)
     }
 }
 
@@ -436,11 +391,10 @@ pub struct GaussianSalienceEntry {
 }
 
 impl Validate for GaussianSalienceEntry {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.cluster_id.validate()?;
-        validate_normalized(self.salience.raw())?;
-        validate_nonnegative_finite(self.distance_meters)?;
-        Ok(())
+        validate_range(self.salience.raw(), 0.0, 1.0)?;
+        validate_range(self.distance_meters, 0.0, f32::INFINITY)
     }
 }
 
@@ -453,12 +407,9 @@ pub struct GaussianContextRef {
 }
 
 impl Validate for GaussianContextRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_confidence(self.confidence)?;
-        for cluster in &self.clusters {
-            cluster.validate_contract()?;
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        validate_range(self.confidence.raw(), 0.0, 1.0)?;
+        self.clusters.iter().try_for_each(Validate::validate_contract)
     }
 }
 
@@ -470,12 +421,9 @@ pub struct CompressedSemanticCode {
 }
 
 impl Validate for CompressedSemanticCode {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.codebook_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        validate_normalized(self.salience.raw())?;
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(self.codebook_id == 0, ContractError::InvalidId);
+        validate_range(self.salience.raw(), 0.0, 1.0)
     }
 }
 
@@ -486,10 +434,9 @@ pub struct SemanticSalienceEntry {
 }
 
 impl Validate for SemanticSalienceEntry {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.concept_id.validate()?;
-        validate_normalized(self.salience.raw())?;
-        Ok(())
+        validate_range(self.salience.raw(), 0.0, 1.0)
     }
 }
 
@@ -502,15 +449,10 @@ pub struct SemanticContextRef {
 }
 
 impl Validate for SemanticContextRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_confidence(self.confidence)?;
-        for code in &self.compressed_codes {
-            code.validate_contract()?;
-        }
-        for entry in &self.salience {
-            entry.validate_contract()?;
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        validate_range(self.confidence.raw(), 0.0, 1.0)?;
+        self.compressed_codes.iter().try_for_each(Validate::validate_contract)?;
+        self.salience.iter().try_for_each(Validate::validate_contract)
     }
 }
 
@@ -535,10 +477,9 @@ impl SensorySnapshot {
         let mut lanes = [0.0; 256];
         for (slot, heard) in self.language_context.heard_tokens.iter().enumerate().take(16) {
             if let Some(heard) = heard {
-                let token = heard.token_id;
                 for bit in 0..8 {
-                    lanes[slot * 8 + bit] =
-                        if token & (1 << bit) != 0 { heard.confidence.raw() } else { -heard.confidence.raw() };
+                    let g = heard.confidence.raw();
+                    lanes[slot * 8 + bit] = if heard.token_id & (1 << bit) != 0 { g } else { -g };
                 }
             }
         }
@@ -550,9 +491,9 @@ impl SensorySnapshot {
                 .take(16)
                 .enumerate()
             {
-                let gain = prior.confidence.raw().min(crate::SEMANTIC_PRIOR_MAX_GAIN) * code.salience.raw();
+                let g = prior.confidence.raw().min(crate::SEMANTIC_PRIOR_MAX_GAIN) * code.salience.raw();
                 for bit in 0..8 {
-                    lanes[128 + slot * 8 + bit] = if code.code & (1 << bit) != 0 { gain } else { -gain };
+                    lanes[128 + slot * 8 + bit] = if code.code & (1 << bit) != 0 { g } else { -g };
                 }
             }
         }
@@ -564,8 +505,8 @@ impl SensorySnapshot {
         observer_position: Vec3f,
         channels: SensoryChannels,
         context_streams: ContextStreams,
-    ) -> Result<Self, ScaffoldContractError> {
-        let snapshot = Self {
+    ) -> ContractResult<Self> {
+        Self {
             abi_version: SensoryAbiVersion::CURRENT,
             organism_id,
             tick,
@@ -576,14 +517,13 @@ impl SensorySnapshot {
             language_context: LanguageContextSnapshot::default(),
             semantic_context: None,
             gaussian_context: None,
-        };
-        snapshot.validate_contract()?;
-        Ok(snapshot)
+        }
+        .validated()
     }
 }
 
 impl Validate for SensorySnapshot {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::SensoryAbi, self.abi_version.raw())?;
         self.organism_id.validate()?;
         self.observer_position.validate()?;
@@ -591,81 +531,21 @@ impl Validate for SensorySnapshot {
         self.context_streams.validate_contract()?;
         self.social_context.validate_contract()?;
         self.language_context.validate_contract()?;
-        if let Some(context) = &self.semantic_context {
-            context.validate_contract()?;
+        if let Some(ctx) = &self.semantic_context {
+            ctx.validate_contract()?;
         }
-        if let Some(context) = &self.gaussian_context {
-            context.validate_contract()?;
+        if let Some(ctx) = &self.gaussian_context {
+            ctx.validate_contract()?;
         }
         Ok(())
     }
 }
 
-fn validate_option_array<T: Validate, const N: usize>(values: &[Option<T>; N]) -> Result<(), ScaffoldContractError> {
-    for value in values.iter().flatten() {
-        value.validate_contract()?;
-    }
-    Ok(())
+fn validate_option_slice<T: Validate>(values: &[Option<T>]) -> ContractResult<()> {
+    values.iter().flatten().try_for_each(Validate::validate_contract)
 }
 
-fn validate_optional_organism_id(id: Option<OrganismId>) -> Result<(), ScaffoldContractError> {
-    if let Some(id) = id {
-        id.validate()?;
-    }
-    Ok(())
-}
-
-fn validate_normalized_slice(values: &[f32]) -> Result<(), ScaffoldContractError> {
-    for value in values {
-        validate_normalized(*value)?;
-    }
-    Ok(())
-}
-
-fn validate_normalized(value: f32) -> Result<(), ScaffoldContractError> {
-    if !value.is_finite() {
-        return Err(ScaffoldContractError::NonFiniteFloat);
-    }
-    if (0.0..=1.0).contains(&value) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    }
-}
-
-fn validate_signed_unit(value: f32) -> Result<(), ScaffoldContractError> {
-    if !value.is_finite() {
-        return Err(ScaffoldContractError::NonFiniteFloat);
-    }
-    if (-1.0..=1.0).contains(&value) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    }
-}
-
-fn validate_confidence(value: Confidence) -> Result<(), ScaffoldContractError> {
-    validate_normalized(value.raw())
-}
-
-fn validate_temperature_celsius(value: f32) -> Result<(), ScaffoldContractError> {
-    if !value.is_finite() {
-        return Err(ScaffoldContractError::NonFiniteFloat);
-    }
-    if (MIN_ATMOSPHERIC_TEMPERATURE_CELSIUS..=MAX_ATMOSPHERIC_TEMPERATURE_CELSIUS).contains(&value) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    }
-}
-
-fn validate_nonnegative_finite(value: f32) -> Result<(), ScaffoldContractError> {
-    if !value.is_finite() {
-        return Err(ScaffoldContractError::NonFiniteFloat);
-    }
-    if value >= 0.0 {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    }
+fn validate_range(value: f32, min: f32, max: f32) -> ContractResult<()> {
+    bail_if!(!value.is_finite(), ContractError::NonFiniteFloat);
+    crate::reject_if(!(min..=max).contains(&value), ContractError::ScalarOutOfRange)
 }

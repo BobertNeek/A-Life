@@ -11,6 +11,7 @@ pub(super) enum Page {
     Patterns,
     Brushes,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Knob {
     Size,
@@ -25,6 +26,7 @@ pub(super) enum Knob {
     Flow,
     Opacity,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
     Page(Page),
@@ -47,6 +49,7 @@ pub(super) enum Action {
     Erase,
     Airbrush,
 }
+
 pub(super) struct Kit {
     pub page: Page,
     pub layer: usize,
@@ -191,16 +194,15 @@ pub(super) fn apply(
             kit.layer = i;
             return;
         }
-        Adjust(Hardness, d) => {
-            step(&mut kit.hardness, d);
-            return;
-        }
-        Adjust(Flow, d) => {
-            step(&mut kit.flow, d);
-            return;
-        }
-        Adjust(Opacity, d) => {
-            step(&mut kit.opacity, d);
+        Adjust(k @ (Hardness | Flow | Opacity), d) => {
+            step(
+                match k {
+                    Hardness => &mut kit.hardness,
+                    Flow => &mut kit.flow,
+                    _ => &mut kit.opacity,
+                },
+                d,
+            );
             return;
         }
         Swap => {

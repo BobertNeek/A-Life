@@ -4,9 +4,10 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    AlphaStoragePolicy, BrainCapacityClass, BrainClassId, BrainGenome, CanonicalDigestBuilder, DevelopmentState,
-    FoundationAbiBinding, FoundationAbiSelection, LegacyNano512CompatibilityAbiDescriptor, LobeRatioPlan,
-    MigratedN2048FoundationV1Descriptor, ScaffoldContractError, SensorProfile, Validate,
+    AlphaStoragePolicy, BrainCapacityClass, BrainClassId, BrainGenome, CanonicalDigestBuilder,
+    ContractError::PhenotypeCompile, ContractResult, DevelopmentState, FoundationAbiBinding, FoundationAbiSelection,
+    LegacyNano512CompatibilityAbiDescriptor, LobeRatioPlan, MigratedN2048FoundationV1Descriptor, SensorProfile,
+    Validate,
 };
 
 const INPUTS_SCHEMA_VERSION: u16 = 6;
@@ -21,29 +22,33 @@ pub enum FoundationWeightApplication {
     Nano512FounderOverlayV1 { seed: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PhenotypeCompilerInputs {
-    schema_version: u16,
-    genome: BrainGenome,
-    development: DevelopmentState,
-    sensor_profile: SensorProfile,
-    foundation_abi_selection: FoundationAbiSelection,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cognitive_channel_extension: Option<crate::CognitiveChannelExtensionV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    foundation_weight_application: Option<FoundationWeightApplication>,
-    /// Explicit opt-in exact genetic weights; absent in existing builtin inputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    n2048_candidate_asset: Option<crate::FoundationWeightAsset>,
-    /// Explicit same-individual learned policy, separate from biological genes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    live_policy: Option<super::N2048LivePolicyProvenanceV1>,
-    capacity_class_id: BrainClassId,
-    capacity_digest: [u64; 4],
-    canonical_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct PhenotypeCompilerInputs {
+        schema_version: u16,
+        genome: BrainGenome,
+        development: DevelopmentState,
+        sensor_profile: SensorProfile,
+        foundation_abi_selection: FoundationAbiSelection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cognitive_channel_extension: Option<crate::CognitiveChannelExtensionV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foundation_weight_application: Option<FoundationWeightApplication>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        n2048_candidate_asset: Option<crate::FoundationWeightAsset>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_policy: Option<super::N2048LivePolicyProvenanceV1>,
+        capacity_class_id: BrainClassId,
+        capacity_digest: [u64; 4],
+        canonical_digest: [u64; 4],
+    } => validate_decoded
 }
 
 impl PhenotypeCompilerInputs {
+    fn validate_decoded(&self) -> ContractResult<()> {
+        bail_if!(self.schema_version != INPUTS_SCHEMA_VERSION, PhenotypeCompile);
+        self.validate_against(&BrainCapacityClass::production_for_id(self.capacity_class_id)?)
+    }
     pub fn try_new_with_live_n2048_policy(
         genome: BrainGenome,
         capacity: &BrainCapacityClass,
@@ -51,7 +56,7 @@ impl PhenotypeCompilerInputs {
         sensor_profile: SensorProfile,
         asset: crate::FoundationWeightAsset,
         provenance: super::N2048LivePolicyProvenanceV1,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         provenance.validate()?;
         let mut value = Self::try_new_with_n2048_candidate(genome, capacity, development, sensor_profile, asset)?;
         value.live_policy = Some(provenance);
@@ -59,22 +64,19 @@ impl PhenotypeCompilerInputs {
         value.validate_against(capacity)?;
         Ok(value)
     }
-    pub const fn live_policy(&self) -> Option<super::N2048LivePolicyProvenanceV1> {
-        self.live_policy
-    }
     pub fn try_new_with_n2048_candidate(
         genome: BrainGenome,
         capacity: &BrainCapacityClass,
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         asset: crate::FoundationWeightAsset,
-    ) -> Result<Self, ScaffoldContractError> {
-        if capacity.id() != BrainCapacityClass::N2048_ID
-            || asset.manifest().capacity_class_id() != capacity.id()
-            || asset.manifest().sensor_profile() != sensor_profile
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+    ) -> ContractResult<Self> {
+        bail_if!(
+            capacity.id() != BrainCapacityClass::N2048_ID
+                || asset.manifest().capacity_class_id() != capacity.id()
+                || asset.manifest().sensor_profile() != sensor_profile,
+            PhenotypeCompile
+        );
         asset.encode_canonical()?;
         let abi = FoundationAbiBinding::canonical_for_foundation_asset(capacity, &asset)?;
         let mut value = Self::try_new_with_foundation_abi(genome, capacity, development, sensor_profile, abi)?;
@@ -83,17 +85,14 @@ impl PhenotypeCompilerInputs {
         value.validate_against(capacity)?;
         Ok(value)
     }
-    pub const fn n2048_candidate_asset(&self) -> Option<&crate::FoundationWeightAsset> {
-        self.n2048_candidate_asset.as_ref()
-    }
     pub fn try_new(
         genome: BrainGenome,
         capacity: &BrainCapacityClass,
         development: DevelopmentState,
         sensor_profile: SensorProfile,
-    ) -> Result<Self, ScaffoldContractError> {
-        let foundation_abi = FoundationAbiBinding::canonical_for_capacity(capacity)?;
-        Self::try_new_with_foundation_abi(genome, capacity, development, sensor_profile, foundation_abi)
+    ) -> ContractResult<Self> {
+        let abi = FoundationAbiBinding::canonical_for_capacity(capacity)?;
+        Self::try_new_with_foundation_abi(genome, capacity, development, sensor_profile, abi)
     }
     pub fn try_new_with_foundation_abi(
         genome: BrainGenome,
@@ -101,7 +100,7 @@ impl PhenotypeCompilerInputs {
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         foundation_abi: FoundationAbiBinding,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         foundation_abi.validate_against(capacity)?;
         Self::try_new_with_foundation_selection(
             genome,
@@ -117,51 +116,23 @@ impl PhenotypeCompilerInputs {
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         foundation_abi_selection: FoundationAbiSelection,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_foundation_selection_and_application(
-            genome,
-            capacity,
-            development,
-            sensor_profile,
-            foundation_abi_selection,
-            None,
-        )
+    ) -> ContractResult<Self> {
+        Self::build(genome, capacity, development, sensor_profile, foundation_abi_selection, None)
     }
-    fn try_new_with_foundation_selection_and_application(
+    fn build(
         genome: BrainGenome,
         capacity: &BrainCapacityClass,
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         foundation_abi_selection: FoundationAbiSelection,
         foundation_weight_application: Option<FoundationWeightApplication>,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_foundation_selection_and_application_and_cognitive_extension(
-            genome,
-            capacity,
-            development,
-            sensor_profile,
-            foundation_abi_selection,
-            foundation_weight_application,
-            None,
-        )
-    }
-    fn try_new_with_foundation_selection_and_application_and_cognitive_extension(
-        genome: BrainGenome,
-        capacity: &BrainCapacityClass,
-        development: DevelopmentState,
-        sensor_profile: SensorProfile,
-        foundation_abi_selection: FoundationAbiSelection,
-        foundation_weight_application: Option<FoundationWeightApplication>,
-        cognitive_channel_extension: Option<crate::CognitiveChannelExtensionV1>,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         capacity.validate_contract()?;
         genome.validate_contract()?;
         development.validate_contract()?;
         foundation_abi_selection.validate_against(capacity, sensor_profile)?;
         validate_weight_application(&foundation_abi_selection, foundation_weight_application)?;
-        if genome.brain_class_id != capacity.id() || development.genome_id != genome.id {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(genome.brain_class_id != capacity.id() || development.genome_id != genome.id, PhenotypeCompile);
         SensorProfile::try_from_raw(sensor_profile.raw())?;
         let mut value = Self {
             schema_version: INPUTS_SCHEMA_VERSION,
@@ -169,7 +140,7 @@ impl PhenotypeCompilerInputs {
             development,
             sensor_profile,
             foundation_abi_selection,
-            cognitive_channel_extension,
+            cognitive_channel_extension: None,
             foundation_weight_application,
             capacity_class_id: capacity.id(),
             n2048_candidate_asset: None,
@@ -186,7 +157,7 @@ impl PhenotypeCompilerInputs {
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         descriptor: LegacyNano512CompatibilityAbiDescriptor,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::try_new_with_foundation_selection(
             genome,
             capacity,
@@ -201,7 +172,7 @@ impl PhenotypeCompilerInputs {
         development: DevelopmentState,
         sensor_profile: SensorProfile,
         descriptor: MigratedN2048FoundationV1Descriptor,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::try_new_with_foundation_selection(
             genome,
             capacity,
@@ -217,8 +188,8 @@ impl PhenotypeCompilerInputs {
         sensor_profile: SensorProfile,
         descriptor: LegacyNano512CompatibilityAbiDescriptor,
         seed: u64,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_foundation_selection_and_application(
+    ) -> ContractResult<Self> {
+        Self::build(
             genome,
             capacity,
             development,
@@ -228,21 +199,19 @@ impl PhenotypeCompilerInputs {
         )
     }
     copy_getters! {
-        canonical_digest: [u64; 4],
-        sensor_profile: SensorProfile,
-        capacity_class_id: BrainClassId,
+        canonical_digest: [u64; 4], sensor_profile: SensorProfile, capacity_class_id: BrainClassId,
+        foundation_weight_application: Option<FoundationWeightApplication>,
+        live_policy: Option<super::N2048LivePolicyProvenanceV1>,
     }
-    pub const fn foundation_abi_selection(&self) -> &FoundationAbiSelection {
-        &self.foundation_abi_selection
+    ref_getters! {
+        foundation_abi_selection: &FoundationAbiSelection, genome: &BrainGenome, development: &DevelopmentState,
+    }
+    opt_ref_getters! {
+        cognitive_channel_extension: &crate::CognitiveChannelExtensionV1,
+        n2048_candidate_asset: &crate::FoundationWeightAsset,
     }
     pub const fn foundation_abi(&self) -> &FoundationAbiSelection {
         &self.foundation_abi_selection
-    }
-    pub const fn cognitive_channel_extension(&self) -> Option<&crate::CognitiveChannelExtensionV1> {
-        self.cognitive_channel_extension.as_ref()
-    }
-    pub const fn foundation_weight_application(&self) -> Option<FoundationWeightApplication> {
-        self.foundation_weight_application
     }
     pub const fn legacy_foundation_compatibility_abi(&self) -> Option<&LegacyNano512CompatibilityAbiDescriptor> {
         self.foundation_abi_selection.legacy_nano512_compatibility_v1()
@@ -250,53 +219,43 @@ impl PhenotypeCompilerInputs {
     pub const fn migrated_n2048_foundation_v1(&self) -> Option<&MigratedN2048FoundationV1Descriptor> {
         self.foundation_abi_selection.migrated_n2048_foundation_v1()
     }
-    pub const fn genome(&self) -> &BrainGenome {
-        &self.genome
-    }
-    pub const fn development(&self) -> &DevelopmentState {
-        &self.development
-    }
-    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> ContractResult<()> {
+        let err = PhenotypeCompile;
         capacity.validate_contract()?;
         self.genome.validate_contract()?;
         self.development.validate_contract()?;
         self.foundation_abi_selection.validate_against(capacity, self.sensor_profile)?;
-        if self.cognitive_channel_extension.is_some() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(self.cognitive_channel_extension.is_some(), err);
         validate_weight_application(&self.foundation_abi_selection, self.foundation_weight_application)?;
         if let Some(provenance) = self.live_policy {
             provenance.validate()?;
-            if capacity.id() != BrainCapacityClass::N2048_ID || self.n2048_candidate_asset.is_none() {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            bail_if!(capacity.id() != BrainCapacityClass::N2048_ID || self.n2048_candidate_asset.is_none(), err);
         }
         if let Some(asset) = &self.n2048_candidate_asset {
             asset.encode_canonical()?;
-            let abi = self.foundation_abi_selection.canonical_v2().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if capacity.id() != BrainCapacityClass::N2048_ID
-                || asset.manifest().capacity_class_id() != capacity.id()
-                || asset.manifest().sensor_profile() != self.sensor_profile
-                || abi.foundation_weight_asset() != Some(asset.asset_ref())
-                || self.foundation_weight_application.is_some()
-                || self.cognitive_channel_extension.is_some()
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            let abi = self.foundation_abi_selection.canonical_v2().ok_or(err)?;
+            bail_if!(
+                capacity.id() != BrainCapacityClass::N2048_ID
+                    || asset.manifest().capacity_class_id() != capacity.id()
+                    || asset.manifest().sensor_profile() != self.sensor_profile
+                    || abi.foundation_weight_asset() != Some(asset.asset_ref())
+                    || self.foundation_weight_application.is_some()
+                    || self.cognitive_channel_extension.is_some(),
+                err
+            );
         }
-        if self.schema_version != INPUTS_SCHEMA_VERSION
-            || self.capacity_class_id != capacity.id()
-            || self.capacity_digest != capacity.canonical_digest()
-            || self.genome.brain_class_id != self.capacity_class_id
-            || self.development.genome_id != self.genome.id
-            || SensorProfile::try_from_raw(self.sensor_profile.raw()).is_err()
-            || self.recompute_digest()? != self.canonical_digest
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(
+            self.schema_version != INPUTS_SCHEMA_VERSION
+                || self.capacity_class_id != capacity.id()
+                || self.capacity_digest != capacity.canonical_digest()
+                || self.genome.brain_class_id != self.capacity_class_id
+                || self.development.genome_id != self.genome.id
+                || SensorProfile::try_from_raw(self.sensor_profile.raw()).is_err()
+                || self.recompute_digest()? != self.canonical_digest,
+            err,
+        )
     }
-    fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
+    fn recompute_digest(&self) -> ContractResult<[u64; 4]> {
         let mut d = CanonicalDigestBuilder::new(INPUTS_DOMAIN);
         d.write_u16(self.schema_version);
         encode_genome(&mut d, &self.genome)?;
@@ -314,84 +273,27 @@ impl PhenotypeCompilerInputs {
         }
         let language_codebook = self.foundation_abi_selection.language_codebook();
         if let Some(asset) = &self.n2048_candidate_asset {
-            // Bind the exact candidate asset in addition to its ABI selection.
             d.write_bytes(b"n2048-exact-candidate-v1");
             d.write_bytes(asset.digest().bytes());
         }
         if let Some(provenance) = self.live_policy {
-            // None writes nothing: every existing canonical input stays exact.
             d.write_bytes(b"n2048-live-learned-policy-v1");
             d.write_u16(provenance.schema);
             d.write_bytes(provenance.birth_foundation_digest.bytes());
             d.write_u64(provenance.policy_version);
         }
         d.write_u32(language_codebook.id().0);
-        for byte in language_codebook.canonical_digest().bytes() {
-            d.write_u8(*byte);
-        }
+        d.write_blake3_u8s(language_codebook.canonical_digest());
         d.write_u16(self.capacity_class_id.raw());
-        for word in self.capacity_digest {
-            d.write_u64(word);
-        }
+        d.write_u64s(&self.capacity_digest);
         Ok(d.finish256())
-    }
-}
-
-impl<'de> Deserialize<'de> for PhenotypeCompilerInputs {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            genome: BrainGenome,
-            development: DevelopmentState,
-            sensor_profile: SensorProfile,
-            foundation_abi_selection: FoundationAbiSelection,
-            #[serde(default)]
-            cognitive_channel_extension: Option<crate::CognitiveChannelExtensionV1>,
-            #[serde(default)]
-            foundation_weight_application: Option<FoundationWeightApplication>,
-            #[serde(default)]
-            n2048_candidate_asset: Option<crate::FoundationWeightAsset>,
-            #[serde(default)]
-            live_policy: Option<super::N2048LivePolicyProvenanceV1>,
-            capacity_class_id: BrainClassId,
-            capacity_digest: [u64; 4],
-            canonical_digest: [u64; 4],
-        }
-        let w = Wire::deserialize(deserializer)?;
-        if w.schema_version != INPUTS_SCHEMA_VERSION {
-            return Err(D::Error::custom(format!(
-                "unsupported compiler-input schema version {}; expected {}",
-                w.schema_version, INPUTS_SCHEMA_VERSION
-            )));
-        }
-        let value = Self {
-            schema_version: w.schema_version,
-            genome: w.genome,
-            development: w.development,
-            sensor_profile: w.sensor_profile,
-            foundation_abi_selection: w.foundation_abi_selection,
-            cognitive_channel_extension: w.cognitive_channel_extension,
-            foundation_weight_application: w.foundation_weight_application,
-            n2048_candidate_asset: w.n2048_candidate_asset,
-            live_policy: w.live_policy,
-            capacity_class_id: w.capacity_class_id,
-            capacity_digest: w.capacity_digest,
-            canonical_digest: w.canonical_digest,
-        };
-        let capacity = BrainCapacityClass::supported_for_id(value.capacity_class_id).map_err(D::Error::custom)?;
-        value.validate_against(&capacity).map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 
 fn validate_weight_application(
     selection: &FoundationAbiSelection,
     application: Option<FoundationWeightApplication>,
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     match application {
         None => Ok(()),
         Some(FoundationWeightApplication::Nano512FounderOverlayV1 { seed })
@@ -399,37 +301,28 @@ fn validate_weight_application(
         {
             Ok(())
         }
-        Some(_) => Err(ScaffoldContractError::PhenotypeCompile),
+        Some(_) => Err(PhenotypeCompile),
     }
 }
 
-fn encode_genome(d: &mut CanonicalDigestBuilder, g: &BrainGenome) -> Result<(), ScaffoldContractError> {
+fn encode_genome(d: &mut CanonicalDigestBuilder, g: &BrainGenome) -> ContractResult<()> {
     d.write_u16(g.schema_version);
     d.write_u64(g.id.0);
-    d.write_sequence_len(g.parent_genome_ids.len());
-    for id in &g.parent_genome_ids {
-        d.write_u64(id.0);
-    }
-    match g.lineage_id {
-        Some(id) => {
-            d.write_some();
-            d.write_u64(id.0);
-        }
-        None => d.write_none(),
-    }
+    d.write_seq(&g.parent_genome_ids, |d, id| d.write_u64(id.0));
+    d.write_opt_with(g.lineage_id, |d, id| d.write_u64(id.0));
     d.write_u64(g.species_seed);
     d.write_u16(g.brain_class_id.raw());
     d.write_u64(g.genetic_prior_seed);
-    d.write_f32(g.innate_priority.reflex_strength)?;
-    d.write_f32(g.innate_priority.food_attraction)?;
-    d.write_f32(g.innate_priority.hazard_aversion)?;
-    // Preserve every legacy compiler-input digest: absent/identity gain writes
-    // no new bytes. The opt-in birth prior receives an explicit domain tag.
+    d.write_f32s(&[
+        g.innate_priority.reflex_strength,
+        g.innate_priority.food_attraction,
+        g.innate_priority.hazard_aversion,
+    ])?;
     if !crate::genome::is_legacy_distance_gain(&g.procedural_distance_gain) {
         d.write_utf8("alife.procedural-distance-prior.v1");
         d.write_f32(g.procedural_distance_gain)?;
     }
-    for seed in [
+    d.write_u64s(&[
         g.seeds.species_seed,
         g.seeds.genome_id_seed,
         g.seeds.genetic_prior_seed,
@@ -437,9 +330,7 @@ fn encode_genome(d: &mut CanonicalDigestBuilder, g: &BrainGenome) -> Result<(), 
         g.seeds.crossover_seed,
         g.seeds.development_seed,
         g.seeds.sensor_layout_seed,
-    ] {
-        d.write_u64(seed);
-    }
+    ]);
     g.neural_allocation.write_canonical(d);
     if let Some(wiring) = &g.inherited_wiring {
         wiring.write_canonical(d)?;
@@ -453,182 +344,130 @@ fn encode_genome(d: &mut CanonicalDigestBuilder, g: &BrainGenome) -> Result<(), 
         }
         LobeRatioPlan::InlineOverrides(rows) => {
             d.write_u8(2);
-            d.write_sequence_len(rows.len());
-            for row in rows {
-                d.write_u16(row.lobe.raw());
-                d.write_f32(row.ratio.raw())?;
-            }
+            d.try_write_seq(rows, |d, r| {
+                d.write_u16(r.lobe.raw());
+                d.write_f32(r.ratio.raw())
+            })?;
         }
     }
-    d.write_sequence_len(g.macro_connectome_masks.len());
-    for row in &g.macro_connectome_masks {
-        encode_projection_key(d, row.projection);
-        d.write_bool(row.enabled);
-        d.write_bool(row.structural_growth_allowed);
-    }
-    d.write_sequence_len(g.sparse_density_priors.len());
-    for row in &g.sparse_density_priors {
-        encode_projection_key(d, row.projection);
-        d.write_f32(row.density.raw())?;
-        d.write_f32(row.max_active_synapse_share.raw())?;
-    }
+    d.write_seq(&g.macro_connectome_masks, |d, r| {
+        encode_projection_key(d, r.projection);
+        d.write_bools(&[r.enabled, r.structural_growth_allowed]);
+    });
+    d.try_write_seq(&g.sparse_density_priors, |d, r| {
+        encode_projection_key(d, r.projection);
+        d.write_f32s(&[r.density.raw(), r.max_active_synapse_share.raw()])
+    })?;
     d.write_u8(match g.alpha_mask.storage_policy {
         AlphaStoragePolicy::HierarchicalSparse => 0,
         AlphaStoragePolicy::DenseDebugReference => 1,
     });
     d.write_f32(g.alpha_mask.default_alpha.raw())?;
-    d.write_sequence_len(g.alpha_mask.projection_overrides.len());
-    for row in &g.alpha_mask.projection_overrides {
-        encode_projection_key(d, row.projection);
-        d.write_f32(row.alpha.raw())?;
-    }
-    d.write_sequence_len(g.alpha_mask.lobe_overrides.len());
-    for row in &g.alpha_mask.lobe_overrides {
-        d.write_u16(row.lobe.raw());
-        d.write_f32(row.alpha.raw())?;
-    }
-    d.write_sequence_len(g.alpha_mask.tile_overrides.len());
-    for row in &g.alpha_mask.tile_overrides {
-        d.write_u16(row.tile.lobe.raw());
-        d.write_u32(row.tile.tile_index);
-        d.write_f32(row.alpha.raw())?;
-    }
-    d.write_sequence_len(g.alpha_mask.per_synapse_overrides.len());
-    for row in &g.alpha_mask.per_synapse_overrides {
-        d.write_u32(row.synapse.source.0);
-        d.write_u32(row.synapse.target.0);
-        d.write_f32(row.alpha.raw())?;
-        d.write_utf8(&row.exceptional_reason);
-    }
-    d.write_bool(g.alpha_mask.dense_reference_opt_in);
-    d.write_bool(g.plasticity_mask.oja_enabled);
-    d.write_bool(g.plasticity_mask.hebbian_enabled);
-    d.write_sequence_len(g.plasticity_mask.projection_masks.len());
-    for row in &g.plasticity_mask.projection_masks {
-        encode_projection_key(d, row.projection);
-        d.write_f32(row.learning_rate_scale.raw())?;
-        d.write_bool(row.plasticity_enabled);
-    }
-    let plasticity = g.plasticity_parameters();
-    d.write_u16(plasticity.schema_version());
-    d.write_f32(plasticity.eligibility_decay())?;
-    d.write_f32(plasticity.base_learning_rate())?;
-    d.write_f32(plasticity.normalization_rate())?;
-    d.write_f32(plasticity.sleep_replay_rate())?;
-    for weight in plasticity.receptor_profile().weights() {
-        d.write_f32(*weight)?;
-    }
-    let (fast_min, fast_max) = plasticity.fast_bounds();
-    d.write_f32(fast_min)?;
-    d.write_f32(fast_max)?;
-    d.write_f32(plasticity.sleep_staging_rate())?;
-    d.write_f32(plasticity.sleep_weight_limit())?;
-    d.write_f32(plasticity.sleep_fast_decay_rate())?;
-    if let Some(profile) = plasticity.action_candidate_credit_profile() {
+    d.try_write_seq(&g.alpha_mask.projection_overrides, |d, r| {
+        encode_projection_key(d, r.projection);
+        d.write_f32(r.alpha.raw())
+    })?;
+    d.try_write_seq(&g.alpha_mask.lobe_overrides, |d, r| {
+        d.write_u16(r.lobe.raw());
+        d.write_f32(r.alpha.raw())
+    })?;
+    d.try_write_seq(&g.alpha_mask.tile_overrides, |d, r| {
+        d.write_u16(r.tile.lobe.raw());
+        d.write_u32(r.tile.tile_index);
+        d.write_f32(r.alpha.raw())
+    })?;
+    d.try_write_seq(&g.alpha_mask.per_synapse_overrides, |d, r| {
+        d.write_u32s(&[r.synapse.source.0, r.synapse.target.0]);
+        d.write_f32(r.alpha.raw())?;
+        d.write_utf8(&r.exceptional_reason);
+        Ok(())
+    })?;
+    d.write_bools(&[
+        g.alpha_mask.dense_reference_opt_in,
+        g.plasticity_mask.oja_enabled,
+        g.plasticity_mask.hebbian_enabled,
+    ]);
+    d.try_write_seq(&g.plasticity_mask.projection_masks, |d, r| {
+        encode_projection_key(d, r.projection);
+        d.write_f32(r.learning_rate_scale.raw())?;
+        d.write_bool(r.plasticity_enabled);
+        Ok(())
+    })?;
+    let p = g.plasticity_parameters();
+    d.write_u16(p.schema_version());
+    d.write_f32s(&[p.eligibility_decay(), p.base_learning_rate(), p.normalization_rate(), p.sleep_replay_rate()])?;
+    d.write_f32s(p.receptor_profile().weights())?;
+    let (fast_min, fast_max) = p.fast_bounds();
+    d.write_f32s(&[fast_min, fast_max, p.sleep_staging_rate(), p.sleep_weight_limit(), p.sleep_fast_decay_rate()])?;
+    if let Some(profile) = p.action_candidate_credit_profile() {
         d.write_utf8("alife.action-candidate-credit.v1");
         d.write_u8(profile.raw());
     }
-    if let Some(policy) = plasticity.decoder_lifetime_rate_policy() {
+    if let Some(policy) = p.decoder_lifetime_rate_policy() {
         policy.write_canonical(d)?;
     }
     g.cognitive_architecture().write_canonical(d)?;
-    d.write_sequence_len(g.sensor_layout.channels.len());
-    for row in &g.sensor_layout.channels {
-        d.write_u8(row.kind.raw());
-        d.write_u16(row.receptor_count);
-        d.write_u16(row.target_lobe.raw());
-        d.write_u8(row.enabled_at_maturation);
-    }
-    d.write_sequence_len(g.motor_affordances.len());
-    for row in &g.motor_affordances {
-        d.write_u8(row.kind.raw());
-        d.write_bool(row.enabled);
-        d.write_u16(row.motor_lobe_units);
-        d.write_u8(row.enabled_at_maturation);
-    }
-    for value in [
-        g.mutation_rates.point,
-        g.mutation_rates.structural,
-        g.mutation_rates.lobe_ratio,
-        g.mutation_rates.density,
-        g.mutation_rates.alpha,
-        g.mutation_rates.endocrine,
-        g.mutation_rates.developmental_schedule,
-    ] {
-        d.write_f32(value.raw())?;
-    }
+    d.write_seq(&g.sensor_layout.channels, |d, r| {
+        d.write_u8(r.kind.raw());
+        d.write_u16s(&[r.receptor_count, r.target_lobe.raw()]);
+        d.write_u8(r.enabled_at_maturation);
+    });
+    d.write_seq(&g.motor_affordances, |d, r| {
+        d.write_u8(r.kind.raw());
+        d.write_bool(r.enabled);
+        d.write_u16(r.motor_lobe_units);
+        d.write_u8(r.enabled_at_maturation);
+    });
+    let m = &g.mutation_rates;
+    d.write_f32s(&[
+        m.point.raw(),
+        m.structural.raw(),
+        m.lobe_ratio.raw(),
+        m.density.raw(),
+        m.alpha.raw(),
+        m.endocrine.raw(),
+        m.developmental_schedule.raw(),
+    ])?;
     d.write_bool(g.crossover.enabled);
     d.write_u8(g.crossover.max_segments);
     d.write_f32(g.crossover.parent_mix_bias.raw())?;
-    d.write_sequence_len(g.developmental_schedule.milestones.len());
-    for row in &g.developmental_schedule.milestones {
-        d.write_u8(row.stage.raw());
-        d.write_u64(row.begins_at.0);
-        d.write_f32(row.maturation.raw())?;
-        match row.target_brain_class_id {
-            Some(id) => {
-                d.write_some();
-                d.write_u16(id.raw());
-            }
-            None => d.write_none(),
-        }
-    }
-    d.write_sequence_len(g.developmental_schedule.critical_periods.len());
-    for row in &g.developmental_schedule.critical_periods {
-        encode_critical_period(d, row)?;
-    }
+    d.try_write_seq(&g.developmental_schedule.milestones, |d, r| {
+        d.write_u8(r.stage.raw());
+        d.write_u64(r.begins_at.0);
+        d.write_f32(r.maturation.raw())?;
+        d.write_opt_with(r.target_brain_class_id, |d, id| d.write_u16(id.raw()));
+        Ok(())
+    })?;
+    d.try_write_seq(&g.developmental_schedule.critical_periods, encode_critical_period)?;
     d.write_u32(g.developmental_schedule.consolidation_cadence_ticks);
     d.write_f32(g.developmental_schedule.sleep_pressure_maturation_gate.raw())?;
-    d.write_bool(g.inheritance.inherited_deja_vu_enabled);
-    d.write_bool(g.inheritance.species_culture_priors_enabled);
-    d.write_bool(g.inheritance.lamarckian_weights_enabled);
-    d.write_bool(g.inheritance.inherit_lifetime_consolidation);
+    d.write_bools(&[
+        g.inheritance.inherited_deja_vu_enabled,
+        g.inheritance.species_culture_priors_enabled,
+        g.inheritance.lamarckian_weights_enabled,
+        g.inheritance.inherit_lifetime_consolidation,
+    ]);
     Ok(())
 }
 
-fn encode_development(d: &mut CanonicalDigestBuilder, state: &DevelopmentState) -> Result<(), ScaffoldContractError> {
-    d.write_u64(state.genome_id.0);
-    d.write_u64(state.age_ticks.0);
+pub(super) fn encode_development(d: &mut CanonicalDigestBuilder, state: &DevelopmentState) -> ContractResult<()> {
+    d.write_u64s(&[state.genome_id.0, state.age_ticks.0]);
     d.write_f32(state.maturation.raw())?;
-    d.write_sequence_len(state.enabled_lobes.len());
-    for value in &state.enabled_lobes {
-        d.write_u16(value.raw());
-    }
-    d.write_sequence_len(state.active_sensor_channels.len());
-    for value in &state.active_sensor_channels {
-        d.write_u8(value.raw());
-    }
-    d.write_sequence_len(state.active_motor_affordances.len());
-    for value in &state.active_motor_affordances {
-        d.write_u8(value.raw());
-    }
-    d.write_sequence_len(state.open_critical_periods.len());
-    for row in &state.open_critical_periods {
-        encode_critical_period(d, row)?;
-    }
-    d.write_u32(state.sleep_cycle_count);
-    d.write_u32(state.consolidation_cycle_count);
-    match state.last_sleep_tick {
-        Some(tick) => {
-            d.write_some();
-            d.write_u64(tick.0);
-        }
-        None => d.write_none(),
-    }
+    d.write_seq(&state.enabled_lobes, |d, v| d.write_u16(v.raw()));
+    d.write_seq(&state.active_sensor_channels, |d, v| d.write_u8(v.raw()));
+    d.write_seq(&state.active_motor_affordances, |d, v| d.write_u8(v.raw()));
+    d.try_write_seq(&state.open_critical_periods, encode_critical_period)?;
+    d.write_u32s(&[state.sleep_cycle_count, state.consolidation_cycle_count]);
+    d.write_opt_with(state.last_sleep_tick, |d, tick| d.write_u64(tick.0));
     Ok(())
 }
 
 fn encode_projection_key(d: &mut CanonicalDigestBuilder, key: crate::ProjectionKey) {
-    d.write_u16(key.source_lobe.raw());
-    d.write_u16(key.target_lobe.raw());
+    d.write_u16s(&[key.source_lobe.raw(), key.target_lobe.raw()]);
 }
 
-fn encode_critical_period(
-    d: &mut CanonicalDigestBuilder,
-    row: &crate::CriticalPeriod,
-) -> Result<(), ScaffoldContractError> {
+fn encode_critical_period(d: &mut CanonicalDigestBuilder, row: &crate::CriticalPeriod) -> ContractResult<()> {
     d.write_u16(row.lobe.raw());
-    d.write_u64(row.opens_at.0);
-    d.write_u64(row.closes_at.0);
+    d.write_u64s(&[row.opens_at.0, row.closes_at.0]);
     d.write_f32(row.plasticity_bias.raw())
 }

@@ -180,4 +180,3 @@ fn eye_blink_and_expression_lid_step_respect_far_tier_and_sleep() {
         assert_eq!(eye_step(app.world_mut()), floor, "expression {expr:?} floor mismatch");
     }
 }
-

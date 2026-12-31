@@ -3,13 +3,11 @@
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use alife_core::{OrganismId, Tick, Vec3f, WorldEntityId};
-use alife_game_app::bevy_shell::{LiveBrainPresentationFrame, LiveBrainPresentationFrameResource};
+use alife_game_app::bevy_shell::{LiveBrainPresentationFrame, PresentationFrames};
 use alife_game_app::{
-    run_production_voxel_frontend_dry_run, Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelMaterialKind,
-    Fvr03ProductionVoxelSceneResource, Fvr03ProductionVoxelSelectionResource, Fvr03ProductionVoxelTerrainBatch,
-    Fvr04ProductionCreatureFollowResource, Fvr04ProductionCreatureVisualMarker, Fvr05ProductionUxStateResource,
-    Fvr11ProductionTerrainMaterialContract, ProductionCreatureAssemblyRoot, ProductionFrontendProfileId,
-    ProductionVoxelLaunchConfig, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
+    run_production_voxel_frontend_dry_run, CreatureAssemblyRoot, CreatureFollow, CreatureVisualMarker,
+    FrontendProfileId, PlayState, TerrainMaterialContract, VoxelCamera, VoxelLaunchConfig, VoxelMaterialKind,
+    VoxelScene, VoxelSelection, VoxelTerrainBatch, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
 };
 use alife_world::{persistence::PortableSaveFile, FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA};
 use bevy::prelude::{Transform, Vec3, Visibility};
@@ -38,12 +36,10 @@ fn publish_position_fixture(
     let mut frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world)
         .expect("fixture can publish a complete presentation roster");
     frame.authoritative_world_tick = tick;
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+    app.insert_resource(PresentationFrames::from_current_frame(frame));
 }
 
-fn production_launch(
-    profile_id: ProductionFrontendProfileId,
-) -> (CurrentProductionLaunchFixture, ProductionVoxelLaunchConfig) {
+fn production_launch(profile_id: FrontendProfileId) -> (CurrentProductionLaunchFixture, VoxelLaunchConfig) {
     let fixture = CurrentProductionLaunchFixture::new();
     let mut launch = fixture.launch.clone();
     launch.profile_id = profile_id;
@@ -56,7 +52,7 @@ fn production_launch(
 /// CPU preflight of shipping asset bytes. This does not prove scene loading or rendering.
 #[test]
 fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
-    let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
+    let (_fixture, launch) = production_launch(FrontendProfileId::MinimumSettings30x30);
     let summary = run_production_voxel_frontend_dry_run(&launch).unwrap();
     let runtime_save_path = PathBuf::from(&summary.ui_settings.runtime_save_path);
     let source_before = fs::read(&summary.save_path).unwrap();
@@ -69,22 +65,14 @@ fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
             if expected == alife_world::persistence::P34_SAVE_FILE_SCHEMA
                 && actual == "stale-derived-runtime"
     ));
-    #[cfg(feature = "gpu-runtime")]
-    {
-        let result = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch);
-        assert!(matches!(
-            result,
-            Err(alife_game_app::GameAppShellError::Persistence(
-                alife_world::persistence::PersistenceError::Schema { expected, actual }
-            )) if expected == alife_world::persistence::P34_SAVE_FILE_SCHEMA
-                && actual == "stale-derived-runtime"
-        ));
-    }
-    #[cfg(not(feature = "gpu-runtime"))]
-    {
-        let (mut app, _) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-        app.update();
-    }
+    let result = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch);
+    assert!(matches!(
+        result,
+        Err(alife_game_app::GameAppShellError::Persistence(
+            alife_world::persistence::PersistenceError::Schema { expected, actual }
+        )) if expected == alife_world::persistence::P34_SAVE_FILE_SCHEMA
+            && actual == "stale-derived-runtime"
+    ));
     assert_eq!(fs::read(&runtime_save_path).unwrap(), corrupt);
     assert_eq!(fs::read(&summary.save_path).unwrap(), source_before);
     PortableSaveFile::from_json_file(&summary.save_path)
@@ -95,14 +83,11 @@ fn runtime_checkpoint_corruption_is_explicit_and_never_overwritten() {
 
 #[test]
 fn hearthling_renderer_preserves_stable_roots_without_generated_part_hierarchies() {
-    let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinSpecComfort1080p);
+    let (_fixture, launch) = production_launch(FrontendProfileId::MinSpecComfort1080p);
     let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.update();
     let save = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
-    let mut query =
-        app.world_mut()
-            .query::<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Visibility, &Transform)>(
-            );
+    let mut query = app.world_mut().query::<(&CreatureAssemblyRoot, &CreatureVisualMarker, &Visibility, &Transform)>();
     let roots = query.iter(app.world()).collect::<Vec<_>>();
     assert_eq!(roots.len(), 30);
     assert_eq!(roots.iter().map(|(r, _, _, _)| r.stable_id.raw()).collect::<BTreeSet<_>>().len(), 30);
@@ -115,7 +100,7 @@ fn hearthling_renderer_preserves_stable_roots_without_generated_part_hierarchies
         assert_eq!((pose.translation.x, pose.translation.z), (object.position.x, object.position.z));
         assert!(pose.translation.is_finite() && pose.scale.is_finite() && pose.scale.min_element() > 0.0);
     }
-    let scene = app.world().resource::<alife_game_app::Fvr04ProductionCreatureSceneResource>();
+    let scene = app.world().resource::<alife_game_app::CreatureScene>();
     assert_eq!(scene.visual_profile, "approved-hearthling-skinned-v2");
     assert_eq!(scene.creature_root_count, 30);
     assert_eq!(scene.creature_part_entity_count, 0);
@@ -124,15 +109,15 @@ fn hearthling_renderer_preserves_stable_roots_without_generated_part_hierarchies
 }
 
 #[test]
-fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
-    let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
+fn voxel_app_spawns_real_persistent_chunks_by_default() {
+    let (_fixture, launch) = production_launch(FrontendProfileId::MinimumSettings30x30);
     let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.update();
 
-    let scene = app.world().resource::<Fvr03ProductionVoxelSceneResource>().clone();
+    let scene = app.world().resource::<VoxelScene>().clone();
     assert_eq!(scene.schema, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA);
     assert_eq!(scene.snapshot_schema, FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA);
-    assert_eq!(scene.profile_id, ProductionFrontendProfileId::MinimumSettings30x30);
+    assert_eq!(scene.profile_id, FrontendProfileId::MinimumSettings30x30);
     assert_eq!(scene.population, 30);
     assert!(scene.uses_internal_voxel_terrain_mesh);
     assert!(scene.visible_chunk_count > 0);
@@ -143,30 +128,30 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     assert!(scene.estimated_resident_bytes > 0);
 
     for required in [
-        Fvr03ProductionVoxelMaterialKind::SafeGrass,
-        Fvr03ProductionVoxelMaterialKind::Water,
-        Fvr03ProductionVoxelMaterialKind::Resource,
-        Fvr03ProductionVoxelMaterialKind::Hazard,
-        Fvr03ProductionVoxelMaterialKind::Decay,
+        VoxelMaterialKind::SafeGrass,
+        VoxelMaterialKind::Water,
+        VoxelMaterialKind::Resource,
+        VoxelMaterialKind::Hazard,
+        VoxelMaterialKind::Decay,
     ] {
         assert!(scene.material_counts.contains_key(&required), "missing material {required:?}");
     }
 
-    let mut batch_query = app.world_mut().query::<&Fvr03ProductionVoxelTerrainBatch>();
+    let mut batch_query = app.world_mut().query::<&VoxelTerrainBatch>();
     let batches = batch_query.iter(app.world()).copied().collect::<Vec<_>>();
     assert!(!batches.is_empty());
-    assert!(batches.len() <= app.world().resource::<Fvr11ProductionTerrainMaterialContract>().material_count);
+    assert!(batches.len() <= app.world().resource::<TerrainMaterialContract>().material_count);
     assert_eq!(batches.iter().map(|batch| batch.tile_count).sum::<usize>(), scene.tile_mesh_count);
 }
 
 #[test]
-fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() {
-    let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
+fn live_projection_preserves_identity_and_rejects_unregistered_newborns() {
+    let (_fixture, launch) = production_launch(FrontendProfileId::MinimumSettings30x30);
     let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    app.world_mut().resource_mut::<PlayState>().settings.paused = true;
     app.update();
     let initial_roots = {
-        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        let mut roots = app.world_mut().query::<(&CreatureAssemblyRoot, &Transform)>();
         roots.iter(app.world()).map(|(r, t)| (r.stable_id, r.organism_id, t.translation)).collect::<Vec<_>>()
     };
     assert_eq!(initial_roots.len(), 30);
@@ -180,12 +165,10 @@ fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() 
     object.head_yaw = -0.2;
     let expected = production_ground_position(object.position);
     let frame = LiveBrainPresentationFrame::try_new(Vec::new(), Tick::new(8), vec![object.clone().into()]).unwrap();
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+    app.insert_resource(PresentationFrames::from_current_frame(frame));
     app.update();
     let projected = {
-        let mut roots =
-            app.world_mut()
-                .query::<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Transform)>();
+        let mut roots = app.world_mut().query::<(&CreatureAssemblyRoot, &CreatureVisualMarker, &Transform)>();
         let (root, visual, pose) = roots.iter(app.world()).find(|(r, _, _)| r.stable_id == stable_id).unwrap();
         assert_eq!(root.organism_id, organism_id);
         assert_eq!(visual.organism_id, organism_id);
@@ -208,9 +191,9 @@ fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() 
     )
     .unwrap();
     for _ in 0..2 {
-        app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame.clone()));
+        app.insert_resource(PresentationFrames::from_current_frame(frame.clone()));
         app.update();
-        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        let mut roots = app.world_mut().query::<(&CreatureAssemblyRoot, &Transform)>();
         assert_eq!(roots.iter(app.world()).count(), initial_roots.len());
         let roots = roots.iter(app.world()).collect::<Vec<_>>();
         assert_eq!(roots.iter().map(|(r, _)| r.stable_id.raw()).collect::<BTreeSet<_>>().len(), initial_roots.len());
@@ -222,31 +205,30 @@ fn fvr04_live_projection_preserves_identity_and_rejects_unregistered_newborns() 
 }
 
 #[test]
-fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
-    let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
+fn camera_follow_preserves_framing_after_continuous_live_projection() {
+    let (_fixture, launch) = production_launch(FrontendProfileId::MinimumSettings30x30);
     // The settings system refreshes the UX preferences from the player's live settings each frame.
     let mut settings = alife_game_app::PlayerSettings::with_hardware(None, None, None, launch.profile_id);
     settings.display.resolution = launch.resolution;
     settings.accessibility.reduced_motion = true;
     settings.save_atomic(&alife_game_app::default_player_settings_path_for_launch(&launch)).unwrap();
     let (mut app, summary) = alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    app.world_mut().resource_mut::<PlayState>().settings.paused = true;
     app.update();
-    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.preferences.reduced_motion);
-    let stable_id =
-        app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
+    assert!(app.world().resource::<PlayState>().settings.preferences.reduced_motion);
+    let stable_id = app.world().resource::<VoxelSelection>().selected.unwrap().stable_id.unwrap();
     {
-        let mut follow = app.world_mut().resource_mut::<Fvr04ProductionCreatureFollowResource>();
+        let mut follow = app.world_mut().resource_mut::<CreatureFollow>();
         follow.enabled = true;
         follow.target_stable_id = Some(stable_id);
     }
     app.update();
     let camera_pose = |app: &mut bevy::prelude::App| {
-        let mut cameras = app.world_mut().query::<(&Fvr03ProductionVoxelCamera, &Transform)>();
+        let mut cameras = app.world_mut().query::<(&VoxelCamera, &Transform)>();
         *cameras.iter(app.world()).next().unwrap().1
     };
     let root_pose = |app: &mut bevy::prelude::App| {
-        let mut roots = app.world_mut().query::<(&ProductionCreatureAssemblyRoot, &Transform)>();
+        let mut roots = app.world_mut().query::<(&CreatureAssemblyRoot, &Transform)>();
         roots.iter(app.world()).find(|(r, _)| r.stable_id == stable_id).unwrap().1.translation
     };
     let before_camera = camera_pose(&mut app);

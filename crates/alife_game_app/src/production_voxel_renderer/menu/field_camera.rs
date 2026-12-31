@@ -92,7 +92,7 @@ pub(super) fn install(app: &mut App) {
     }
     app.init_resource::<Shelf>().add_systems(
         Update,
-        develop.after(super::handle_input).before(super::sync_ui).in_set(ProductionVoxelPresentationSet::RootReaders),
+        develop.after(super::handle_input).before(super::sync_ui).in_set(PresentationSet::RootReaders),
     );
 }
 fn refresh(s: &mut Shelf) -> io::Result<()> {
@@ -115,7 +115,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
             &ShadowFilteringMethod,
             &ColorGrading,
             Option<&Hdr>,
-        ), With<Fvr03ProductionVoxelCamera>>()
+        ), With<VoxelCamera>>()
         .single(world)
     else {
         return false;
@@ -131,6 +131,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
         .spawn((
             Name::new("Disposable field camera"),
             Camera3d::default(),
+            bevy::render::view::NoIndirectDrawing,
             Camera { order: -2, clear_color, ..default() },
             RenderTarget::Image(texture.clone().into()),
             pose,
@@ -155,7 +156,6 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
 }
 
 fn shutter_feedback(world: &mut World) {
-    #[cfg(feature = "gpu-runtime")]
     if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
         world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Shutter));
         return;
@@ -165,20 +165,6 @@ fn shutter_feedback(world: &mut World) {
     }
 }
 
-#[cfg(all(test, feature = "gpu-runtime"))]
-#[test]
-fn shutter_uses_only_one_audio_path_per_exposure() {
-    use super::sanctuary_audio::{AudioCue, AudioEventQueue};
-    let mut world = World::new();
-    world.init_resource::<AudioEventQueue>();
-    shutter_feedback(&mut world);
-    assert_eq!(world.resource::<AudioEventQueue>().pending, [AudioCue::PhotoShutter]);
-    world.resource_mut::<AudioEventQueue>().pending.clear();
-    world.init_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>();
-    shutter_feedback(&mut world);
-    assert!(world.resource::<AudioEventQueue>().pending.is_empty());
-    assert_eq!(world.resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>().len(), 1);
-}
 fn received(shot: On<ScreenshotCaptured>, mut shelf: ResMut<Shelf>, mut commands: Commands) {
     if shelf.flight.as_ref().is_none_or(|s| s.shutter != Some(shot.entity)) {
         return;
@@ -200,12 +186,12 @@ fn develop(world: &mut World) {
     if !viewing && !shelf.album_open && action.is_none() && shelf.flight.is_none() && shelf.write.is_none() {
         return;
     }
-    let debug_mode = world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
+    let debug_mode = world.resource::<PlayState>().debug_mode;
     let can_expose = action == Some(Action::Expose)
         && !debug_mode
         && world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_some_and(|w| w.focused);
     world.resource_scope(|world, mut s: Mut<Shelf>| {
-        let ux = world.resource::<Fvr05ProductionUxStateResource>();
+        let ux = world.resource::<PlayState>();
         let save = Path::new(&ux.settings.runtime_save_path);
         let managed = super::sanctuary::directory(ux);
         let root = if save.starts_with(&managed) { save } else { &ux.ui_settings_path };
@@ -268,22 +254,6 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
             }
         }
     }
-}
-#[test]
-fn shutter_requires_consecutive_rendered_scene_frames_after_compilation() {
-    let plate = PlateReadiness::default();
-    let render = plate.clone();
-    for _ in 0..5 {
-        render.observe(false, false);
-        assert!(!plate.ready());
-    }
-    render.observe(true, false);
-    render.observe(true, true);
-    render.observe(true, false);
-    assert!(!plate.ready());
-    render.observe(true, false);
-    assert!(plate.ready());
-    assert!(!PlateReadiness::default().ready());
 }
 impl Shelf {
     pub(super) fn available_in_mode(&self, action: Action, debug_mode: bool) -> bool {

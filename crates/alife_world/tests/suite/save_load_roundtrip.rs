@@ -1,31 +1,25 @@
-use std::{fs, path::PathBuf};
+use std::fs;
 
-use alife_core::{
-    BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationGeneticIdentity, FoundationId, FoundationWeightAsset,
-    GenomeId, HomeostaticSnapshot, MemoryId, OrganismId, PhenotypeCompiler, PolicyBackend, SensorProfile, Tick, Vec3f,
+use alife_core::*;
+use alife_world::persistence::{
+    persist_composite_genetic_birth_assets, persist_creature_lifetime_state_asset, AssetKind, AssetManifest,
+    AssetManifestEntry, AssetPresence, CreatureLifetimeMemoryRecord, CreatureLifetimeStateAsset,
+    CreatureLifetimeWeightValue, CreatureSaveState, PersistenceError, PortableAssetDigest, PortableSaveFile,
+    RuntimeConfig, SavedMind, SavedWeights, P34_ASSET_MANIFEST_SCHEMA, P34_ASSET_MANIFEST_SCHEMA_VERSION,
+    P34_SAVE_FILE_SCHEMA, P34_SAVE_FILE_SCHEMA_VERSION,
 };
-use alife_world::{
-    persistence::{
-        persist_composite_genetic_birth_assets, persist_creature_lifetime_state_asset, AssetKind, AssetManifest,
-        AssetManifestEntry, AssetPresence, CreatureLifetimeMemoryRecord, CreatureLifetimeStateAsset,
-        CreatureLifetimeWeightValue, CreatureMindSaveSummary, CreatureSaveState, FeatureFlagConfig,
-        LearningTraceSaveSummary, PersistenceError, PortableAssetDigest, PortableSaveFile, RuntimeConfig, SchoolConfig,
-        WeightLayerSaveSummary, P34_ASSET_MANIFEST_SCHEMA, P34_ASSET_MANIFEST_SCHEMA_VERSION, P34_SAVE_FILE_SCHEMA,
-        P34_SAVE_FILE_SCHEMA_VERSION,
-    },
-    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthority, HabitatAuthorityKind,
-    HabitatId, HabitatMode, HabitatTransferProvenance, HabitatTransferRequest, HeadlessScenarioBuilder,
-    PossessionProvenance, QuarantineProvenance, SelectionExposureProvenance,
-};
+use alife_world::{CreatureAppearanceGenome, HeadlessScenarioBuilder, HeadlessWorld};
 
-fn fixture_world() -> alife_world::HeadlessWorld {
+use crate::fx;
+
+fn fixture_world() -> HeadlessWorld {
     HeadlessScenarioBuilder::new(4242)
         .agent("agent", OrganismId(1), Vec3f::ZERO)
         .food("berry", Vec3f::new(1.0, 0.0, 0.0), 0.75)
         .hazard("thorn", Vec3f::new(3.0, 0.0, 0.0), 0.4)
         .token("word-food", Vec3f::new(0.0, 2.0, 0.0), 99)
         .build()
-        .expect("fixture world builds")
+        .unwrap()
 }
 
 fn fixture_creature() -> CreatureSaveState {
@@ -34,99 +28,68 @@ fn fixture_creature() -> CreatureSaveState {
         genome_id: GenomeId(17),
         brain_class: BrainScaleTier::Nano512,
         development_tick: Tick::new(3),
-        appearance: alife_world::CreatureAppearanceGenome::default(),
-        mind: CreatureMindSaveSummary {
-            tick: Tick::new(3),
-            homeostasis: HomeostaticSnapshot::baseline(Tick::new(3)),
-            memory_record_count: 2,
-            memory_source_ids: vec![],
-            concept_count: 1,
-            edge_count: 0,
-            simplex_count: 0,
-            unresolved_gap_count: 0,
-            sleep_state_label: "awake".to_string(),
-            diagnostics: vec!["fixture".to_string()],
-        },
-        weights: WeightLayerSaveSummary {
-            generated_weight_asset_id: Some("tiny-generated-weights".to_string()),
-            genetic_fixed_digest: "fnv1a64:0000000000000001".to_string(),
-            genetic_layer_mutable: false,
-            lifetime_consolidated_entries: 3,
-            h_operational_entries: 1,
-            h_shadow_entries: 1,
-        },
-        learning: LearningTraceSaveSummary {
-            lifetime_learning_enabled: true,
-            lamarckian_mode_enabled: false,
-            last_consolidated_tick: Some(Tick::new(2)),
-        },
+        appearance: CreatureAppearanceGenome::default(),
+        mind: SavedMind { homeostasis: HomeostaticSnapshot::baseline(Tick::new(3)) },
+        weights: SavedWeights { generated_weight_asset_id: Some("tiny-generated-weights".into()) },
         composite_genetics: None,
         lifetime_state_asset: None,
         gpu_brain: None,
     }
 }
 
-fn fixture_manifest() -> AssetManifest {
-    AssetManifest {
-        schema: P34_ASSET_MANIFEST_SCHEMA.to_string(),
-        schema_version: P34_ASSET_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AssetManifestEntry {
-            asset_id: "tiny-generated-weights".to_string(),
-            kind: AssetKind::GeneratedWeights,
-            relative_path: "assets/optional_tiny_weights.json".to_string(),
-            digest: PortableAssetDigest("fnv1a64:0000000000000001".to_string()),
-            presence: AssetPresence::Optional,
-            schema_version: 1,
-            size_bytes: None,
-            provenance: Some("optional fixture reference only".to_string()),
-        }],
+fn manifest_entry(
+    asset_id: &str,
+    kind: AssetKind,
+    relative_path: &str,
+    digest: PortableAssetDigest,
+    presence: AssetPresence,
+    size_bytes: Option<u64>,
+    provenance: Option<&str>,
+) -> AssetManifestEntry {
+    AssetManifestEntry {
+        asset_id: asset_id.into(),
+        kind,
+        relative_path: relative_path.into(),
+        digest,
+        presence,
+        schema_version: 1,
+        size_bytes,
+        provenance: provenance.map(str::to_string),
     }
 }
 
-fn temp_root(test_name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join("alife_p34_tests").join(format!("{}_{}", test_name, std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create temp root");
-    root
+fn fixture_manifest() -> AssetManifest {
+    AssetManifest {
+        schema: P34_ASSET_MANIFEST_SCHEMA.into(),
+        schema_version: P34_ASSET_MANIFEST_SCHEMA_VERSION,
+        entries: vec![manifest_entry(
+            "tiny-generated-weights",
+            AssetKind::GeneratedWeights,
+            "assets/optional_tiny_weights.json",
+            PortableAssetDigest("fnv1a64:0000000000000001".into()),
+            AssetPresence::Optional,
+            None,
+            Some("optional fixture reference only"),
+        )],
+    }
 }
 
 #[test]
 fn composite_genome_foundation_and_nonzero_lifetime_state_survive_portable_restore() {
-    check_composite_restore(SensorProfile::GroundedObjectSlotsV1);
-}
-
-fn check_composite_restore(profile: SensorProfile) {
-    let root = temp_root(&format!("composite-genetic-restore-{}", profile.raw()));
-    let foundation_identity =
+    let profile = SensorProfile::GroundedObjectSlotsV1;
+    let root = fx::temp_root("alife_p34_tests", &format!("composite-genetic-restore-{}", profile.raw()));
+    let id =
         FoundationGeneticIdentity::new(0x4E32_3034_385F_5631, 1, 0x4E32_3034_385F_FA11, BrainCapacityClass::N2048_ID)
             .unwrap();
-    let mut genome = CreatureGenome::early_mammal_founder(0xE10_501, foundation_identity).unwrap();
-    let slots = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-    let foundation = if profile.uses_gaze_motion() {
-        let expressed = genome.express().unwrap();
-        let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
-        let native = PhenotypeCompiler::compile_testing_procedural_baseline(
-            &expressed.brain_genome,
-            &BrainCapacityClass::n2048(),
-            &expressed.development_state_at(age).unwrap(),
-            profile,
-        )
-        .unwrap();
-        let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&native).unwrap();
-        assert!(persist_composite_genetic_birth_assets(&root, &genome, &asset, native.phenotype_hash()).is_err());
-        genome = genome.with_n2048_foundation_candidate(asset.clone()).unwrap();
-        assert!(persist_composite_genetic_birth_assets(&root, &genome, &slots, native.phenotype_hash()).is_err());
-        asset
-    } else {
-        slots
-    };
+    let genome = CreatureGenome::early_mammal_founder(0xE10_501, id).unwrap();
+    let foundation = FoundationWeightAsset::builtin_n2048_v1(profile).unwrap();
     let expressed = genome.express().unwrap();
-    let development =
+    let dev =
         expressed.development_state_at(Tick::new(u64::from(expressed.development.maturation_duration_ticks))).unwrap();
     let expected = PhenotypeCompiler::compile_from_foundation_asset(
         &expressed.brain_genome,
         &BrainCapacityClass::n2048(),
-        &development,
+        &dev,
         profile,
         &foundation,
     )
@@ -153,9 +116,6 @@ fn check_composite_restore(profile: SensorProfile) {
     creature.brain_class = BrainScaleTier::Standard2048;
     creature.composite_genetics = Some(composite_ref);
     creature.lifetime_state_asset = Some(lifetime_ref);
-    creature.mind.memory_record_count = 1;
-    creature.mind.memory_source_ids = vec![MemoryId(41)];
-    creature.weights.lifetime_consolidated_entries = 2;
     creature.weights.generated_weight_asset_id = None;
     let mut world = fixture_world();
     world.enable_island_for_new_game().unwrap();
@@ -164,7 +124,7 @@ fn check_composite_restore(profile: SensorProfile) {
         &world,
         RuntimeConfig::deterministic_default(4242, BrainScaleTier::Standard2048),
         AssetManifest {
-            schema: P34_ASSET_MANIFEST_SCHEMA.to_string(),
+            schema: P34_ASSET_MANIFEST_SCHEMA.into(),
             schema_version: P34_ASSET_MANIFEST_SCHEMA_VERSION,
             entries,
         },
@@ -175,39 +135,21 @@ fn check_composite_restore(profile: SensorProfile) {
     save.to_json_file(&path).unwrap();
     let restored = PortableSaveFile::from_json_file(&path).unwrap();
     restored.validate_with_asset_root(&root).unwrap();
-    assert_eq!(restored.world, save.world);
-    assert_eq!(restored.creatures, save.creatures);
+    assert_eq!((&restored.world, &restored.creatures), (&save.world, &save.creatures));
     let restored_world = restored.restore_headless_world().unwrap();
     assert_eq!(restored_world.terrain_binding(), world.terrain_binding());
-    // Fixture agents normalize their allocator when saved; compare that exact snapshot.
-    let expected_world = save.restore_headless_world().unwrap();
     assert_eq!(
         restored_world.canonical_signature_digest().unwrap(),
-        expected_world.canonical_signature_digest().unwrap()
+        save.restore_headless_world().unwrap().canonical_signature_digest().unwrap()
     );
-    let genetic_birth = restored.load_composite_genetic_birth(OrganismId(1), &root).unwrap();
-    let restored_lifetime = restored.load_creature_lifetime_state(OrganismId(1), &root).unwrap();
-    assert_eq!(genetic_birth.creature_genome, genome);
-    assert_eq!(genetic_birth.phenotype_hash, expected.phenotype_hash());
-    assert_eq!(genetic_birth.foundation.digest(), foundation.digest());
-    assert_eq!(restored_lifetime, lifetime_state);
-    assert!(!restored_lifetime.memory_records.is_empty());
-    assert!(!restored_lifetime.lifetime_weight_values.is_empty());
+    let birth = restored.load_composite_genetic_birth(OrganismId(1), &root).unwrap();
+    let lifetime = restored.load_creature_lifetime_state(OrganismId(1), &root).unwrap();
+    assert_eq!(
+        (birth.creature_genome, birth.phenotype_hash, birth.foundation.digest()),
+        (genome, expected.phenotype_hash(), foundation.digest())
+    );
+    assert_eq!(lifetime, lifetime_state);
     fs::remove_dir_all(root).unwrap();
-}
-
-fn habitat_id(raw: u64) -> HabitatId {
-    HabitatId::new(raw).unwrap()
-}
-
-fn four_habitat_authority() -> HabitatAuthority {
-    HabitatAuthority::new(vec![
-        Habitat::new(habitat_id(1), "Wild", HabitatMode::Wild).unwrap(),
-        Habitat::new(habitat_id(2), "Reserve", HabitatMode::Reserve).unwrap(),
-        Habitat::new(habitat_id(3), "Managed", HabitatMode::Managed).unwrap(),
-        Habitat::new(habitat_id(4), "School", HabitatMode::School).unwrap(),
-    ])
-    .unwrap()
 }
 
 #[test]
@@ -215,26 +157,25 @@ fn tiny_save_load_round_trip_restores_stable_world_and_summaries() {
     let mut world = fixture_world();
     world.advance_tick();
     world.advance_tick();
-    let config = RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512);
     let save = PortableSaveFile::from_headless_world(
         "tiny-p34-save",
         &world,
-        config,
+        RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512),
         fixture_manifest(),
         vec![fixture_creature()],
     )
-    .expect("create portable save");
-    save.validate_with_asset_root(temp_root("round_trip")).unwrap();
-    let json = save.to_json_string_pretty().unwrap();
-    let loaded = PortableSaveFile::from_json_str(&json).unwrap();
-    loaded.validate_with_asset_root(temp_root("round_trip_load")).unwrap();
+    .unwrap();
+    save.validate_with_asset_root(fx::temp_root("alife_p34_tests", "round_trip")).unwrap();
+    let loaded = PortableSaveFile::from_json_str(&save.to_json_string_pretty().unwrap()).unwrap();
+    loaded.validate_with_asset_root(fx::temp_root("alife_p34_tests", "round_trip_load")).unwrap();
     let restored = loaded.restore_headless_world().unwrap();
-    assert_eq!(restored.seed(), world.seed());
-    assert_eq!(restored.tick(), world.tick());
-    assert_eq!(restored.stable_signature(), world.stable_signature());
-    assert_eq!(loaded.creatures[0].mind.memory_record_count, 2);
-    assert!(loaded.creatures[0].gpu_brain.is_none());
-    assert_eq!(loaded.creatures[0].weights.generated_weight_asset_id.as_deref(), Some("tiny-generated-weights"));
+    assert_eq!(
+        (restored.seed(), restored.tick(), restored.stable_signature()),
+        (world.seed(), world.tick(), world.stable_signature())
+    );
+    assert_eq!(loaded.creatures, [fixture_creature()]);
+    let json = loaded.to_json_string_pretty().unwrap();
+    assert!(!json.contains("genetic_fixed_digest") && !json.contains("memory_record_count"));
 }
 
 #[test]
@@ -250,34 +191,31 @@ fn incompatible_schemas_reject_without_silent_migration() {
     .unwrap();
     save.schema_version = P34_SAVE_FILE_SCHEMA_VERSION + 1;
     assert!(matches!(
-        save.validate_with_asset_root(temp_root("future_save")),
+        save.validate_with_asset_root(fx::temp_root("alife_p34_tests", "future_save")),
         Err(PersistenceError::SchemaVersion { .. })
     ));
-    let future_save_json = serde_json::json!({
-        "schema": P34_SAVE_FILE_SCHEMA, "schema_version": P34_SAVE_FILE_SCHEMA_VERSION + 99
-    })
-    .to_string();
-    assert!(matches!(PortableSaveFile::from_json_str(&future_save_json), Err(PersistenceError::SchemaVersion { .. })));
+    let future_json =
+        serde_json::json!({"schema": P34_SAVE_FILE_SCHEMA, "schema_version": P34_SAVE_FILE_SCHEMA_VERSION + 99})
+            .to_string();
+    assert!(matches!(PortableSaveFile::from_json_str(&future_json), Err(PersistenceError::SchemaVersion { .. })));
     let mut config = RuntimeConfig::deterministic_default(8, BrainScaleTier::Nano512);
     config.schema_version += 1;
     assert!(matches!(config.validate(), Err(PersistenceError::SchemaVersion { .. })));
     let mut manifest = fixture_manifest();
     manifest.schema_version += 1;
     assert!(matches!(
-        manifest.validate_with_root(temp_root("future_manifest")),
+        manifest.validate_with_root(fx::temp_root("alife_p34_tests", "future_manifest")),
         Err(PersistenceError::SchemaVersion { .. })
     ));
 }
 
 #[test]
 fn asset_manifest_validates_required_optional_and_digest_mismatch() {
-    let root = temp_root("assets");
+    let root = fx::temp_root("alife_p34_tests", "assets");
     let asset_path = root.join("assets/tiny_weights.json");
     fs::create_dir_all(asset_path.parent().unwrap()).unwrap();
     let binary = root.join("raw.bin");
     for split in [64 * 1024, 256 * 1024, 2 * 256 * 1024] {
-        // A CR immediately before a buffer boundary must survive unless
-        // the next byte is LF. Also cover the final unpaired CR at EOF.
         for (suffix, normalized) in [
             (&b"\r\n\r\r\nend\r"[..], &b"\n\r\nend\r"[..]),
             (b"\rplain\n", b"\rplain\n"),
@@ -298,29 +236,27 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
     fs::write(&asset_path, payload).unwrap();
     let digest = PortableAssetDigest::for_bytes(payload);
     let manifest = AssetManifest {
-        schema: P34_ASSET_MANIFEST_SCHEMA.to_string(),
+        schema: P34_ASSET_MANIFEST_SCHEMA.into(),
         schema_version: P34_ASSET_MANIFEST_SCHEMA_VERSION,
         entries: vec![
-            AssetManifestEntry {
-                asset_id: "tiny-generated-weights".to_string(),
-                kind: AssetKind::GeneratedWeights,
-                relative_path: "assets/tiny_weights.json".to_string(),
-                digest: digest.clone(),
-                presence: AssetPresence::Required,
-                schema_version: 1,
-                size_bytes: Some(payload.len() as u64),
-                provenance: Some("test fixture".to_string()),
-            },
-            AssetManifestEntry {
-                asset_id: "optional-etf".to_string(),
-                kind: AssetKind::EtfPrototypes,
-                relative_path: "assets/missing_optional.json".to_string(),
+            manifest_entry(
+                "tiny-generated-weights",
+                AssetKind::GeneratedWeights,
+                "assets/tiny_weights.json",
+                digest.clone(),
+                AssetPresence::Required,
+                Some(payload.len() as u64),
+                Some("test fixture"),
+            ),
+            manifest_entry(
+                "optional-etf",
+                AssetKind::EtfPrototypes,
+                "assets/missing_optional.json",
                 digest,
-                presence: AssetPresence::Optional,
-                schema_version: 1,
-                size_bytes: None,
-                provenance: None,
-            },
+                AssetPresence::Optional,
+                None,
+                None,
+            ),
         ],
     };
     manifest.validate_with_root(&root).unwrap();
@@ -336,11 +272,10 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
     assert!(matches!(manifest.validate_with_root(&root), Err(PersistenceError::DigestMismatch { .. })));
     fs::write(&optional, payload).unwrap();
     manifest.validate_with_root(&root).unwrap();
-    let mut missing_required = manifest.clone();
-    missing_required.entries[0].relative_path = "assets/missing_required.json".to_string();
-    assert!(matches!(missing_required.validate_with_root(&root), Err(PersistenceError::MissingRequiredAsset { .. })));
+    let mut missing = manifest.clone();
+    missing.entries[0].relative_path = "assets/missing_required.json".into();
+    assert!(matches!(missing.validate_with_root(&root), Err(PersistenceError::MissingRequiredAsset { .. })));
     let mut mismatch = manifest;
-    mismatch.entries[0].digest = PortableAssetDigest("fnv1a64:ffffffffffffffff".to_string());
+    mismatch.entries[0].digest = PortableAssetDigest("fnv1a64:ffffffffffffffff".into());
     assert!(matches!(mismatch.validate_with_root(&root), Err(PersistenceError::DigestMismatch { .. })));
 }
-

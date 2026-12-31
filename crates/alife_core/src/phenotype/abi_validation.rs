@@ -1,6 +1,6 @@
 //! Validation helpers for frozen route and decoder ABI partitions.
 
-use crate::{Blake3Digest, BrainCapacityClass, ScaffoldContractError};
+use crate::{Blake3Digest, BrainCapacityClass, ContractError::PhenotypeCompile};
 
 use super::{
     BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate,
@@ -14,7 +14,7 @@ pub(super) enum ProjectionKind {
     CognitiveDecoder,
 }
 
-pub(super) fn classify_projection(synapses: &[CompiledSynapse]) -> Result<ProjectionKind, ScaffoldContractError> {
+pub(super) fn classify_projection(synapses: &[CompiledSynapse]) -> crate::ContractResult<ProjectionKind> {
     let mut kind = None;
     for synapse in synapses {
         let current = match synapse.kind() {
@@ -30,14 +30,12 @@ pub(super) fn classify_projection(synapses: &[CompiledSynapse]) -> Result<Projec
             CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == DecoderHeadKind::MemoryContext => {
                 ProjectionKind::MemoryDecoder
             }
-            _ => return Err(ScaffoldContractError::PhenotypeCompile),
+            _ => return Err(PhenotypeCompile),
         };
-        if kind.is_some_and(|prior| prior != current) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(kind.is_some_and(|prior| prior != current), PhenotypeCompile);
         kind = Some(current);
     }
-    kind.ok_or(ScaffoldContractError::PhenotypeCompile)
+    kind.ok_or(PhenotypeCompile)
 }
 
 pub(super) fn validate_decoder_synapse(
@@ -45,96 +43,80 @@ pub(super) fn validate_decoder_synapse(
     projection_kind: ProjectionKind,
     synapse: &CompiledSynapse,
     coordinate: DecoderSynapseCoordinate,
-) -> Result<(), ScaffoldContractError> {
+) -> crate::ContractResult<()> {
     match coordinate.head() {
         DecoderHeadKind::ActionCandidate => {
             let decoder = phenotype.candidate_decoder();
-            let motor_neuron = decoder
-                .motor_start()
-                .checked_add(u32::from(coordinate.motor_index()))
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if projection_kind != ProjectionKind::ActionAndSpeechDecoder
-                || coordinate.input_lane() >= decoder.flattened_input_lane_count()
-                || coordinate.motor_index() >= decoder.motor_width()
-                || synapse.source() != motor_neuron
-                || synapse.target() != motor_neuron
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            let motor_neuron =
+                decoder.motor_start().checked_add(u32::from(coordinate.motor_index())).ok_or(PhenotypeCompile)?;
+            bail_if!(
+                projection_kind != ProjectionKind::ActionAndSpeechDecoder
+                    || coordinate.input_lane() >= decoder.flattened_input_lane_count()
+                    || coordinate.motor_index() >= decoder.motor_width()
+                    || synapse.source() != motor_neuron
+                    || synapse.target() != motor_neuron,
+                PhenotypeCompile
+            );
         }
         DecoderHeadKind::SpeechPayload => {
-            let plan = phenotype.speech_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let plan = phenotype.speech_decoder().ok_or(PhenotypeCompile)?;
             let motor_start = phenotype.candidate_decoder().motor_start();
-            if projection_kind != ProjectionKind::ActionAndSpeechDecoder
-                || plan.head() != DecoderHeadKind::SpeechPayload
-                || coordinate.family() != crate::CandidateActionFamily::Other
-                || coordinate.input_lane() >= plan.input_width()
-                || coordinate.motor_index() >= plan.output_width()
-                || synapse.source()
-                    != motor_start
-                        + crate::SpeechDecoderLayoutV1::MOTOR_SOURCE_OFFSET
-                        + u32::from(coordinate.input_lane())
-                || synapse.target()
-                    != motor_start
-                        + crate::SpeechDecoderLayoutV1::MOTOR_TARGET_OFFSET
-                        + u32::from(coordinate.motor_index())
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            bail_if!(
+                projection_kind != ProjectionKind::ActionAndSpeechDecoder
+                    || plan.head() != DecoderHeadKind::SpeechPayload
+                    || coordinate.family() != crate::CandidateActionFamily::Other
+                    || coordinate.input_lane() >= plan.input_width()
+                    || coordinate.motor_index() >= plan.output_width()
+                    || synapse.source()
+                        != motor_start
+                            + crate::SpeechDecoderLayoutV1::MOTOR_SOURCE_OFFSET
+                            + u32::from(coordinate.input_lane())
+                    || synapse.target()
+                        != motor_start
+                            + crate::SpeechDecoderLayoutV1::MOTOR_TARGET_OFFSET
+                            + u32::from(coordinate.motor_index()),
+                PhenotypeCompile
+            );
         }
         DecoderHeadKind::MemoryContext => {
-            let plan = phenotype.memory_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let episodic = phenotype
-                .lobe_layout()
-                .region(crate::LobeKind::MemoryInterface)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let core = phenotype
-                .lobe_layout()
-                .region(crate::LobeKind::TemporalPredictive)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let channel =
-                phenotype.candidate_decoder().memory_channel().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let source_end = episodic.start.checked_add(episodic.len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let target_end = core.start.checked_add(core.len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if projection_kind != ProjectionKind::MemoryDecoder
-                || plan.head() != DecoderHeadKind::MemoryContext
-                || u32::from(coordinate.input_lane()) < channel.target_latent_lane_start()
-                || u32::from(coordinate.input_lane()) >= channel.decoder_input_stride()
-                || coordinate.motor_index() >= plan.output_width()
-                || coordinate.family().raw()
-                    != u8::try_from(coordinate.motor_index() % 8)
-                        .map_err(|_| ScaffoldContractError::PhenotypeCompile)?
-                || synapse.source() < episodic.start
-                || synapse.source() >= source_end
-                || synapse.target() != core.start + u32::from(coordinate.motor_index())
-                || synapse.target() >= target_end
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            let plan = phenotype.memory_decoder().ok_or(PhenotypeCompile)?;
+            let episodic = phenotype.lobe_layout().region(crate::LobeKind::MemoryInterface).ok_or(PhenotypeCompile)?;
+            let core = phenotype.lobe_layout().region(crate::LobeKind::TemporalPredictive).ok_or(PhenotypeCompile)?;
+            let channel = phenotype.candidate_decoder().memory_channel().ok_or(PhenotypeCompile)?;
+            let source_end = episodic.start.checked_add(episodic.len).ok_or(PhenotypeCompile)?;
+            let target_end = core.start.checked_add(core.len).ok_or(PhenotypeCompile)?;
+            bail_if!(
+                projection_kind != ProjectionKind::MemoryDecoder
+                    || plan.head() != DecoderHeadKind::MemoryContext
+                    || u32::from(coordinate.input_lane()) < channel.target_latent_lane_start()
+                    || u32::from(coordinate.input_lane()) >= channel.decoder_input_stride()
+                    || coordinate.motor_index() >= plan.output_width()
+                    || coordinate.family().raw()
+                        != u8::try_from(coordinate.motor_index() % 8).map_err(|_| PhenotypeCompile)?
+                    || synapse.source() < episodic.start
+                    || synapse.source() >= source_end
+                    || synapse.target() != core.start + u32::from(coordinate.motor_index())
+                    || synapse.target() >= target_end,
+                PhenotypeCompile
+            );
         }
         DecoderHeadKind::CognitiveContext => {
-            let plan = phenotype.cognitive_decoder().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let episodic = phenotype
-                .lobe_layout()
-                .region(crate::LobeKind::MemoryInterface)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let core = phenotype
-                .lobe_layout()
-                .region(crate::LobeKind::TemporalPredictive)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if projection_kind != ProjectionKind::CognitiveDecoder
-                || plan.head() != DecoderHeadKind::CognitiveContext
-                || coordinate.input_lane() < crate::COGNITIVE_CHANNEL_LANE_START
-                || coordinate.input_lane() >= crate::COGNITIVE_CHANNEL_LANE_END
-                || coordinate.family().raw() >= crate::COGNITIVE_CHANNEL_FAMILY_COUNT
-                || coordinate.motor_index() >= plan.output_width()
-                || coordinate.motor_index() != u16::from(coordinate.family().raw())
-                || synapse.source() < episodic.start
-                || synapse.source() >= episodic.start + episodic.len
-                || synapse.target() != core.start + u32::from(coordinate.family().raw())
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            let plan = phenotype.cognitive_decoder().ok_or(PhenotypeCompile)?;
+            let episodic = phenotype.lobe_layout().region(crate::LobeKind::MemoryInterface).ok_or(PhenotypeCompile)?;
+            let core = phenotype.lobe_layout().region(crate::LobeKind::TemporalPredictive).ok_or(PhenotypeCompile)?;
+            bail_if!(
+                projection_kind != ProjectionKind::CognitiveDecoder
+                    || plan.head() != DecoderHeadKind::CognitiveContext
+                    || coordinate.input_lane() < crate::COGNITIVE_CHANNEL_LANE_START
+                    || coordinate.input_lane() >= crate::COGNITIVE_CHANNEL_LANE_END
+                    || coordinate.family().raw() >= crate::COGNITIVE_CHANNEL_FAMILY_COUNT
+                    || coordinate.motor_index() >= plan.output_width()
+                    || coordinate.motor_index() != u16::from(coordinate.family().raw())
+                    || synapse.source() < episodic.start
+                    || synapse.source() >= episodic.start + episodic.len
+                    || synapse.target() != core.start + u32::from(coordinate.family().raw()),
+                PhenotypeCompile
+            );
         }
     }
     Ok(())
@@ -175,34 +157,14 @@ pub(super) fn compute_abi_digests(
 }
 
 pub(super) fn canonical_recurrent_projection(projection: &CompiledProjection) -> bool {
-    use crate::{ActiveTilePolicy, BiologicalPriority, LobeKind, ProjectionType, UpdateCadence};
-    if let Some(spec) = crate::N2048FoundationLayoutV1::route_specs()
-        .iter()
-        .copied()
-        .find(|spec| spec.source_lobe() == projection.source_lobe() && spec.target_lobe() == projection.target_lobe())
-    {
-        return projection.projection_type() == spec.projection_type()
-            && projection.update_cadence() == spec.update_cadence()
-            && projection.active_tile_policy() == spec.active_tile_policy()
-            && projection.priority() == spec.priority();
-    }
-    let expected = match (projection.source_lobe(), projection.target_lobe()) {
-        (LobeKind::PerceptualIntegration, LobeKind::TemporalPredictive) => {
-            (ProjectionType::FeedForward, UpdateCadence::Hot60Hz)
-        }
-        (LobeKind::TemporalPredictive, LobeKind::ActionPlanning) => {
-            (ProjectionType::MotorProposal, UpdateCadence::Hot60Hz)
-        }
-        (LobeKind::InteroceptiveMotivational, LobeKind::FlexibleReserve) => {
-            (ProjectionType::Homeostatic, UpdateCadence::Hot10To30Hz)
-        }
-        (LobeKind::ActionPlanning, LobeKind::ActionPlanning) => {
-            (ProjectionType::LateralInhibition, UpdateCadence::Hot60Hz)
-        }
-        _ => return false,
-    };
-    projection.projection_type() == expected.0
-        && projection.update_cadence() == expected.1
-        && projection.active_tile_policy() == ActiveTilePolicy::EssentialReservation
-        && projection.priority() == BiologicalPriority::Essential
+    super::topology_compile::canonical_route(crate::ProjectionKey::new(
+        projection.source_lobe(),
+        projection.target_lobe(),
+    ))
+    .is_some_and(|route| {
+        projection.projection_type() == route.projection_type
+            && projection.update_cadence() == route.update_cadence
+            && projection.active_tile_policy() == route.active_tile_policy
+            && projection.priority() == route.priority
+    })
 }

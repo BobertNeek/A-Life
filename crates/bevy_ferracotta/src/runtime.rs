@@ -16,8 +16,6 @@ mod shells;
 mod skin;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "editor"))]
-pub(crate) use tests::app as runtime_test_app;
 
 use bevy::{gltf::GltfAssetLabel, light::NotShadowCaster, mesh::MeshTag, prelude::*};
 use ferracotta_core::{
@@ -110,7 +108,6 @@ impl CreatureBlueprintComponent {
     pub fn new(blueprint: CreatureBlueprint) -> Self {
         Self { blueprint, dirty: true }
     }
-
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -262,11 +259,7 @@ fn eye_step(driver: &CreatureAnimationDriver, tier: RenderTier, imported: bool, 
             (10. * amount).round() as u8
         }
     } else if imported {
-        if driver.activity == AnimationActivity::Sleeping {
-            10
-        } else {
-            0
-        }
+        10 * u8::from(driver.activity == AnimationActivity::Sleeping)
     } else if tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
         0
     } else {

@@ -64,15 +64,12 @@ impl MaterialExtension for CreatureFurShellExtension {
     fn vertex_shader() -> ShaderRef {
         FUR_SHELL_SHADER_HANDLE.into()
     }
-
     fn fragment_shader() -> ShaderRef {
         FUR_SHELL_SHADER_HANDLE.into()
     }
-
     fn enable_prepass() -> bool {
         false
     }
-
     fn enable_shadows() -> bool {
         false
     }
@@ -116,39 +113,21 @@ fn init_texture_library(
         detail_maps.insert(surface, images.add(img));
     }
 
-    let mut atlas = Image::new(
-        Extent3d { width: 192, height: 192, depth_or_array_layers: SurfaceTexture::ALL.len() as u32 },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    atlas.sampler = repeat_linear_sampler();
-    let atlas = images.add(atlas);
+    let atlas = images.add(repeat_rgba_image(192, SurfaceTexture::ALL.len() as u32, pixels));
     let fur_strand_map = images.add(generate_strand_height_image(256, false));
     let feather_strand_map = images.add(generate_strand_height_image(256, true));
-
-    let eye_gloss_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.45,
-        metallic: 0.0,
-        reflectance: 0.27,
-        ..default()
-    });
-    let keratin_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.34,
-        metallic: 0.05,
-        reflectance: 0.55,
-        ..default()
-    });
-    let wet_nose_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.28,
-        metallic: 0.02,
-        reflectance: 0.62,
-        ..default()
-    });
+    let mut mat = |rough, metallic, reflectance| {
+        std_materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: rough,
+            metallic,
+            reflectance,
+            ..default()
+        })
+    };
+    let eye_gloss_material = mat(0.45, 0.0, 0.27);
+    let keratin_material = mat(0.34, 0.05, 0.55);
+    let wet_nose_material = mat(0.28, 0.02, 0.62);
     let slime_gloss_material = std_materials.add(StandardMaterial {
         base_color: Color::WHITE,
         alpha_mode: AlphaMode::Opaque,
@@ -294,8 +273,15 @@ pub fn create_fur_shell_material(
     }))
 }
 
-fn repeat_linear_sampler() -> ImageSampler {
-    ImageSampler::Descriptor(ImageSamplerDescriptor {
+fn repeat_rgba_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
+    let mut image = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: layers },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
         address_mode_w: ImageAddressMode::Repeat,
@@ -303,7 +289,8 @@ fn repeat_linear_sampler() -> ImageSampler {
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
         ..default()
-    })
+    });
+    image
 }
 
 /// Deterministic tileable hash in `[0, 1]` on a periodic integer lattice `(period, period)`.
@@ -597,15 +584,7 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
         }
     }
 
-    let mut image = Image::new(
-        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = repeat_linear_sampler();
-    image
+    repeat_rgba_image(size as u32, 1, data)
 }
 
 /// Generate a seamless directional fur-lock / feather-plume map for the 20-layer volumetric shells:
@@ -702,14 +681,5 @@ fn generate_strand_height_image(size: usize, feathers: bool) -> Image {
         }
     }
 
-    let mut image = Image::new(
-        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = repeat_linear_sampler();
-    image
+    repeat_rgba_image(size as u32, 1, data)
 }
-

@@ -4,8 +4,10 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    ensure_current_version, validate_finite, BrainClassId, BrainScaleTier, GenomeId, LineageId, LobeKind, NeuronIndex,
-    NormalizedScalar, ScaffoldContractError, SchemaKind, SchemaVersions, Tick, Validate,
+    ensure_current_version, reject_if, validate_finite, BrainClassId, ContractError,
+    ContractError::{PhenotypeCompile, ScalarOutOfRange},
+    ContractResult, GenomeId, LineageId, LobeKind, NeuronIndex, NormalizedScalar, SchemaKind, SchemaVersions, Tick,
+    Validate,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,8 +21,6 @@ pub struct BrainGenome {
     pub genetic_prior_seed: u64,
     #[serde(default, skip_serializing_if = "InnatePriorityGenes::is_default")]
     pub innate_priority: InnatePriorityGenes,
-    /// Birth-only gain for procedural distance readouts. Missing legacy values
-    /// retain the original compiler output; acquired/foundation weights are separate.
     #[serde(default = "legacy_distance_gain", skip_serializing_if = "is_legacy_distance_gain")]
     pub procedural_distance_gain: f32,
     pub seeds: GenomeSeedSet,
@@ -47,21 +47,13 @@ pub struct BrainGenome {
 pub(crate) fn legacy_distance_gain() -> f32 {
     1.0
 }
-
-pub(crate) fn is_legacy_distance_gain(value: &f32) -> bool {
-    *value == 1.0
+pub(crate) fn is_legacy_distance_gain(v: &f32) -> bool {
+    *v == 1.0
+}
+pub(crate) fn validate_distance_gain(v: f32) -> ContractResult<()> {
+    reject_if(!v.is_finite() || !(1.0..=16.0).contains(&v), ScalarOutOfRange)
 }
 
-pub(crate) fn validate_distance_gain(value: f32) -> Result<(), ScaffoldContractError> {
-    if value.is_finite() && (1.0..=16.0).contains(&value) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    }
-}
-
-/// Expressed diploid predispositions used by the neural action decoder at birth.
-/// Acquired action weights remain separate and can refine these priors.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InnatePriorityGenes {
     pub reflex_strength: f32,
@@ -71,7 +63,6 @@ pub struct InnatePriorityGenes {
 
 impl Default for InnatePriorityGenes {
     fn default() -> Self {
-        // Absent in older serialized brains: preserve their original decoder.
         Self { reflex_strength: 0.0, food_attraction: 0.0, hazard_aversion: 0.0 }
     }
 }
@@ -86,152 +77,82 @@ impl InnatePriorityGenes {
 }
 
 impl Validate for InnatePriorityGenes {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for value in [self.reflex_strength, self.food_attraction, self.hazard_aversion] {
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+    fn validate_contract(&self) -> ContractResult<()> {
+        for v in [self.reflex_strength, self.food_attraction, self.hazard_aversion] {
+            bail_if!(!v.is_finite() || !(0.0..=1.0).contains(&v), ScalarOutOfRange);
         }
         Ok(())
     }
 }
 
-/// Versioned bounded architecture genes expressed by the ordinary genome
-/// compiler.
-///
-/// These values are capacity and policy inputs for a phenotype, never storage
-/// for lifetime weights, concepts, gaps, predictor state, or other acquired
-/// state. At a Standard2048 birth a nonzero count mutation uses a fraction
-/// of the inherited count, rounded to at least one unit. This keeps growth
-/// proportional as the brain changes. Saved values keep their original range.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct CognitiveArchitectureGenomeParameters {
-    schema_version: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// If present, keep at least 0.125 so recalled evidence can affect choices.
-    memory_candidate_bound: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inherited_motor_layout: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    grip_proprioception: Option<bool>,
-    /// Provisional maximum 2 foci. Four reduced feeding in the first paired worlds.
-    attention_capacity: u8,
-    /// Keep at least 16 concepts active to preserve the founder's working context.
-    active_concept_limit: u16,
-    /// Keep the founder's capacity for at least 4 unresolved questions.
-    active_gap_limit: u8,
-    /// At least 16 slots preserve all of the founder's prediction targets.
-    predictor_capacity: u16,
-    /// Standard2048 adjusts prediction by a fraction of the rate, so a
-    /// routine change cannot jump from 0.01 to 0.11. Keep 0.001 through
-    /// 0.05 to preserve learning and avoid the poorer outcomes seen at 0.20.
-    predictor_learning_rate: f32,
-    /// Each added head enables another channel. No extra mutation cap while
-    /// the effects of silent speech and simultaneous actions are unresolved.
-    motor_head_count: u8,
-    /// Standard2048 mutations stop at 8. Narrowing to 4 or 1 removed trained
-    /// inputs and broke feeding or reproduction. A narrow legacy copy can grow.
-    motor_head_width: u16,
-    /// Grow or trim relative to the inherited count. The old range-based
-    /// step could add 409 branches to 512. The wiring template must still fit.
-    dendritic_branch_capacity: u16,
-    /// Scale by the current proposal budget to avoid large jumps in replay work.
-    structural_candidate_budget: u16,
-    /// One edit is the smallest nonzero change in the per-phase allowance.
-    structural_edit_budget: u8,
-    /// No additional limit. The body also contributes to sleep timing.
-    sleep_trigger_threshold: f32,
-    /// Keep at least 0.05 so sleep can still replay recent experience.
-    sleep_replay_rate: f32,
-    /// Keep at least 0.05 so sleep can transfer learning to longer-lived weights.
-    sleep_consolidation_rate: f32,
-    /// Small Standard2048 rates mutate relative to their magnitude, using
-    /// 0.001 for the step scale when smaller so inactive routes can recover.
-    /// A minimum of 0.001 keeps perceptual learning active.
-    attention_learning_rate: f32,
-    /// Minimum 0.001 keeps association learning active.
-    concept_learning_rate: f32,
-    /// Minimum 0.001 preserves learning from the results of actions.
-    motor_learning_rate: f32,
-    /// Minimum 0.001 lets experience continue to guide changes in wiring.
-    structural_learning_rate: f32,
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct CognitiveArchitectureGenomeParameters {
+        schema_version: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_candidate_bound: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherited_motor_layout: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grip_proprioception: Option<bool>,
+        attention_capacity: u8,
+        active_concept_limit: u16,
+        active_gap_limit: u8,
+        predictor_capacity: u16,
+        predictor_learning_rate: f32,
+        motor_head_count: u8,
+        motor_head_width: u16,
+        dendritic_branch_capacity: u16,
+        structural_candidate_budget: u16,
+        structural_edit_budget: u8,
+        sleep_trigger_threshold: f32,
+        sleep_replay_rate: f32,
+        sleep_consolidation_rate: f32,
+        attention_learning_rate: f32,
+        concept_learning_rate: f32,
+        motor_learning_rate: f32,
+        structural_learning_rate: f32,
+    } => validate_contract
 }
 
-/// Schema for the V1 architecture.
 pub const COGNITIVE_ARCHITECTURE_SCHEMA_VERSION: u16 = 1;
 pub const COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION: u16 = 2;
 pub const COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION: u16 = 3;
-/// Explicit inherited memory-bound extension.
 pub const COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION: u16 = 4;
-/// Fresh inherited access to calibrated self-grip sensing; never a save migration.
 pub const COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION: u16 = 5;
 
 impl CognitiveArchitectureGenomeParameters {
-    /// Enable existing tactile lane two as truthful self-grip proprioception.
-    /// This changes inherited identity, not sensory width or action policy.
-    pub fn with_grip_proprioception_v5(mut self) -> Result<Self, ScaffoldContractError> {
-        let layout = self.motor_layout_schema_version();
-        let bound = self.memory_candidate_bound();
+    pub fn with_grip_proprioception_v5(mut self) -> ContractResult<Self> {
+        let (layout, bound) = (self.motor_layout_schema_version(), self.memory_candidate_bound());
         self.schema_version = COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION;
         self.inherited_motor_layout = Some(layout);
         self.memory_candidate_bound = Some(bound);
         self.grip_proprioception = Some(true);
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
     pub const fn grip_proprioception(&self) -> bool {
         matches!(self.grip_proprioception, Some(true))
     }
-
-    /// Fresh genetic construction only; changing this changes phenotype identity.
-    /// The cognitive-context bound remains 0.5. Existing motor layout is retained.
-    pub fn with_memory_candidate_bound_v4(mut self, bound: f32) -> Result<Self, ScaffoldContractError> {
+    pub fn with_memory_candidate_bound_v4(mut self, bound: f32) -> ContractResult<Self> {
         let layout = self.motor_layout_schema_version();
         if !self.grip_proprioception() {
             self.schema_version = COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION;
         }
         self.memory_candidate_bound = Some(bound);
         self.inherited_motor_layout = Some(layout);
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
     pub const fn memory_candidate_bound(&self) -> f32 {
         match self.memory_candidate_bound {
-            Some(bound) => bound,
+            Some(b) => b,
             None => 0.5,
         }
     }
     pub const fn motor_layout_schema_version(&self) -> u16 {
         match self.inherited_motor_layout {
-            Some(layout) => layout,
+            Some(l) => l,
             None => self.schema_version,
         }
-    }
-    fn set_motor_layout(&mut self, layout: u16) {
-        if matches!(self.schema_version, 4 | 5) {
-            self.inherited_motor_layout = Some(layout);
-        } else {
-            self.schema_version = layout;
-        }
-    }
-
-    /// Opt in a fresh genome to independent orientation. This is not a save migration.
-    /// V2 heads select the prefix Locomotion, Orientation, Manipulation, Vocal, Posture.
-    /// Two heads enable gaze; one still enables only independent locomotion.
-    pub fn with_independent_orientation_v2(mut self, motor_head_count: u8) -> Result<Self, ScaffoldContractError> {
-        self.set_motor_layout(COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION);
-        self.motor_head_count = motor_head_count;
-        self.validate_contract()?;
-        Ok(self)
-    }
-
-    /// Fresh-genome opt-in to grounded orientation candidates. This changes no
-    /// senses or learned state and retains the V2 five-channel motor layout.
-    pub fn with_grounded_orientation_v3(mut self, motor_head_count: u8) -> Result<Self, ScaffoldContractError> {
-        self.set_motor_layout(COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION);
-        self.motor_head_count = motor_head_count;
-        self.validate_contract()?;
-        Ok(self)
     }
     pub const fn grounded_orientation_repertoire(&self) -> bool {
         self.motor_layout_schema_version() == COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
@@ -266,8 +187,8 @@ impl CognitiveArchitectureGenomeParameters {
         concept_learning_rate: f32,
         motor_learning_rate: f32,
         structural_learning_rate: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
+    ) -> ContractResult<Self> {
+        Self {
             schema_version: COGNITIVE_ARCHITECTURE_SCHEMA_VERSION,
             memory_candidate_bound: None,
             inherited_motor_layout: None,
@@ -289,9 +210,8 @@ impl CognitiveArchitectureGenomeParameters {
             concept_learning_rate,
             motor_learning_rate,
             structural_learning_rate,
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
     pub(crate) const fn canonical_default() -> Self {
         Self {
@@ -319,47 +239,29 @@ impl CognitiveArchitectureGenomeParameters {
         }
     }
     copy_getters! {
-        schema_version: u16,
-        attention_capacity: u8,
-        active_concept_limit: u16,
-        active_gap_limit: u8,
-        predictor_capacity: u16,
-        predictor_learning_rate: f32,
-        motor_head_count: u8,
-        motor_head_width: u16,
-        dendritic_branch_capacity: u16,
-        structural_candidate_budget: u16,
-        structural_edit_budget: u8,
-        sleep_trigger_threshold: f32,
-        sleep_replay_rate: f32,
-        sleep_consolidation_rate: f32,
-        attention_learning_rate: f32,
-        concept_learning_rate: f32,
-        motor_learning_rate: f32,
-        structural_learning_rate: f32,
+        schema_version: u16, attention_capacity: u8, active_concept_limit: u16, active_gap_limit: u8,
+        predictor_capacity: u16, predictor_learning_rate: f32, motor_head_count: u8, motor_head_width: u16,
+        dendritic_branch_capacity: u16, structural_candidate_budget: u16, structural_edit_budget: u8,
+        sleep_trigger_threshold: f32, sleep_replay_rate: f32, sleep_consolidation_rate: f32,
+        attention_learning_rate: f32, concept_learning_rate: f32, motor_learning_rate: f32, structural_learning_rate: f32,
     }
-    /// The first callback argument is the stable chromosome position. Crossover
-    /// and prenatal repair must agree even when optional extensions are absent.
     pub(crate) fn map_inherited_parameters(
         &self,
         other: &Self,
         class: BrainClassId,
-        mut map: impl FnMut(u16, f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let capacity = crate::BrainCapacityClass::supported_for_id(class)?.execution().max_neurons();
+        mut map: impl FnMut(u16, f32, f32, f32, f32) -> ContractResult<f32>,
+    ) -> ContractResult<Self> {
+        let cap = crate::BrainCapacityClass::production_for_id(class)?.execution().max_neurons();
         let mut child = *self;
         macro_rules! count {
-            ($index:expr,$field:ident,$lo:expr,$hi:expr,$ty:ty) => {
-                child.$field =
-                    map($index, self.$field as f32, other.$field as f32, $lo as f32, $hi as f32)?.round() as $ty;
+            ($i:expr, $f:ident, $lo:expr, $hi:expr, $ty:ty) => {
+                child.$f = map($i, self.$f as f32, other.$f as f32, $lo as f32, $hi as f32)?.round() as $ty;
             };
         }
-        count!(64, attention_capacity, 1, (capacity / 512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32), u8);
+        count!(64, attention_capacity, 1, (cap / 512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32), u8);
         count!(65, active_concept_limit, 1, crate::cognitive_context::MAX_ACTIVE_CONCEPTS, u16);
         count!(66, active_gap_limit, 1, crate::cognitive_context::MAX_ACTIVE_GAPS, u8);
-        count!(67, predictor_capacity, 8, capacity.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32), u16);
-        // Count is homologous across layouts. Both alleles must fit the
-        // crossover interval, then the selected layout limits expression.
+        count!(67, predictor_capacity, 8, cap.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32), u16);
         count!(68, motor_head_count, 1, self.motor_head_bound().max(other.motor_head_bound()), u8);
         child.motor_head_count = child.motor_head_count.min(child.motor_head_bound() as u8);
         count!(69, motor_head_width, 1, 256, u16);
@@ -367,20 +269,20 @@ impl CognitiveArchitectureGenomeParameters {
             70,
             dendritic_branch_capacity,
             1,
-            (capacity * 2).min(crate::dendritic::max_dendritic_branches(capacity) as u32),
+            (cap * 2).min(crate::dendritic::max_dendritic_branches(cap) as u32),
             u16
         );
         count!(
             71,
             structural_candidate_budget,
             1,
-            (capacity / 2).min(crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE as u32),
+            (cap / 2).min(crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE as u32),
             u16
         );
         count!(72, structural_edit_budget, 1, crate::structural_plasticity::MAX_ACCEPTED_PER_PHASE, u8);
         macro_rules! rate {
-            ($index:expr,$field:ident) => {
-                child.$field = map($index, self.$field, other.$field, 0.0, 1.0)?;
+            ($i:expr, $f:ident) => {
+                child.$f = map($i, self.$f, other.$f, 0.0, 1.0)?;
             };
         }
         rate!(73, predictor_learning_rate);
@@ -392,25 +294,16 @@ impl CognitiveArchitectureGenomeParameters {
         rate!(79, motor_learning_rate);
         rate!(80, structural_learning_rate);
         if self.memory_candidate_bound.is_some() || other.memory_candidate_bound.is_some() {
-            // A legacy allele contributes the legacy .5 value. Either parent's
-            // explicit extension is inherited, without changing motor-layout
-            // inheritance or adding a mapping draw to two legacy parents.
-            let left = self.memory_candidate_bound();
-            let right = other.memory_candidate_bound();
-            let left_log = left.ln_1p();
-            let right_log = right.ln_1p();
+            let (left, right) = (self.memory_candidate_bound(), other.memory_candidate_bound());
+            let (left_log, right_log) = (left.ln_1p(), right.ln_1p());
             let mapped = map(98, left_log, right_log, 0.0, f32::MAX.ln_1p())?;
-            if !mapped.is_finite() || mapped < 0.0 || mapped > f32::MAX.ln_1p() {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
-            // Preserve exact alleles under identity/selection. In particular,
-            // ln1p(.5) -> expm1 in f32 otherwise rounds down by one ULP.
+            bail_if!(!mapped.is_finite() || mapped < 0.0 || mapped > f32::MAX.ln_1p(), ScalarOutOfRange);
             let bound = if mapped.to_bits() == left_log.to_bits() {
                 left
             } else if mapped.to_bits() == right_log.to_bits() {
                 right
             } else {
-                (f64::from(mapped).exp_m1()).min(f64::from(f32::MAX)) as f32
+                f64::from(mapped).exp_m1().min(f64::from(f32::MAX)) as f32
             };
             child = child.with_memory_candidate_bound_v4(bound)?;
         }
@@ -420,54 +313,46 @@ impl CognitiveArchitectureGenomeParameters {
         child.validate_for_brain_class(class)?;
         Ok(child)
     }
-    /// A trained coordinate set is a construction requirement. Keep the
-    /// requested alleles in the chromosome so a floor is visible to auditors.
     pub(crate) fn fit_n2048_germline(
         mut self,
         required_branches: u16,
         inherited_edges: usize,
         allocation: &mut NeuralAllocationV1,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         self.dendritic_branch_capacity = self.dendritic_branch_capacity.max(required_branches);
         let motor = crate::N2048FoundationLayoutV1::lobe_layout()
             .region(crate::LobeKind::ActionPlanning)
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?
+            .ok_or(PhenotypeCompile)?
             .len;
         self.motor_head_width = self.motor_head_width.min((motor / u32::from(self.motor_head_count)) as u16);
-        // A custom template can already occupy the expansion buffer.
-        // Inherited pairs stay intact. Divide the remaining capacity in
-        // proportion to concrete connection costs, in whole units. This
-        // changes expression only; no requested allele is overwritten.
         let slots = crate::MAX_VNEXT_SPARSE_EDGES
             .checked_sub(inherited_edges)
-            .ok_or(ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        let regional_cost = |sites: i16| if sites > 0 { 2 } else { 1 };
+            .ok_or(ContractError::InvalidSparseProjectionSchema)?;
+        let cost = |sites: i16| if sites > 0 { 2 } else { 1 };
         let costs = [
-            regional_cost(allocation.sensory),
-            regional_cost(allocation.association),
-            regional_cost(allocation.working_context),
+            cost(allocation.sensory),
+            cost(allocation.association),
+            cost(allocation.working_context),
             1,
             2 * usize::from(self.motor_head_count),
         ];
-        let requested = [
+        let req = [
             usize::from(allocation.sensory.unsigned_abs()),
             usize::from(allocation.association.unsigned_abs()),
             usize::from(allocation.working_context.unsigned_abs()),
             allocation.recurrent_edges.max(0) as usize,
             usize::from(self.motor_head_width.saturating_sub(8)),
         ];
-        let total: usize = requested.iter().zip(costs).map(|(n, c)| n * c).sum();
+        let total: usize = req.iter().zip(costs).map(|(n, c)| n * c).sum();
         if total > slots {
-            let mut realized = requested.map(|n| n * slots / total);
+            let mut realized = req.map(|n| n * slots / total);
             let mut remaining = slots - realized.iter().zip(costs).map(|(n, c)| n * c).sum::<usize>();
-            // Give the next whole unit to the largest unfilled fraction.
-            // The tie order is stable on every architecture.
-            while let Some(index) = (0..costs.len())
-                .filter(|&i| realized[i] < requested[i] && costs[i] <= remaining)
-                .max_by_key(|&i| (requested[i] * slots).saturating_sub(realized[i] * total))
+            while let Some(i) = (0..costs.len())
+                .filter(|&i| realized[i] < req[i] && costs[i] <= remaining)
+                .max_by_key(|&i| (req[i] * slots).saturating_sub(realized[i] * total))
             {
-                realized[index] += 1;
-                remaining -= costs[index];
+                realized[i] += 1;
+                remaining -= costs[i];
             }
             allocation.sensory = allocation.sensory.signum() * realized[0] as i16;
             allocation.association = allocation.association.signum() * realized[1] as i16;
@@ -482,29 +367,24 @@ impl CognitiveArchitectureGenomeParameters {
         self.validate_for_brain_class(crate::BrainCapacityClass::N2048_ID)?;
         Ok(self)
     }
-
-    pub(crate) fn with_sleep_trigger(mut self, threshold: f32) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn with_sleep_trigger(mut self, threshold: f32) -> ContractResult<Self> {
         self.sleep_trigger_threshold = threshold;
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
-    pub(crate) fn write_canonical(
-        &self,
-        digest: &mut crate::CanonicalDigestBuilder,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn write_canonical(&self, d: &mut crate::CanonicalDigestBuilder) -> ContractResult<()> {
         self.validate_contract()?;
-        digest.write_u16(self.schema_version);
-        digest.write_u8(self.attention_capacity);
-        digest.write_u16(self.active_concept_limit);
-        digest.write_u8(self.active_gap_limit);
-        digest.write_u16(self.predictor_capacity);
-        digest.write_f32(self.predictor_learning_rate)?;
-        digest.write_u8(self.motor_head_count);
-        digest.write_u16(self.motor_head_width);
-        digest.write_u16(self.dendritic_branch_capacity);
-        digest.write_u16(self.structural_candidate_budget);
-        digest.write_u8(self.structural_edit_budget);
-        for value in [
+        d.write_u16(self.schema_version);
+        d.write_u8(self.attention_capacity);
+        d.write_u16(self.active_concept_limit);
+        d.write_u8(self.active_gap_limit);
+        d.write_u16(self.predictor_capacity);
+        d.write_f32(self.predictor_learning_rate)?;
+        d.write_u8(self.motor_head_count);
+        d.write_u16(self.motor_head_width);
+        d.write_u16(self.dendritic_branch_capacity);
+        d.write_u16(self.structural_candidate_budget);
+        d.write_u8(self.structural_edit_budget);
+        d.write_f32s(&[
             self.sleep_trigger_threshold,
             self.sleep_replay_rate,
             self.sleep_consolidation_rate,
@@ -512,85 +392,66 @@ impl CognitiveArchitectureGenomeParameters {
             self.concept_learning_rate,
             self.motor_learning_rate,
             self.structural_learning_rate,
-        ] {
-            digest.write_f32(value)?;
-        }
+        ])?;
         if let Some(bound) = self.memory_candidate_bound {
-            digest.write_u16(self.motor_layout_schema_version());
-            digest.write_f32(bound)?;
+            d.write_u16(self.motor_layout_schema_version());
+            d.write_f32(bound)?;
         }
         if let Some(grip) = self.grip_proprioception {
-            digest.write_u8(u8::from(grip));
+            d.write_u8(u8::from(grip));
         }
         Ok(())
     }
-    pub(crate) fn validate_for_brain_class(&self, brain_class_id: BrainClassId) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_for_brain_class(&self, brain_class_id: BrainClassId) -> ContractResult<()> {
         self.validate_contract()?;
-        let capacity = crate::BrainCapacityClass::supported_for_id(brain_class_id)?;
-        let max_attention =
-            capacity.execution().max_neurons().saturating_div(512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32);
-        let max_predictor =
-            capacity.execution().max_neurons().min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32).max(8);
-        let n = capacity.execution().max_neurons();
-        let max_branches = n.saturating_mul(2).min(crate::dendritic::max_dendritic_branches(n) as u32);
-        let max_candidates = capacity
-            .execution()
-            .max_neurons()
-            .saturating_div(2)
-            .min(crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE as u32);
-        if u32::from(self.attention_capacity) > max_attention
-            || u32::from(self.predictor_capacity) > max_predictor
-            || u32::from(self.dendritic_branch_capacity) > max_branches
-            || u32::from(self.structural_candidate_budget) > max_candidates
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        let n = crate::BrainCapacityClass::production_for_id(brain_class_id)?.execution().max_neurons();
+        reject_if(
+            u32::from(self.attention_capacity)
+                > n.saturating_div(512).clamp(1, crate::attention::MAX_FOCAL_TARGETS as u32)
+                || u32::from(self.predictor_capacity) > n.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32).max(8)
+                || u32::from(self.dendritic_branch_capacity)
+                    > n.saturating_mul(2).min(crate::dendritic::max_dendritic_branches(n) as u32)
+                || u32::from(self.structural_candidate_budget)
+                    > n.saturating_div(2).min(crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE as u32),
+            ScalarOutOfRange,
+        )
     }
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+}
+
+impl Validate for CognitiveArchitectureGenomeParameters {
+    fn validate_contract(&self) -> ContractResult<()> {
+        let bad = ScalarOutOfRange;
         let extended = matches!(self.schema_version, 4 | 5);
-        if (self.schema_version == COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION && self.grip_proprioception != Some(true))
-            || (self.schema_version != COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION && self.grip_proprioception.is_some())
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        if extended {
-            if !matches!(self.inherited_motor_layout, Some(1..=3))
-                || !self.memory_candidate_bound.is_some_and(|v| v.is_finite() && v >= 0.0)
-            {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
-        } else if self.memory_candidate_bound.is_some() || self.inherited_motor_layout.is_some() {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        if !matches!(
-            self.schema_version,
-            COGNITIVE_ARCHITECTURE_SCHEMA_VERSION
-                | COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION
-                | COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
-                | COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION
-                | COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
-        ) || self.attention_capacity == 0
-            || usize::from(self.attention_capacity) > crate::attention::MAX_FOCAL_TARGETS
-            || self.active_concept_limit == 0
-            || usize::from(self.active_concept_limit) > crate::cognitive_context::MAX_ACTIVE_CONCEPTS
-            || self.active_gap_limit == 0
-            || usize::from(self.active_gap_limit) > crate::cognitive_context::MAX_ACTIVE_GAPS
-            || self.predictor_capacity < 8
-            || usize::from(self.predictor_capacity) > crate::predictive::MAX_SUCCESSOR_FEATURES
-            || self.motor_head_count == 0
-            || usize::from(self.motor_head_count) > self.motor_head_bound()
-            || self.motor_head_width == 0
-            || self.motor_head_width > 256
-            || self.dendritic_branch_capacity == 0
-            || usize::from(self.dendritic_branch_capacity) > crate::dendritic::MAX_DENDRITIC_BRANCHES
-            || self.structural_candidate_budget == 0
-            || usize::from(self.structural_candidate_budget) > crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE
-            || self.structural_edit_budget == 0
-            || usize::from(self.structural_edit_budget) > crate::structural_plasticity::MAX_ACCEPTED_PER_PHASE
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+        bail_if!(
+            (self.schema_version == COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
+                && self.grip_proprioception != Some(true))
+                || (self.schema_version != COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
+                    && self.grip_proprioception.is_some())
+                || (extended
+                    && (!matches!(self.inherited_motor_layout, Some(1..=3))
+                        || !self.memory_candidate_bound.is_some_and(|v| v.is_finite() && v >= 0.0)))
+                || (!extended && (self.memory_candidate_bound.is_some() || self.inherited_motor_layout.is_some()))
+                || !matches!(self.schema_version, 1..=5)
+                || self.attention_capacity == 0
+                || usize::from(self.attention_capacity) > crate::attention::MAX_FOCAL_TARGETS
+                || self.active_concept_limit == 0
+                || usize::from(self.active_concept_limit) > crate::cognitive_context::MAX_ACTIVE_CONCEPTS
+                || self.active_gap_limit == 0
+                || usize::from(self.active_gap_limit) > crate::cognitive_context::MAX_ACTIVE_GAPS
+                || self.predictor_capacity < 8
+                || usize::from(self.predictor_capacity) > crate::predictive::MAX_SUCCESSOR_FEATURES
+                || self.motor_head_count == 0
+                || usize::from(self.motor_head_count) > self.motor_head_bound()
+                || self.motor_head_width == 0
+                || self.motor_head_width > 256
+                || self.dendritic_branch_capacity == 0
+                || usize::from(self.dendritic_branch_capacity) > crate::dendritic::MAX_DENDRITIC_BRANCHES
+                || self.structural_candidate_budget == 0
+                || usize::from(self.structural_candidate_budget) > crate::structural_plasticity::MAX_EVIDENCE_PER_PHASE
+                || self.structural_edit_budget == 0
+                || usize::from(self.structural_edit_budget) > crate::structural_plasticity::MAX_ACCEPTED_PER_PHASE,
+            bad,
+        );
         for rate in [
             self.predictor_learning_rate,
             self.sleep_trigger_threshold,
@@ -601,127 +462,9 @@ impl CognitiveArchitectureGenomeParameters {
             self.motor_learning_rate,
             self.structural_learning_rate,
         ] {
-            if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+            bail_if!(!rate.is_finite() || !(0.0..=1.0).contains(&rate), bad);
         }
         Ok(())
-    }
-}
-
-impl Validate for CognitiveArchitectureGenomeParameters {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        CognitiveArchitectureGenomeParameters::validate_contract(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for CognitiveArchitectureGenomeParameters {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        // Positional codecs omit the optional extension entirely for legacy
-        // versions. Select its presence from the version before reading fields.
-        if !deserializer.is_human_readable() {
-            struct Positional;
-            impl<'de> serde::de::Visitor<'de> for Positional {
-                type Value = CognitiveArchitectureGenomeParameters;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("versioned cognitive architecture parameters")
-                }
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    fn next<'de, T: Deserialize<'de>, A: serde::de::SeqAccess<'de>>(
-                        seq: &mut A,
-                    ) -> Result<T, A::Error> {
-                        seq.next_element()?
-                            .ok_or_else(|| serde::de::Error::custom("missing cognitive architecture field"))
-                    }
-                    let schema_version: u16 = next(&mut seq)?;
-                    let (memory_candidate_bound, inherited_motor_layout) =
-                        if matches!(schema_version, 4 | 5) { (next(&mut seq)?, next(&mut seq)?) } else { (None, None) };
-                    let grip_proprioception = if schema_version == 5 { next(&mut seq)? } else { None };
-                    let value = CognitiveArchitectureGenomeParameters {
-                        schema_version,
-                        memory_candidate_bound,
-                        inherited_motor_layout,
-                        grip_proprioception,
-                        attention_capacity: next(&mut seq)?,
-                        active_concept_limit: next(&mut seq)?,
-                        active_gap_limit: next(&mut seq)?,
-                        predictor_capacity: next(&mut seq)?,
-                        predictor_learning_rate: next(&mut seq)?,
-                        motor_head_count: next(&mut seq)?,
-                        motor_head_width: next(&mut seq)?,
-                        dendritic_branch_capacity: next(&mut seq)?,
-                        structural_candidate_budget: next(&mut seq)?,
-                        structural_edit_budget: next(&mut seq)?,
-                        sleep_trigger_threshold: next(&mut seq)?,
-                        sleep_replay_rate: next(&mut seq)?,
-                        sleep_consolidation_rate: next(&mut seq)?,
-                        attention_learning_rate: next(&mut seq)?,
-                        concept_learning_rate: next(&mut seq)?,
-                        motor_learning_rate: next(&mut seq)?,
-                        structural_learning_rate: next(&mut seq)?,
-                    };
-                    value.validate_contract().map_err(serde::de::Error::custom)?;
-                    Ok(value)
-                }
-            }
-            return deserializer.deserialize_tuple(21, Positional);
-        }
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            #[serde(default)]
-            memory_candidate_bound: Option<f32>,
-            #[serde(default)]
-            inherited_motor_layout: Option<u16>,
-            #[serde(default)]
-            grip_proprioception: Option<bool>,
-            attention_capacity: u8,
-            active_concept_limit: u16,
-            active_gap_limit: u8,
-            predictor_capacity: u16,
-            predictor_learning_rate: f32,
-            motor_head_count: u8,
-            motor_head_width: u16,
-            dendritic_branch_capacity: u16,
-            structural_candidate_budget: u16,
-            structural_edit_budget: u8,
-            sleep_trigger_threshold: f32,
-            sleep_replay_rate: f32,
-            sleep_consolidation_rate: f32,
-            attention_learning_rate: f32,
-            concept_learning_rate: f32,
-            motor_learning_rate: f32,
-            structural_learning_rate: f32,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self {
-            schema_version: wire.schema_version,
-            memory_candidate_bound: wire.memory_candidate_bound,
-            inherited_motor_layout: wire.inherited_motor_layout,
-            grip_proprioception: wire.grip_proprioception,
-            attention_capacity: wire.attention_capacity,
-            active_concept_limit: wire.active_concept_limit,
-            active_gap_limit: wire.active_gap_limit,
-            predictor_capacity: wire.predictor_capacity,
-            predictor_learning_rate: wire.predictor_learning_rate,
-            motor_head_count: wire.motor_head_count,
-            motor_head_width: wire.motor_head_width,
-            dendritic_branch_capacity: wire.dendritic_branch_capacity,
-            structural_candidate_budget: wire.structural_candidate_budget,
-            structural_edit_budget: wire.structural_edit_budget,
-            sleep_trigger_threshold: wire.sleep_trigger_threshold,
-            sleep_replay_rate: wire.sleep_replay_rate,
-            sleep_consolidation_rate: wire.sleep_consolidation_rate,
-            attention_learning_rate: wire.attention_learning_rate,
-            concept_learning_rate: wire.concept_learning_rate,
-            motor_learning_rate: wire.motor_learning_rate,
-            structural_learning_rate: wire.structural_learning_rate,
-        };
-        value.validate_contract().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 
@@ -733,6 +476,7 @@ impl BrainGenome {
         cognitive_architecture
             .validate_for_brain_class(brain_class_id)
             .expect("canonical cognitive architecture must validate");
+        let is_n2048 = brain_class_id == crate::BrainCapacityClass::N2048_ID;
         Self {
             schema_version: Self::SCHEMA_VERSION,
             id: GenomeId(seeds.genome_id_seed),
@@ -747,12 +491,12 @@ impl BrainGenome {
             lobe_ratios: LobeRatioPlan::ClassDefault,
             neural_allocation: NeuralAllocationV1::default(),
             inherited_wiring: None,
-            macro_connectome_masks: if brain_class_id == crate::BrainCapacityClass::N2048_ID {
+            macro_connectome_masks: if is_n2048 {
                 MacroConnectomeMask::n2048_foundation_defaults()
             } else {
                 MacroConnectomeMask::scaffold_defaults()
             },
-            sparse_density_priors: if brain_class_id == crate::BrainCapacityClass::N2048_ID {
+            sparse_density_priors: if is_n2048 {
                 SparseDensityPrior::n2048_foundation_defaults()
             } else {
                 SparseDensityPrior::scaffold_defaults()
@@ -770,56 +514,42 @@ impl BrainGenome {
             inheritance: InheritancePolicy::default(),
         }
     }
-    pub const fn plasticity_parameters(&self) -> &PlasticityGenomeParameters {
-        &self.plasticity_parameters
+    ref_getters! {
+        plasticity_parameters: &PlasticityGenomeParameters,
+        cognitive_architecture: &CognitiveArchitectureGenomeParameters,
     }
-    pub const fn cognitive_architecture(&self) -> &CognitiveArchitectureGenomeParameters {
-        &self.cognitive_architecture
-    }
-
-    /// Replace the heritable plasticity parameters through their validated
-    /// constructor boundary. This is the causal mutation/training entrypoint;
-    /// callers cannot write unchecked parameter lanes.
-    pub fn with_plasticity_parameters(
-        mut self,
-        parameters: PlasticityGenomeParameters,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_plasticity_parameters(mut self, parameters: PlasticityGenomeParameters) -> ContractResult<Self> {
         parameters.validate_contract()?;
         self.plasticity_parameters = parameters;
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
-
-    /// Replace only the bounded heritable cognitive architecture genes.
     pub fn with_cognitive_architecture(
         mut self,
         parameters: CognitiveArchitectureGenomeParameters,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         parameters.validate_for_brain_class(self.brain_class_id)?;
         self.cognitive_architecture = parameters;
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
 }
 
 impl Validate for BrainGenome {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::Genome, self.schema_version)?;
         self.id.validate()?;
         self.brain_class_id.validate()?;
         validate_known_brain_class(self.brain_class_id)?;
-        for parent in &self.parent_genome_ids {
-            parent.validate()?;
-        }
-        if let Some(lineage_id) = self.lineage_id {
-            lineage_id.validate()?;
+        self.parent_genome_ids.iter().try_for_each(|p| p.validate().map(|_| ()))?;
+        if let Some(id) = self.lineage_id {
+            id.validate()?;
         }
         self.seeds.validate_contract()?;
         self.innate_priority.validate_contract()?;
         validate_distance_gain(self.procedural_distance_gain)?;
-        if self.genetic_prior_seed == 0 || self.genetic_prior_seed != self.seeds.genetic_prior_seed {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            self.genetic_prior_seed == 0 || self.genetic_prior_seed != self.seeds.genetic_prior_seed,
+            ContractError::InvalidId
+        );
         self.lobe_ratios.validate_contract()?;
         self.neural_allocation.validate_for_class(self.brain_class_id)?;
         if let Some(wiring) = &self.inherited_wiring {
@@ -837,8 +567,7 @@ impl Validate for BrainGenome {
         self.mutation_rates.validate_contract()?;
         self.crossover.validate_contract()?;
         self.developmental_schedule.validate_contract()?;
-        self.inheritance.validate_contract()?;
-        Ok(())
+        self.inheritance.validate_contract()
     }
 }
 
@@ -868,27 +597,22 @@ impl GenomeSeedSet {
 }
 
 impl Validate for GenomeSeedSet {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for seed in [
-            self.genome_id_seed,
-            self.genetic_prior_seed,
-            self.mutation_seed,
-            self.crossover_seed,
-            self.development_seed,
-            self.sensor_layout_seed,
-        ] {
-            if seed == 0 {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(
+            [
+                self.genome_id_seed,
+                self.genetic_prior_seed,
+                self.mutation_seed,
+                self.crossover_seed,
+                self.development_seed,
+                self.sensor_layout_seed,
+            ]
+            .contains(&0),
+            ContractError::InvalidId,
+        )
     }
 }
 
-/// Functional allocation relative to the trained coordinate system. Positive
-/// counts recruit relay neurons in the flexible reserve. Negative counts
-/// return regional output sites to reserve service. Storage is independent
-/// of the number of matches recalled or their influence on action ranking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeuralAllocationV1 {
     pub sensory: i16,
@@ -905,41 +629,33 @@ impl Default for NeuralAllocationV1 {
 }
 
 impl NeuralAllocationV1 {
-    /// Three disjoint pools. Keep the last 32 reserve neurons for the semantic
-    /// summary and leave the remaining 16 available for ordinary reserve work.
     pub const SITES_PER_REGION: i16 = 16;
     pub const DENSITY_EDGES: i16 = 192;
-
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
-
     pub fn has_regional_changes(&self) -> bool {
         self.sensory != 0 || self.association != 0 || self.working_context != 0 || self.recurrent_edges != 0
     }
-
-    pub(crate) fn validate_for_class(&self, class: BrainClassId) -> Result<(), ScaffoldContractError> {
-        if (class != crate::BrainCapacityClass::N2048_ID && self.has_regional_changes())
-            || [self.sensory, self.association, self.working_context]
-                .iter()
-                .any(|n| n.unsigned_abs() > Self::SITES_PER_REGION as u16)
-            || self.recurrent_edges.unsigned_abs() > Self::DENSITY_EDGES as u16
-            || !(crate::MEMORY_RECALL_TOP_K..=crate::MEMORY_BANK_MAX_CAPACITY)
-                .contains(&(self.episodic_capacity as usize))
-        {
-            return Err(ScaffoldContractError::InvalidGeneticBounds);
-        }
-        Ok(())
+    pub(crate) fn validate_for_class(&self, class: BrainClassId) -> ContractResult<()> {
+        reject_if(
+            (class != crate::BrainCapacityClass::N2048_ID && self.has_regional_changes())
+                || [self.sensory, self.association, self.working_context]
+                    .iter()
+                    .any(|n| n.unsigned_abs() > Self::SITES_PER_REGION as u16)
+                || self.recurrent_edges.unsigned_abs() > Self::DENSITY_EDGES as u16
+                || !(crate::MEMORY_RECALL_TOP_K..=crate::MEMORY_BANK_MAX_CAPACITY)
+                    .contains(&(self.episodic_capacity as usize)),
+            ContractError::InvalidGeneticBounds,
+        )
     }
-
-    pub(crate) fn write_canonical(&self, digest: &mut crate::CanonicalDigestBuilder) {
-        // The identity setting needs no extra field.
+    pub(crate) fn write_canonical(&self, d: &mut crate::CanonicalDigestBuilder) {
         if !self.is_default() {
-            digest.write_utf8("alife.neural-allocation.v1");
-            for count in [self.sensory, self.association, self.working_context, self.recurrent_edges] {
-                digest.write_i16(count);
+            d.write_utf8("alife.neural-allocation.v1");
+            for c in [self.sensory, self.association, self.working_context, self.recurrent_edges] {
+                d.write_i16(c);
             }
-            digest.write_u32(self.episodic_capacity);
+            d.write_u32(self.episodic_capacity);
         }
     }
 }
@@ -952,11 +668,11 @@ pub enum LobeRatioPlan {
 }
 
 impl Validate for LobeRatioPlan {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         match self {
             Self::ClassDefault => Ok(()),
-            Self::RegistryRef(registry_ref) => registry_ref.validate_contract(),
-            Self::InlineOverrides(overrides) => validate_all(overrides),
+            Self::RegistryRef(r) => r.validate_contract(),
+            Self::InlineOverrides(v) => validate_all(v),
         }
     }
 }
@@ -968,11 +684,8 @@ pub struct LobeRatioRegistryRef {
 }
 
 impl Validate for LobeRatioRegistryRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.registry_id == 0 || self.version == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(self.registry_id == 0 || self.version == 0, ContractError::InvalidId)
     }
 }
 
@@ -981,9 +694,8 @@ pub struct LobeRatioOverride {
     pub lobe: LobeKind,
     pub ratio: NormalizedScalar,
 }
-
 impl Validate for LobeRatioOverride {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.ratio)
     }
 }
@@ -993,7 +705,6 @@ pub struct ProjectionKey {
     pub source_lobe: LobeKind,
     pub target_lobe: LobeKind,
 }
-
 impl ProjectionKey {
     pub const fn new(source_lobe: LobeKind, target_lobe: LobeKind) -> Self {
         Self { source_lobe, target_lobe }
@@ -1022,8 +733,8 @@ impl MacroConnectomeMask {
     pub fn n2048_foundation_defaults() -> Vec<Self> {
         crate::N2048FoundationLayoutV1::route_specs()
             .iter()
-            .map(|route| Self {
-                projection: ProjectionKey::new(route.source_lobe(), route.target_lobe()),
+            .map(|r| Self {
+                projection: ProjectionKey::new(r.source_lobe(), r.target_lobe()),
                 enabled: true,
                 structural_growth_allowed: false,
             })
@@ -1032,11 +743,8 @@ impl MacroConnectomeMask {
 }
 
 impl Validate for MacroConnectomeMask {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.structural_growth_allowed || !is_canonical_slice_a_projection(self.projection) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(self.structural_growth_allowed || !is_canonical_slice_a_projection(self.projection), PhenotypeCompile)
     }
 }
 
@@ -1049,42 +757,33 @@ pub struct SparseDensityPrior {
 
 impl SparseDensityPrior {
     pub fn scaffold_defaults() -> Vec<Self> {
-        vec![
-            Self {
-                projection: ProjectionKey::new(LobeKind::PerceptualIntegration, LobeKind::TemporalPredictive),
-                density: NormalizedScalar(0.04),
-                max_active_synapse_share: NormalizedScalar(0.35),
-            },
-            Self {
-                projection: ProjectionKey::new(LobeKind::TemporalPredictive, LobeKind::ActionPlanning),
-                density: NormalizedScalar(0.03),
-                max_active_synapse_share: NormalizedScalar(0.25),
-            },
-            Self {
-                projection: ProjectionKey::new(LobeKind::InteroceptiveMotivational, LobeKind::FlexibleReserve),
-                density: NormalizedScalar(0.02),
-                max_active_synapse_share: NormalizedScalar(0.15),
-            },
-            Self {
-                projection: ProjectionKey::new(LobeKind::ActionPlanning, LobeKind::ActionPlanning),
-                density: NormalizedScalar(0.05),
-                max_active_synapse_share: NormalizedScalar(0.10),
-            },
+        [
+            (LobeKind::PerceptualIntegration, LobeKind::TemporalPredictive, 0.04, 0.35),
+            (LobeKind::TemporalPredictive, LobeKind::ActionPlanning, 0.03, 0.25),
+            (LobeKind::InteroceptiveMotivational, LobeKind::FlexibleReserve, 0.02, 0.15),
+            (LobeKind::ActionPlanning, LobeKind::ActionPlanning, 0.05, 0.10),
         ]
+        .into_iter()
+        .map(|(s, t, d, m)| Self {
+            projection: ProjectionKey::new(s, t),
+            density: NormalizedScalar(d),
+            max_active_synapse_share: NormalizedScalar(m),
+        })
+        .collect()
     }
     pub fn n2048_foundation_defaults() -> Vec<Self> {
         let layout = crate::N2048FoundationLayoutV1::lobe_layout();
         crate::N2048FoundationLayoutV1::route_specs()
             .iter()
-            .map(|route| {
-                let source = layout.region(route.source_lobe()).expect("frozen source lobe");
-                let target = layout.region(route.target_lobe()).expect("frozen target lobe");
-                let possible = (u64::from(source.len) * u64::from(target.len)) as f32;
+            .map(|r| {
+                let src = layout.region(r.source_lobe()).expect("frozen source lobe");
+                let dst = layout.region(r.target_lobe()).expect("frozen target lobe");
+                let possible = (u64::from(src.len) * u64::from(dst.len)) as f32;
                 Self {
-                    projection: ProjectionKey::new(route.source_lobe(), route.target_lobe()),
-                    density: NormalizedScalar(route.synapse_count() as f32 / possible),
+                    projection: ProjectionKey::new(r.source_lobe(), r.target_lobe()),
+                    density: NormalizedScalar(r.synapse_count() as f32 / possible),
                     max_active_synapse_share: NormalizedScalar(
-                        route.synapse_count() as f32 / crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as f32,
+                        r.synapse_count() as f32 / crate::N2048FoundationLayoutV1::RECURRENT_SYNAPSE_COUNT as f32,
                     ),
                 }
             })
@@ -1093,7 +792,7 @@ impl SparseDensityPrior {
 }
 
 impl Validate for SparseDensityPrior {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.density)?;
         validate_normalized(self.max_active_synapse_share)
     }
@@ -1102,44 +801,41 @@ impl Validate for SparseDensityPrior {
 fn validate_connectome_density_contract(
     masks: &[MacroConnectomeMask],
     densities: &[SparseDensityPrior],
-) -> Result<(), ScaffoldContractError> {
-    for (index, mask) in masks.iter().enumerate() {
-        if masks[index + 1..].iter().any(|other| other.projection == mask.projection) {
-            return Err(ScaffoldContractError::RoutingDuplicateMask);
-        }
-        let density_count = densities.iter().filter(|density| density.projection == mask.projection).count();
-        if (mask.enabled && density_count != 1) || (!mask.enabled && density_count != 0) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+) -> ContractResult<()> {
+    for (i, m) in masks.iter().enumerate() {
+        bail_if!(masks[i + 1..].iter().any(|o| o.projection == m.projection), ContractError::RoutingDuplicateMask);
+        let c = densities.iter().filter(|d| d.projection == m.projection).count();
+        bail_if!(c != usize::from(m.enabled), PhenotypeCompile);
     }
-    for (index, density) in densities.iter().enumerate() {
-        if densities[index + 1..].iter().any(|other| other.projection == density.projection)
-            || !masks.iter().any(|mask| mask.enabled && mask.projection == density.projection)
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+    for (i, d) in densities.iter().enumerate() {
+        bail_if!(
+            densities[i + 1..].iter().any(|o| o.projection == d.projection)
+                || !masks.iter().any(|m| m.enabled && m.projection == d.projection),
+            PhenotypeCompile,
+        );
     }
     Ok(())
 }
 
 const fn is_canonical_slice_a_projection(key: ProjectionKey) -> bool {
+    use LobeKind as L;
     matches!(
         (key.source_lobe, key.target_lobe),
-        (LobeKind::PerceptualIntegration, LobeKind::TemporalPredictive)
-            | (LobeKind::TemporalPredictive, LobeKind::ActionPlanning)
-            | (LobeKind::InteroceptiveMotivational, LobeKind::FlexibleReserve)
-            | (LobeKind::ActionPlanning, LobeKind::ActionPlanning)
-            | (LobeKind::SocialCommunication, LobeKind::TemporalPredictive)
-            | (LobeKind::FlexibleReserve, LobeKind::TemporalPredictive)
-            | (LobeKind::FlexibleReserve, LobeKind::ActionPlanning)
-            | (LobeKind::TemporalPredictive, LobeKind::WorkingContextExecutive)
-            | (LobeKind::WorkingContextExecutive, LobeKind::TemporalPredictive)
-            | (LobeKind::TemporalPredictive, LobeKind::MemoryInterface)
-            | (LobeKind::MemoryInterface, LobeKind::TemporalPredictive)
-            | (LobeKind::TemporalPredictive, LobeKind::MultimodalAssociation)
-            | (LobeKind::MultimodalAssociation, LobeKind::TemporalPredictive)
-            | (LobeKind::MultimodalAssociation, LobeKind::WorkingContextExecutive)
-            | (LobeKind::WorkingContextExecutive, LobeKind::MultimodalAssociation)
+        (
+            L::PerceptualIntegration
+                | L::SocialCommunication
+                | L::FlexibleReserve
+                | L::WorkingContextExecutive
+                | L::MemoryInterface
+                | L::MultimodalAssociation,
+            L::TemporalPredictive
+        ) | (
+            L::TemporalPredictive,
+            L::ActionPlanning | L::WorkingContextExecutive | L::MemoryInterface | L::MultimodalAssociation
+        ) | (L::InteroceptiveMotivational, L::FlexibleReserve)
+            | (L::ActionPlanning | L::FlexibleReserve, L::ActionPlanning)
+            | (L::MultimodalAssociation, L::WorkingContextExecutive)
+            | (L::WorkingContextExecutive, L::MultimodalAssociation)
     )
 }
 
@@ -1175,16 +871,16 @@ impl AlphaMask {
 }
 
 impl Validate for AlphaMask {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.storage_policy == AlphaStoragePolicy::DenseDebugReference && !self.dense_reference_opt_in {
-            return Err(ScaffoldContractError::DenseAlphaRequiresOptIn);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.storage_policy == AlphaStoragePolicy::DenseDebugReference && !self.dense_reference_opt_in,
+            ContractError::DenseAlphaRequiresOptIn,
+        );
         validate_normalized(self.default_alpha)?;
         validate_all(&self.projection_overrides)?;
         validate_all(&self.lobe_overrides)?;
         validate_all(&self.tile_overrides)?;
-        validate_all(&self.per_synapse_overrides)?;
-        Ok(())
+        validate_all(&self.per_synapse_overrides)
     }
 }
 
@@ -1193,9 +889,8 @@ pub struct ProjectionAlphaOverride {
     pub projection: ProjectionKey,
     pub alpha: NormalizedScalar,
 }
-
 impl Validate for ProjectionAlphaOverride {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.alpha)
     }
 }
@@ -1205,9 +900,8 @@ pub struct LobeAlphaOverride {
     pub lobe: LobeKind,
     pub alpha: NormalizedScalar,
 }
-
 impl Validate for LobeAlphaOverride {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.alpha)
     }
 }
@@ -1217,7 +911,6 @@ pub struct TileAddress {
     pub lobe: LobeKind,
     pub tile_index: u32,
 }
-
 impl TileAddress {
     pub const fn new(lobe: LobeKind, tile_index: u32) -> Self {
         Self { lobe, tile_index }
@@ -1229,9 +922,8 @@ pub struct TileAlphaOverride {
     pub tile: TileAddress,
     pub alpha: NormalizedScalar,
 }
-
 impl Validate for TileAlphaOverride {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.alpha)
     }
 }
@@ -1241,7 +933,6 @@ pub struct SynapseAddress {
     pub source: NeuronIndex,
     pub target: NeuronIndex,
 }
-
 impl SynapseAddress {
     pub const fn new(source: u32, target: u32) -> Self {
         Self { source: NeuronIndex(source), target: NeuronIndex(target) }
@@ -1252,13 +943,11 @@ impl SynapseAddress {
 pub struct SynapseAlphaOverride {
     pub synapse: SynapseAddress,
     pub alpha: NormalizedScalar,
-    // Retained in existing compiler-input identities; explanatory text is optional.
     #[serde(default)]
     pub exceptional_reason: String,
 }
-
 impl Validate for SynapseAlphaOverride {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.alpha)
     }
 }
@@ -1270,12 +959,9 @@ pub struct PlasticityMask {
     pub projection_masks: Vec<ProjectionPlasticityMask>,
 }
 
-/// Explicit inherited credit scope. Existing variants retain their exact meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionCandidateCreditProfileV1 {
-    /// Signed credit for ActionCandidate only; preserve existing V2 founders.
     SignedConsequences,
-    /// Signed credit for ActionCandidate and MemoryContext action-scoring readouts.
     SignedChoiceReadouts,
 }
 
@@ -1293,17 +979,12 @@ impl ActionCandidateCreditProfileV1 {
 }
 
 validated_record! {
-    /// Opt-in inherited scales for semantic decoder heads. An action-family override
-    /// replaces the ActionCandidate head scale for that family only. This controls
-    /// lifetime delta rates, not genetic/acquired mixing or motor competence.
     #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
     pub struct DecoderLifetimeRatePolicyV1 {
         action_candidate_scale: f32,
         memory_context_scale: f32,
         speech_payload_scale: f32,
         cognitive_context_scale: f32,
-        // CandidateActionFamily::raw order: Idle, Rest, Inspect, Approach, Avoid,
-        // Contact, Ingest, Other. None uses the ActionCandidate head scale.
         action_candidate_family_scales: [Option<f32>; 8],
     } => validate_contract
 }
@@ -1321,25 +1002,6 @@ impl Default for DecoderLifetimeRatePolicyV1 {
 }
 
 impl DecoderLifetimeRatePolicyV1 {
-    pub fn with_head_scale(mut self, head: crate::DecoderHeadKind, scale: f32) -> Result<Self, ScaffoldContractError> {
-        match head {
-            crate::DecoderHeadKind::ActionCandidate => self.action_candidate_scale = scale,
-            crate::DecoderHeadKind::MemoryContext => self.memory_context_scale = scale,
-            crate::DecoderHeadKind::SpeechPayload => self.speech_payload_scale = scale,
-            crate::DecoderHeadKind::CognitiveContext => self.cognitive_context_scale = scale,
-        }
-        self.validate_contract()?;
-        Ok(self)
-    }
-    pub fn with_action_candidate_family_scale(
-        mut self,
-        family: crate::CandidateActionFamily,
-        scale: Option<f32>,
-    ) -> Result<Self, ScaffoldContractError> {
-        self.action_candidate_family_scales[usize::from(family.raw())] = scale;
-        self.validate_contract()?;
-        Ok(self)
-    }
     pub fn scale_for(&self, head: crate::DecoderHeadKind, family: crate::CandidateActionFamily) -> f32 {
         match head {
             crate::DecoderHeadKind::ActionCandidate => {
@@ -1350,24 +1012,19 @@ impl DecoderLifetimeRatePolicyV1 {
             crate::DecoderHeadKind::CognitiveContext => self.cognitive_context_scale,
         }
     }
-    pub(crate) fn write_canonical(
-        &self,
-        digest: &mut crate::CanonicalDigestBuilder,
-    ) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn write_canonical(&self, d: &mut crate::CanonicalDigestBuilder) -> ContractResult<()> {
         self.validate_contract()?;
-        digest.write_utf8("alife.decoder-lifetime-rates.v1");
-        for scale in [
+        d.write_utf8("alife.decoder-lifetime-rates.v1");
+        d.write_f32s(&[
             self.action_candidate_scale,
             self.memory_context_scale,
             self.speech_payload_scale,
             self.cognitive_context_scale,
-        ] {
-            digest.write_f32(scale)?;
-        }
+        ])?;
         for scale in self.action_candidate_family_scales {
-            digest.write_bool(scale.is_some());
-            if let Some(scale) = scale {
-                digest.write_f32(scale)?;
+            d.write_bool(scale.is_some());
+            if let Some(s) = scale {
+                d.write_f32(s)?;
             }
         }
         Ok(())
@@ -1375,8 +1032,8 @@ impl DecoderLifetimeRatePolicyV1 {
 }
 
 impl Validate for DecoderLifetimeRatePolicyV1 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for scale in [
+    fn validate_contract(&self) -> ContractResult<()> {
+        for s in [
             self.action_candidate_scale,
             self.memory_context_scale,
             self.speech_payload_scale,
@@ -1385,33 +1042,20 @@ impl Validate for DecoderLifetimeRatePolicyV1 {
         .into_iter()
         .chain(self.action_candidate_family_scales.into_iter().flatten())
         {
-            if !scale.is_finite() {
-                return Err(ScaffoldContractError::NonFiniteFloat);
-            }
-            if !(0.0..=1.0).contains(&scale) {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+            bail_if!(!s.is_finite(), ContractError::NonFiniteFloat);
+            bail_if!(!(0.0..=1.0).contains(&s), ScalarOutOfRange);
         }
         Ok(())
     }
 }
 
 validated_record! {
-    /// Versioned heritable parameters from which phenotype receptor and sleep
-    /// plans are compiled. Fields are private so invalid learning lanes cannot be
-    /// introduced through struct literals or unchecked deserialization.
     #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
     pub struct PlasticityGenomeParameters {
         schema_version: u16,
-        /// Standard2048 minimum 0.5 retains credit for earlier decisions.
         eligibility_decay: f32,
-        /// Standard2048 scales each step to the inherited learning rate.
-        /// Keep 0.001 through 0.03 as a precaution. Feeding fell at 0.10.
         base_learning_rate: f32,
-        /// Step scale is at least 0.001 on Standard2048 so a zero rate can
-        /// recover. The rate itself can still be zero.
         normalization_rate: f32,
-        /// Standard2048 minimum 0.05 protects replay at individual connections.
         sleep_replay_rate: f32,
         receptor_profile: crate::PlasticityReceptorProfile,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1420,7 +1064,6 @@ validated_record! {
         decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
         fast_min: f32,
         fast_max: f32,
-        /// Standard2048 minimum 0.05 keeps the transfer to lifetime weights active.
         sleep_staging_rate: f32,
         sleep_weight_limit: f32,
         sleep_fast_decay_rate: f32,
@@ -1431,24 +1074,21 @@ impl PlasticityGenomeParameters {
     pub(crate) fn map_inherited_parameters(
         &self,
         other: &Self,
-        mut map: impl FnMut(u16, f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
-    ) -> Result<Self, ScaffoldContractError> {
+        mut map: impl FnMut(u16, f32, f32, f32, f32) -> ContractResult<f32>,
+    ) -> ContractResult<Self> {
         let mut child = *self;
         macro_rules! rate {
-            ($index:expr,$field:ident,$lo:expr,$hi:expr) => {
-                child.$field = map($index, self.$field, other.$field, $lo, $hi)?;
+            ($i:expr, $f:ident, $lo:expr, $hi:expr) => {
+                child.$f = map($i, self.$f, other.$f, $lo, $hi)?;
             };
         }
         rate!(81, eligibility_decay, 0.0, 1.0);
-        // The mutation scale has a conventional floor, while legal existing
-        // alleles can be smaller. Segregation must accept either parent's value.
         let floor = |a: f32, b: f32| 0.000001_f32.min(a).min(b);
         rate!(82, base_learning_rate, floor(self.base_learning_rate, other.base_learning_rate), 1.0);
         rate!(83, normalization_rate, 0.0, 1.0);
         rate!(84, sleep_replay_rate, 0.0, 1.0);
         rate!(85, fast_min, -8.0, 8.0);
         rate!(86, fast_max, -8.0, 8.0);
-        // Preserve legal narrow intervals exactly, even at the endpoints.
         if child.fast_min > child.fast_max {
             std::mem::swap(&mut child.fast_min, &mut child.fast_max);
         } else if child.fast_min == child.fast_max {
@@ -1462,13 +1102,11 @@ impl PlasticityGenomeParameters {
         rate!(88, sleep_weight_limit, floor(self.sleep_weight_limit, other.sleep_weight_limit), 8.0);
         rate!(89, sleep_fast_decay_rate, 0.0, 1.0);
         let mut weights = *self.receptor_profile.weights();
-        for (index, (weight, other)) in weights.iter_mut().zip(other.receptor_profile.weights()).enumerate() {
-            *weight = map(90 + index as u16, *weight, *other, -2.0, 2.0)?;
+        for (i, (w, o)) in weights.iter_mut().zip(other.receptor_profile.weights()).enumerate() {
+            *w = map(90 + i as u16, *w, *o, -2.0, 2.0)?;
         }
         child.receptor_profile = crate::PlasticityReceptorProfile::try_new(weights)?;
-        // Named decoder policies are coherent inherited blocks, not averaged rates.
-        child.validate_contract()?;
-        Ok(child)
+        child.validated()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
@@ -1482,8 +1120,8 @@ impl PlasticityGenomeParameters {
         sleep_staging_rate: f32,
         sleep_weight_limit: f32,
         sleep_fast_decay_rate: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
+    ) -> ContractResult<Self> {
+        Self {
             schema_version: SchemaVersions::CURRENT.learning.raw(),
             eligibility_decay,
             base_learning_rate,
@@ -1497,39 +1135,36 @@ impl PlasticityGenomeParameters {
             sleep_staging_rate,
             sleep_weight_limit,
             sleep_fast_decay_rate,
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
-
-    /// Maps the legacy modulator sign onto the current multi-lane receptor profile.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_v1(
         eligibility_decay: f32,
         base_learning_rate: f32,
         normalization_rate: f32,
         sleep_replay_rate: f32,
-        modulator_sign: f32,
+        m: f32,
         fast_min: f32,
         fast_max: f32,
         sleep_staging_rate: f32,
         sleep_weight_limit: f32,
         sleep_fast_decay_rate: f32,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::try_new(
             eligibility_decay,
             base_learning_rate,
             normalization_rate,
             sleep_replay_rate,
             crate::PlasticityReceptorProfile::try_new([
-                0.2 * modulator_sign,
-                -modulator_sign,
-                1.0 * modulator_sign,
-                -0.5 * modulator_sign,
-                0.2 * modulator_sign,
+                0.2 * m,
+                -m,
+                1.0 * m,
+                -0.5 * m,
+                0.2 * m,
                 0.0,
-                0.5 * modulator_sign,
-                -0.5 * modulator_sign,
+                0.5 * m,
+                -0.5 * m,
             ])?,
             fast_min,
             fast_max,
@@ -1557,56 +1192,36 @@ impl PlasticityGenomeParameters {
         }
     }
     copy_getters! {
-        schema_version: u16,
-        eligibility_decay: f32,
-        base_learning_rate: f32,
-        normalization_rate: f32,
-        sleep_replay_rate: f32,
-        receptor_profile: crate::PlasticityReceptorProfile,
+        schema_version: u16, eligibility_decay: f32, base_learning_rate: f32, normalization_rate: f32,
+        sleep_replay_rate: f32, receptor_profile: crate::PlasticityReceptorProfile,
         action_candidate_credit_profile: Option<ActionCandidateCreditProfileV1>,
+        decoder_lifetime_rate_policy: Option<DecoderLifetimeRatePolicyV1>,
+        sleep_staging_rate: f32, sleep_weight_limit: f32, sleep_fast_decay_rate: f32,
     }
-    pub(crate) fn with_inherited_decoder_policies_from(mut self, source: &Self) -> Self {
-        self.action_candidate_credit_profile = source.action_candidate_credit_profile;
-        self.decoder_lifetime_rate_policy = source.decoder_lifetime_rate_policy;
+    pub(crate) fn with_inherited_decoder_policies_from(mut self, src: &Self) -> Self {
+        self.action_candidate_credit_profile = src.action_candidate_credit_profile;
+        self.decoder_lifetime_rate_policy = src.decoder_lifetime_rate_policy;
         self
     }
     pub fn with_action_candidate_credit_profile(
         mut self,
         profile: ActionCandidateCreditProfileV1,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         self.action_candidate_credit_profile = Some(profile);
-        self.validate_contract()?;
-        Ok(self)
-    }
-    pub const fn decoder_lifetime_rate_policy(&self) -> Option<DecoderLifetimeRatePolicyV1> {
-        self.decoder_lifetime_rate_policy
-    }
-    /// Opt in explicitly; passing None restores the legacy decoder scales.
-    pub fn with_decoder_lifetime_rate_policy(
-        mut self,
-        policy: Option<DecoderLifetimeRatePolicyV1>,
-    ) -> Result<Self, ScaffoldContractError> {
-        self.decoder_lifetime_rate_policy = policy;
-        self.validate_contract()?;
-        Ok(self)
+        self.validated()
     }
     pub const fn fast_bounds(&self) -> (f32, f32) {
         (self.fast_min, self.fast_max)
     }
-    copy_getters! {
-        sleep_staging_rate: f32,
-        sleep_weight_limit: f32,
-        sleep_fast_decay_rate: f32,
-    }
 }
 
 impl Validate for PlasticityGenomeParameters {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::Learning, self.schema_version)?;
-        if let Some(policy) = self.decoder_lifetime_rate_policy {
-            policy.validate_contract()?;
+        if let Some(p) = self.decoder_lifetime_rate_policy {
+            p.validate_contract()?;
         }
-        let values = [
+        let vals = [
             self.eligibility_decay,
             self.base_learning_rate,
             self.normalization_rate,
@@ -1617,25 +1232,22 @@ impl Validate for PlasticityGenomeParameters {
             self.sleep_weight_limit,
             self.sleep_fast_decay_rate,
         ];
-        if values.into_iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if !(0.0..=1.0).contains(&self.eligibility_decay)
-            || !(0.0..=1.0).contains(&self.base_learning_rate)
-            || self.base_learning_rate == 0.0
-            || !(0.0..=1.0).contains(&self.normalization_rate)
-            || !(0.0..=1.0).contains(&self.sleep_replay_rate)
-            || !(-8.0..=8.0).contains(&self.fast_min)
-            || !(-8.0..=8.0).contains(&self.fast_max)
-            || self.fast_min >= self.fast_max
-            || !(0.0..=1.0).contains(&self.sleep_staging_rate)
-            || !(0.0..=8.0).contains(&self.sleep_weight_limit)
-            || self.sleep_weight_limit == 0.0
-            || !(0.0..=1.0).contains(&self.sleep_fast_decay_rate)
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        bail_if!(vals.into_iter().any(|v| !v.is_finite()), ContractError::NonFiniteFloat);
+        reject_if(
+            !(0.0..=1.0).contains(&self.eligibility_decay)
+                || !(0.0..=1.0).contains(&self.base_learning_rate)
+                || self.base_learning_rate == 0.0
+                || !(0.0..=1.0).contains(&self.normalization_rate)
+                || !(0.0..=1.0).contains(&self.sleep_replay_rate)
+                || !(-8.0..=8.0).contains(&self.fast_min)
+                || !(-8.0..=8.0).contains(&self.fast_max)
+                || self.fast_min >= self.fast_max
+                || !(0.0..=1.0).contains(&self.sleep_staging_rate)
+                || !(0.0..=8.0).contains(&self.sleep_weight_limit)
+                || self.sleep_weight_limit == 0.0
+                || !(0.0..=1.0).contains(&self.sleep_fast_decay_rate),
+            ScalarOutOfRange,
+        )
     }
 }
 
@@ -1652,9 +1264,8 @@ impl PlasticityMask {
         }
     }
 }
-
 impl Validate for PlasticityMask {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_all(&self.projection_masks)
     }
 }
@@ -1665,78 +1276,29 @@ pub struct ProjectionPlasticityMask {
     pub learning_rate_scale: NormalizedScalar,
     pub plasticity_enabled: bool,
 }
-
 impl Validate for ProjectionPlasticityMask {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.learning_rate_scale)
     }
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EndocrineConstantKind {
-    DopamineBaseline = 0,
-    SerotoninBaseline = 1,
-    CortisolBaseline = 2,
-    OxytocinBaseline = 3,
-    AdrenalineBaseline = 4,
-    AcetylcholineBaseline = 5,
-    BrainAtpBaseline = 6,
-    DevelopmentHormoneBaseline = 7,
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DriveThresholdKind {
-    Hunger = 0,
-    Fatigue = 1,
-    Fear = 2,
-    Pain = 3,
-    Loneliness = 4,
-    Curiosity = 5,
-    Reproduction = 6,
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SensorChannelKind {
-    Vision = 0,
-    Hearing = 1,
-    Touch = 2,
-    Smell = 3,
-    Taste = 4,
-    Proprioception = 5,
-    Interoception = 6,
-    GlyphVision = 7,
-}
-
-impl SensorChannelKind {
-    pub const fn raw(self) -> u8 {
-        match self {
-            Self::Vision => 0,
-            Self::Hearing => 1,
-            Self::Touch => 2,
-            Self::Smell => 3,
-            Self::Taste => 4,
-            Self::Proprioception => 5,
-            Self::Interoception => 6,
-            Self::GlyphVision => 7,
+macro_rules! define_u8_enum {
+    ($name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
+        #[repr(u8)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name { $($variant = $code),+ }
+        impl $name {
+            pub const fn raw(self) -> u8 { self as u8 }
+            pub fn try_from_raw(raw: u8) -> Result<Self, ContractError> {
+                match raw { $($code => Ok(Self::$variant),)+ _ => Err(PhenotypeCompile) }
+            }
         }
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Vision),
-            1 => Ok(Self::Hearing),
-            2 => Ok(Self::Touch),
-            3 => Ok(Self::Smell),
-            4 => Ok(Self::Taste),
-            5 => Ok(Self::Proprioception),
-            6 => Ok(Self::Interoception),
-            7 => Ok(Self::GlyphVision),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
+    };
 }
+
+define_u8_enum!(SensorChannelKind {
+    Vision = 0, Hearing = 1, Touch = 2, Smell = 3, Taste = 4, Proprioception = 5, Interoception = 6, GlyphVision = 7,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SensorLayoutGene {
@@ -1746,44 +1308,26 @@ pub struct SensorLayoutGene {
 impl SensorLayoutGene {
     pub fn minimal_grounded() -> Self {
         Self {
-            channels: vec![
-                SensorChannelGene {
-                    kind: SensorChannelKind::Interoception,
-                    receptor_count: 16,
-                    target_lobe: LobeKind::InteroceptiveMotivational,
-                    enabled_at_maturation: 0,
-                },
-                SensorChannelGene {
-                    kind: SensorChannelKind::Vision,
-                    receptor_count: 64,
-                    target_lobe: LobeKind::PerceptualIntegration,
-                    enabled_at_maturation: 0,
-                },
-                SensorChannelGene {
-                    kind: SensorChannelKind::Touch,
-                    receptor_count: 24,
-                    target_lobe: LobeKind::PerceptualIntegration,
-                    enabled_at_maturation: 0,
-                },
-                SensorChannelGene {
-                    kind: SensorChannelKind::Smell,
-                    receptor_count: 16,
-                    target_lobe: LobeKind::PerceptualIntegration,
-                    enabled_at_maturation: 0,
-                },
-                SensorChannelGene {
-                    kind: SensorChannelKind::Proprioception,
-                    receptor_count: 26,
-                    target_lobe: LobeKind::PerceptualIntegration,
-                    enabled_at_maturation: 0,
-                },
-            ],
+            channels: [
+                (SensorChannelKind::Interoception, 16, LobeKind::InteroceptiveMotivational),
+                (SensorChannelKind::Vision, 64, LobeKind::PerceptualIntegration),
+                (SensorChannelKind::Touch, 24, LobeKind::PerceptualIntegration),
+                (SensorChannelKind::Smell, 16, LobeKind::PerceptualIntegration),
+                (SensorChannelKind::Proprioception, 26, LobeKind::PerceptualIntegration),
+            ]
+            .into_iter()
+            .map(|(kind, receptor_count, target_lobe)| SensorChannelGene {
+                kind,
+                receptor_count,
+                target_lobe,
+                enabled_at_maturation: 0,
+            })
+            .collect(),
         }
     }
 }
-
 impl Validate for SensorLayoutGene {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_all(&self.channels)
     }
 }
@@ -1797,57 +1341,14 @@ pub struct SensorChannelGene {
 }
 
 impl Validate for SensorChannelGene {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.receptor_count == 0 || self.enabled_at_maturation > 100 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(self.receptor_count == 0 || self.enabled_at_maturation > 100, ScalarOutOfRange)
     }
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MotorAffordanceKind {
-    Move = 0,
-    Turn = 1,
-    Eat = 2,
-    Rest = 3,
-    Interact = 4,
-    Vocalize = 5,
-    Write = 6,
-    Gesture = 7,
-    Reproduce = 8,
-}
-
-impl MotorAffordanceKind {
-    pub const fn raw(self) -> u8 {
-        match self {
-            Self::Move => 0,
-            Self::Turn => 1,
-            Self::Eat => 2,
-            Self::Rest => 3,
-            Self::Interact => 4,
-            Self::Vocalize => 5,
-            Self::Write => 6,
-            Self::Gesture => 7,
-            Self::Reproduce => 8,
-        }
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Move),
-            1 => Ok(Self::Turn),
-            2 => Ok(Self::Eat),
-            3 => Ok(Self::Rest),
-            4 => Ok(Self::Interact),
-            5 => Ok(Self::Vocalize),
-            6 => Ok(Self::Write),
-            7 => Ok(Self::Gesture),
-            8 => Ok(Self::Reproduce),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
-}
+define_u8_enum!(MotorAffordanceKind {
+    Move = 0, Turn = 1, Eat = 2, Rest = 3, Interact = 4, Vocalize = 5, Write = 6, Gesture = 7, Reproduce = 8,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotorAffordanceGene {
@@ -1859,24 +1360,26 @@ pub struct MotorAffordanceGene {
 
 impl MotorAffordanceGene {
     pub fn minimal_grounded() -> Vec<Self> {
-        vec![
-            Self { kind: MotorAffordanceKind::Move, enabled: true, motor_lobe_units: 16, enabled_at_maturation: 0 },
-            Self { kind: MotorAffordanceKind::Eat, enabled: true, motor_lobe_units: 8, enabled_at_maturation: 0 },
-            Self { kind: MotorAffordanceKind::Rest, enabled: true, motor_lobe_units: 8, enabled_at_maturation: 0 },
-            Self { kind: MotorAffordanceKind::Interact, enabled: true, motor_lobe_units: 8, enabled_at_maturation: 20 },
+        [
+            (MotorAffordanceKind::Move, 16, 0),
+            (MotorAffordanceKind::Eat, 8, 0),
+            (MotorAffordanceKind::Rest, 8, 0),
+            (MotorAffordanceKind::Interact, 8, 20),
         ]
+        .into_iter()
+        .map(|(kind, motor_lobe_units, enabled_at_maturation)| Self {
+            kind,
+            enabled: true,
+            motor_lobe_units,
+            enabled_at_maturation,
+        })
+        .collect()
     }
 }
 
 impl Validate for MotorAffordanceGene {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.enabled && self.motor_lobe_units == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        if self.enabled_at_maturation > 100 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if((self.enabled && self.motor_lobe_units == 0) || self.enabled_at_maturation > 100, ScalarOutOfRange)
     }
 }
 
@@ -1906,8 +1409,8 @@ impl MutationRates {
 }
 
 impl Validate for MutationRates {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for value in [
+    fn validate_contract(&self) -> ContractResult<()> {
+        [
             self.point,
             self.structural,
             self.lobe_ratio,
@@ -1915,10 +1418,9 @@ impl Validate for MutationRates {
             self.alpha,
             self.endocrine,
             self.developmental_schedule,
-        ] {
-            validate_normalized(value)?;
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .try_for_each(validate_normalized)
     }
 }
 
@@ -1936,46 +1438,13 @@ impl CrossoverPolicy {
 }
 
 impl Validate for CrossoverPolicy {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.parent_mix_bias)?;
-        if self.enabled && self.max_segments == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(self.enabled && self.max_segments == 0, ScalarOutOfRange)
     }
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DevelopmentStage {
-    Hatchling = 0,
-    Juvenile = 1,
-    Adolescent = 2,
-    Adult = 3,
-    Elder = 4,
-}
-
-impl DevelopmentStage {
-    pub const fn raw(self) -> u8 {
-        match self {
-            Self::Hatchling => 0,
-            Self::Juvenile => 1,
-            Self::Adolescent => 2,
-            Self::Adult => 3,
-            Self::Elder => 4,
-        }
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Hatchling),
-            1 => Ok(Self::Juvenile),
-            2 => Ok(Self::Adolescent),
-            3 => Ok(Self::Adult),
-            4 => Ok(Self::Elder),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
-}
+define_u8_enum!(DevelopmentStage { Hatchling = 0, Juvenile = 1, Adolescent = 2, Adult = 3, Elder = 4 });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevelopmentalSchedule {
@@ -1986,9 +1455,9 @@ pub struct DevelopmentalSchedule {
 }
 
 impl DevelopmentalSchedule {
-    pub fn standard(brain_class_id: BrainClassId) -> Result<Self, ScaffoldContractError> {
+    pub fn standard(brain_class_id: BrainClassId) -> ContractResult<Self> {
         validate_known_brain_class(brain_class_id)?;
-        let schedule = Self {
+        Self {
             milestones: vec![
                 DevelopmentalMilestone {
                     stage: DevelopmentStage::Hatchling,
@@ -2017,34 +1486,26 @@ impl DevelopmentalSchedule {
             }],
             consolidation_cadence_ticks: 900,
             sleep_pressure_maturation_gate: NormalizedScalar(0.25),
-        };
-        schedule.validate_contract()?;
-        Ok(schedule)
+        }
+        .validated()
     }
 }
 
 impl Validate for DevelopmentalSchedule {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        let mut previous_tick = Tick(0);
-        let mut previous_maturation = 0.0;
-        for (index, milestone) in self.milestones.iter().enumerate() {
-            if index > 0 {
-                Tick::validate_monotonic(previous_tick, milestone.begins_at)?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        let (mut prev_tick, mut prev_mat) = (Tick(0), 0.0);
+        for (i, m) in self.milestones.iter().enumerate() {
+            if i > 0 {
+                Tick::validate_monotonic(prev_tick, m.begins_at)?;
             }
-            milestone.validate_contract()?;
-            let maturation = milestone.maturation.raw();
-            if maturation < previous_maturation {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
-            previous_tick = milestone.begins_at;
-            previous_maturation = maturation;
+            m.validate_contract()?;
+            bail_if!(m.maturation.raw() < prev_mat, ScalarOutOfRange);
+            prev_tick = m.begins_at;
+            prev_mat = m.maturation.raw();
         }
         validate_all(&self.critical_periods)?;
-        if self.consolidation_cadence_ticks == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        validate_normalized(self.sleep_pressure_maturation_gate)?;
-        Ok(())
+        bail_if!(self.consolidation_cadence_ticks == 0, ScalarOutOfRange);
+        validate_normalized(self.sleep_pressure_maturation_gate)
     }
 }
 
@@ -2057,11 +1518,11 @@ pub struct DevelopmentalMilestone {
 }
 
 impl Validate for DevelopmentalMilestone {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_normalized(self.maturation)?;
-        if let Some(brain_class_id) = self.target_brain_class_id {
-            brain_class_id.validate()?;
-            validate_known_brain_class(brain_class_id)?;
+        if let Some(id) = self.target_brain_class_id {
+            id.validate()?;
+            validate_known_brain_class(id)?;
         }
         Ok(())
     }
@@ -2076,7 +1537,7 @@ pub struct CriticalPeriod {
 }
 
 impl Validate for CriticalPeriod {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         Tick::validate_monotonic(self.opens_at, self.closes_at)?;
         validate_normalized(self.plasticity_bias)
     }
@@ -2111,17 +1572,14 @@ impl DevelopmentState {
             last_sleep_tick: None,
         }
     }
-    pub fn with_enabled_lobes<I>(mut self, lobes: I) -> Self
-    where
-        I: IntoIterator<Item = LobeKind>,
-    {
+    pub fn with_enabled_lobes<I: IntoIterator<Item = LobeKind>>(mut self, lobes: I) -> Self {
         self.enabled_lobes = lobes.into_iter().collect();
         self
     }
 }
 
 impl Validate for DevelopmentState {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.genome_id.validate()?;
         validate_normalized(self.maturation)?;
         validate_all(&self.open_critical_periods)
@@ -2137,11 +1595,11 @@ pub struct InheritancePolicy {
 }
 
 impl Validate for InheritancePolicy {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.inherit_lifetime_consolidation && !self.lamarckian_weights_enabled {
-            return Err(ScaffoldContractError::LamarckianInheritanceRequiresOptIn);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(
+            self.inherit_lifetime_consolidation && !self.lamarckian_weights_enabled,
+            ContractError::LamarckianInheritanceRequiresOptIn,
+        )
     }
 }
 
@@ -2172,13 +1630,10 @@ pub struct WeightLayerDescriptor {
 }
 
 impl WeightLayerDescriptor {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.brain_class_id.validate()?;
         validate_known_brain_class(self.brain_class_id)?;
-        if self.max_active_synapses == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(self.max_active_synapses == 0, ScalarOutOfRange)
     }
 }
 
@@ -2189,12 +1644,8 @@ pub struct WGeneticFixed {
 }
 
 impl WGeneticFixed {
-    pub fn new(
-        brain_class_id: BrainClassId,
-        max_active_synapses: u32,
-        template_seed: u64,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
+    pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32, template_seed: u64) -> ContractResult<Self> {
+        Self {
             descriptor: WeightLayerDescriptor {
                 layer: WeightLayerKind::WGeneticFixed,
                 brain_class_id,
@@ -2204,9 +1655,8 @@ impl WGeneticFixed {
                 shared_species_template: true,
             },
             template_seed,
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
     pub const fn mutable_during_lifetime(&self) -> bool {
         self.descriptor.mutable_during_lifetime
@@ -2214,12 +1664,9 @@ impl WGeneticFixed {
 }
 
 impl Validate for WGeneticFixed {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.descriptor.validate_contract()?;
-        if self.template_seed == 0 || self.descriptor.mutable_during_lifetime {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        reject_if(self.template_seed == 0 || self.descriptor.mutable_during_lifetime, ContractError::InvalidId)
     }
 }
 
@@ -2231,8 +1678,8 @@ pub struct WLifetimeConsolidated {
 }
 
 impl WLifetimeConsolidated {
-    pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
+    pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32) -> ContractResult<Self> {
+        Self {
             descriptor: WeightLayerDescriptor {
                 layer: WeightLayerKind::WLifetimeConsolidated,
                 brain_class_id,
@@ -2243,11 +1690,10 @@ impl WLifetimeConsolidated {
             },
             consolidation_events: 0,
             last_l2_norm_delta: 0.0,
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
-    pub fn record_consolidation(&mut self, delta: LifetimeConsolidationDelta) -> Result<(), ScaffoldContractError> {
+    pub fn record_consolidation(&mut self, delta: LifetimeConsolidationDelta) -> ContractResult<()> {
         delta.validate_contract()?;
         self.consolidation_events = self.consolidation_events.saturating_add(1);
         self.last_l2_norm_delta = delta.l2_norm_delta;
@@ -2256,71 +1702,44 @@ impl WLifetimeConsolidated {
 }
 
 impl Validate for WLifetimeConsolidated {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.descriptor.validate_contract()?;
         validate_finite(self.last_l2_norm_delta)?;
-        if self.last_l2_norm_delta < 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+        reject_if(self.last_l2_norm_delta < 0.0, ScalarOutOfRange)
+    }
+}
+
+macro_rules! define_trace_layer {
+    ($name:ident, $layer:ident, $storage:ident) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name {
+            pub descriptor: WeightLayerDescriptor,
         }
-        Ok(())
-    }
+        impl $name {
+            pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32) -> Result<Self, ContractError> {
+                let v = Self {
+                    descriptor: WeightLayerDescriptor {
+                        layer: WeightLayerKind::$layer,
+                        brain_class_id,
+                        max_active_synapses,
+                        storage: WeightStorageSemantics::$storage,
+                        mutable_during_lifetime: true,
+                        shared_species_template: false,
+                    },
+                };
+                v.validate_contract()?;
+                Ok(v)
+            }
+        }
+        impl Validate for $name {
+            fn validate_contract(&self) -> Result<(), ContractError> {
+                self.descriptor.validate_contract()
+            }
+        }
+    };
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HOperational {
-    pub descriptor: WeightLayerDescriptor,
-}
-
-impl HOperational {
-    pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            descriptor: WeightLayerDescriptor {
-                layer: WeightLayerKind::HOperational,
-                brain_class_id,
-                max_active_synapses,
-                storage: WeightStorageSemantics::PerCreatureOperationalTrace,
-                mutable_during_lifetime: true,
-                shared_species_template: false,
-            },
-        };
-        value.validate_contract()?;
-        Ok(value)
-    }
-}
-
-impl Validate for HOperational {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.descriptor.validate_contract()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HShadow {
-    pub descriptor: WeightLayerDescriptor,
-}
-
-impl HShadow {
-    pub fn new(brain_class_id: BrainClassId, max_active_synapses: u32) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
-            descriptor: WeightLayerDescriptor {
-                layer: WeightLayerKind::HShadow,
-                brain_class_id,
-                max_active_synapses,
-                storage: WeightStorageSemantics::PerCreatureShadowTrace,
-                mutable_during_lifetime: true,
-                shared_species_template: false,
-            },
-        };
-        value.validate_contract()?;
-        Ok(value)
-    }
-}
-
-impl Validate for HShadow {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.descriptor.validate_contract()
-    }
-}
+define_trace_layer!(HOperational, HOperational, PerCreatureOperationalTrace);
+define_trace_layer!(HShadow, HShadow, PerCreatureShadowTrace);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeightSplitContract {
@@ -2338,37 +1757,28 @@ impl WeightSplitContract {
         max_active_synapses: u32,
         max_active_tiles: u32,
         template_seed: u64,
-    ) -> Result<Self, ScaffoldContractError> {
-        if max_active_tiles == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        let contract = Self {
+    ) -> ContractResult<Self> {
+        bail_if!(max_active_tiles == 0, ScalarOutOfRange);
+        Self {
             genetic_fixed: WGeneticFixed::new(brain_class_id, max_active_synapses, template_seed)?,
             lifetime_consolidated: WLifetimeConsolidated::new(brain_class_id, max_active_synapses)?,
             alpha_mask: AlphaMask::default_for_projection(NormalizedScalar(0.25)),
             h_operational: HOperational::new(brain_class_id, max_active_synapses)?,
             h_shadow: HShadow::new(brain_class_id, max_active_synapses)?,
             max_active_tiles,
-        };
-        contract.validate_contract()?;
-        Ok(contract)
-    }
-    pub fn consolidate_lifetime(&mut self, delta: LifetimeConsolidationDelta) -> Result<(), ScaffoldContractError> {
-        self.lifetime_consolidated.record_consolidation(delta)
+        }
+        .validated()
     }
 }
 
 impl Validate for WeightSplitContract {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.genetic_fixed.validate_contract()?;
         self.lifetime_consolidated.validate_contract()?;
         self.alpha_mask.validate_contract()?;
         self.h_operational.validate_contract()?;
         self.h_shadow.validate_contract()?;
-        if self.max_active_tiles == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(self.max_active_tiles == 0, ScalarOutOfRange)
     }
 }
 
@@ -2379,12 +1789,9 @@ pub struct LifetimeConsolidationDelta {
 }
 
 impl Validate for LifetimeConsolidationDelta {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_finite(self.l2_norm_delta)?;
-        if self.l2_norm_delta < 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(self.l2_norm_delta < 0.0, ScalarOutOfRange)
     }
 }
 
@@ -2396,66 +1803,37 @@ pub struct EffectiveWeightSample {
     pub h_operational: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WEffective {
-    pub value: f32,
+fn validate_all<T: Validate>(values: &[T]) -> ContractResult<()> {
+    values.iter().try_for_each(Validate::validate_contract)
 }
-
-impl WEffective {
-    pub fn from_components(sample: EffectiveWeightSample) -> Result<Self, ScaffoldContractError> {
-        validate_finite(sample.genetic_fixed)?;
-        validate_finite(sample.lifetime_consolidated)?;
-        validate_normalized(sample.alpha)?;
-        validate_finite(sample.h_operational)?;
-        let value = sample.genetic_fixed + sample.lifetime_consolidated + sample.alpha.raw() * sample.h_operational;
-        validate_finite(value)?;
-        Ok(Self { value })
-    }
+fn validate_normalized(v: NormalizedScalar) -> ContractResult<()> {
+    NormalizedScalar::new(v.raw()).map(|_| ())
 }
-
-fn validate_all<T: Validate>(values: &[T]) -> Result<(), ScaffoldContractError> {
-    for value in values {
-        value.validate_contract()?;
-    }
-    Ok(())
-}
-
-fn validate_normalized(value: NormalizedScalar) -> Result<(), ScaffoldContractError> {
-    NormalizedScalar::new(value.raw()).map(|_| ())
-}
-
-fn validate_known_brain_class(id: BrainClassId) -> Result<(), ScaffoldContractError> {
-    if is_known_brain_class_id(id) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::UnknownBrainClass)
-    }
-}
-
-fn is_known_brain_class_id(id: BrainClassId) -> bool {
-    [
-        BrainScaleTier::Nano512.default_class_id(),
-        BrainScaleTier::Small1024.default_class_id(),
-        BrainScaleTier::Standard2048.default_class_id(),
-        BrainScaleTier::Large4096.default_class_id(),
-        BrainScaleTier::Cognitive32768.default_class_id(),
-        BrainScaleTier::Student131k.default_class_id(),
-        BrainScaleTier::Ascended1M.default_class_id(),
-        BrainScaleTier::Ascended5M.default_class_id(),
+fn validate_known_brain_class(id: BrainClassId) -> ContractResult<()> {
+    use crate::BrainScaleTier as T;
+    let known = [
+        T::Nano512,
+        T::Small1024,
+        T::Standard2048,
+        T::Large4096,
+        T::Cognitive32768,
+        T::Student131k,
+        T::Ascended1M,
+        T::Ascended5M,
     ]
-    .contains(&id)
+    .into_iter()
+    .any(|t| t.default_class_id() == id);
+    reject_if(!known, ContractError::UnknownBrainClass)
 }
-
 fn derive_seed(species_seed: u64, brain_class_id: BrainClassId, salt: u64) -> u64 {
-    let mut value = species_seed ^ ((u64::from(brain_class_id.0)) << 32) ^ salt;
-    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^= value >> 31;
-    if value == 0 {
+    let mut v = species_seed ^ (u64::from(brain_class_id.0) << 32) ^ salt;
+    v = v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^= v >> 31;
+    if v == 0 {
         1
     } else {
-        value
+        v
     }
 }
-

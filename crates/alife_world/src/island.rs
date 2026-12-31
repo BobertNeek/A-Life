@@ -49,4 +49,3 @@ fn decode(bytes: &[u8]) -> WorldTerrain {
     )
     .expect("validated island bake")
 }
-

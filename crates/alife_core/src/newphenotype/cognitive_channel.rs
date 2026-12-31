@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ActionCandidateCreditProfileV1, CanonicalDigestBuilder, FoundationGeneticIdentity, ScaffoldContractError};
+use crate::{
+    ActionCandidateCreditProfileV1, CanonicalDigestBuilder, ContractError, ContractResult, FoundationGeneticIdentity,
+};
 
 pub const COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION: u16 = 1;
 pub const COGNITIVE_CHANNEL_LANE_START: u16 = 36;
@@ -12,7 +14,6 @@ pub const COGNITIVE_CHANNEL_FAMILY_COUNT: u8 = 8;
 pub const COGNITIVE_CHANNEL_TOTAL_SYNAPSES: u32 = 144;
 pub const COGNITIVE_CONTEXT_DECODER_HEAD_RAW: u32 = 4;
 pub const COGNITIVE_DECODER_ROLE_RAW: u8 = 3;
-pub const COGNITIVE_CHANNEL_REPLAY_CAPTURE_LIMIT: u32 = 64;
 
 const PLAN_DOMAIN: &[u8] = b"alife.phenotype.cognitive-channel-plan.v1";
 
@@ -29,7 +30,7 @@ impl CognitiveChannelExtensionV1 {
     pub fn try_new_v1(
         source_identity: FoundationGeneticIdentity,
         action_candidate_credit_profile: ActionCandidateCreditProfileV1,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let value = Self {
             schema_version: COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION,
             source_identity,
@@ -51,16 +52,15 @@ impl CognitiveChannelExtensionV1 {
         digest.write_u16(self.source_identity.brain_class_id.raw());
         digest.write_u8(self.action_candidate_credit_profile.raw());
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
-            || self.source_identity.foundation_id == 0
-            || self.source_identity.version == 0
-            || self.source_identity.compatibility_family_id == 0
-            || self.source_identity.brain_class_id != crate::BrainCapacityClass::N512_ID
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
+                || self.source_identity.foundation_id == 0
+                || self.source_identity.version == 0
+                || self.source_identity.compatibility_family_id == 0
+                || self.source_identity.brain_class_id != crate::BrainCapacityClass::N512_ID,
+            ContractError::PhenotypeCompile,
+        )
     }
 }
 
@@ -80,7 +80,7 @@ pub struct CognitiveChannelPlanV1 {
 }
 
 impl CognitiveChannelPlanV1 {
-    pub(crate) fn try_new_v1(decoder_synapse_start: u32) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn try_new_v1(decoder_synapse_start: u32) -> ContractResult<Self> {
         let mut value = Self {
             schema_version: COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION,
             decoder_synapse_start,
@@ -102,36 +102,30 @@ impl CognitiveChannelPlanV1 {
         decoder_synapse_count: u32,
         input_lane_start: u16,
         input_lane_count: u16,
-    }
-    pub const fn input_lane_end(&self) -> u16 {
-        self.input_lane_start + self.input_lane_count
-    }
-    copy_getters! {
         family_count: u8,
         decoder_head_raw: u32,
         projection_role_raw: u8,
         canonical_digest: [u64; 4],
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.validate_shape()?;
-        if self.canonical_digest != self.recompute_digest() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub const fn input_lane_end(&self) -> u16 {
+        self.input_lane_start + self.input_lane_count
     }
-    fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
-            || self.decoder_synapse_count != COGNITIVE_CHANNEL_TOTAL_SYNAPSES
-            || self.input_lane_start != COGNITIVE_CHANNEL_LANE_START
-            || self.input_lane_count != COGNITIVE_CHANNEL_LANE_COUNT
-            || self.family_count != COGNITIVE_CHANNEL_FAMILY_COUNT
-            || self.decoder_head_raw != COGNITIVE_CONTEXT_DECODER_HEAD_RAW
-            || self.projection_role_raw != COGNITIVE_DECODER_ROLE_RAW
-            || self.decoder_synapse_start.checked_add(self.decoder_synapse_count).is_none()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        self.validate_shape()?;
+        crate::reject_if(self.canonical_digest != self.recompute_digest(), ContractError::PhenotypeCompile)
+    }
+    fn validate_shape(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.schema_version != COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION
+                || self.decoder_synapse_count != COGNITIVE_CHANNEL_TOTAL_SYNAPSES
+                || self.input_lane_start != COGNITIVE_CHANNEL_LANE_START
+                || self.input_lane_count != COGNITIVE_CHANNEL_LANE_COUNT
+                || self.family_count != COGNITIVE_CHANNEL_FAMILY_COUNT
+                || self.decoder_head_raw != COGNITIVE_CONTEXT_DECODER_HEAD_RAW
+                || self.projection_role_raw != COGNITIVE_DECODER_ROLE_RAW
+                || self.decoder_synapse_start.checked_add(self.decoder_synapse_count).is_none(),
+            ContractError::PhenotypeCompile,
+        )
     }
     fn recompute_digest(&self) -> [u64; 4] {
         let mut digest = CanonicalDigestBuilder::new(PLAN_DOMAIN);

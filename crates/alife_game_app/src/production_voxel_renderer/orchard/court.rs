@@ -5,7 +5,7 @@ use alife_world::orchard::{OrchardCourt, OrchardCourtFoot, ORCHARD_COURT_REVIEW}
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::production_voxel_renderer) struct PreviewInput<'w, 's> {
     hand: Option<Res<'w, god_hand::HandInteraction>>,
-    selection: Option<Res<'w, Fvr03ProductionVoxelSelectionResource>>,
+    selection: Option<Res<'w, VoxelSelection>>,
     menu: Option<Res<'w, menu::MenuState>>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     mouse: Option<Res<'w, ButtonInput<MouseButton>>>,
@@ -157,7 +157,7 @@ pub(super) fn sync(
             Mesh3d(if i == 8 { &form.chime } else { &form.ceramic }.clone()),
             MeshMaterial3d(if preview_part { &form.ghost } else { &form.clay }.clone()),
             pose,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
             bevy::picking::Pickable::IGNORE,
         ));
         if preview_part {

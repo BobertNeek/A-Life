@@ -45,8 +45,7 @@ pub(super) struct Hud {
     tip: Option<Entity>,
     tip_text: String,
     tip_font: f32,
-    message: Option<(String, f32, bool)>,
-    pub(super) host_notice: Option<String>,
+    message: Option<(String, f32)>,
 }
 
 pub(super) fn scroll(
@@ -71,8 +70,6 @@ pub(super) fn scroll(
 }
 
 impl Hud {
-    /// Only intercept a wheel gesture within the paged tray. Accumulate
-    /// fractional trackpad scroll, using the same destinations as the buttons.
     pub(super) fn scroll_parts(&mut self, lines: f32) -> Option<usize> {
         let inside = self.hover.and_then(|i| self.items.get(i)).is_some_and(|c| {
             matches!(c.action, Some(Act::SelectPart(_) | Act::Tool(Cmd::Browse(_))))
@@ -82,11 +79,10 @@ impl Hud {
                         .iter()
                         .any(|p| matches!(p.action, Some(Act::SelectPart(_))) && c.rect.contains(p.rect.center()))
         });
-        if !inside {
-            self.wheel = 0.;
-            return None;
-        }
-        if lines == 0. {
+        if !inside || lines == 0. {
+            if !inside {
+                self.wheel = 0.;
+            }
             return None;
         }
         if self.wheel.signum() != lines.signum() {
@@ -131,9 +127,9 @@ impl Art {
         match self {
             Self::Surface(SurfaceTexture::Terracotta, _) => Some("Clay"),
             Self::Surface(SurfaceTexture::Metal, _) => Some("Metal"),
-            Self::Surface(surface, _) => Some(surface.label()),
+            Self::Surface(s, _) => Some(s.label()),
             Self::Pattern(CoatPattern::BellyFade, _) => Some("Belly"),
-            Self::Pattern(pattern, _) => Some(pattern.label()),
+            Self::Pattern(p, _) => Some(p.label()),
             _ => None,
         }
     }
@@ -153,6 +149,7 @@ enum Shape {
     Divider,
     Scrim,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 struct Cell {
     rect: Rect,
@@ -432,11 +429,14 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
         if bounds.contains(pos) {
             continue;
         }
-        let mut area = 0.;
-        for item in items.iter().filter(|cell| cell.action.is_some()) {
-            let overlap = bounds.intersect(item.rect).size();
-            area += overlap.x * overlap.y;
-        }
+        let area: f32 = items
+            .iter()
+            .filter(|c| c.action.is_some())
+            .map(|item| {
+                let o = bounds.intersect(item.rect).size();
+                o.x * o.y
+            })
+            .sum();
         if area == 0. {
             return p;
         }
@@ -467,22 +467,14 @@ pub(super) fn input(
         history.sync(&bank);
     }
     let Some(cursor) = state.cursor(window).filter(|_| window.focused) else {
-        // Cursor left or the window lost focus: drop every hover-driven state.
-        state.tools.over_ui = false;
-        hud.hover = None;
-        hud.suppress_hover = false;
-        hud.color_drag = None;
-        state.tools.category_open = false;
+        (state.tools.over_ui, state.tools.category_open) = (false, false);
+        (hud.hover, hud.suppress_hover, hud.color_drag) = (None, false, None);
         return;
     };
     let pointer::Left { press: click, held, released } = state.left(&buttons);
     if state.tools.quick_help && click {
-        // Closing help must not place, delete, or select whatever is behind it.
-        state.tools.quick_help = false;
-        state.tools.over_ui = true;
-        hud.color_drag = None;
-        // Restart the hover delay so the tooltip under the card cannot flash.
-        hud.changed = time.elapsed_secs();
+        (state.tools.quick_help, state.tools.over_ui, hud.color_drag, hud.changed) =
+            (false, true, None, time.elapsed_secs());
         return;
     }
     if state.tools.category_open && keys.just_pressed(KeyCode::Escape) {
@@ -497,13 +489,9 @@ pub(super) fn input(
         || state.tools.rig.field.is_some();
     if state.tools.rig.open && !modal {
         if click {
-            state.tools.rig.slider = hover.and_then(|i| {
-                let item = &hud.items[i];
-                if let Some(Act::Tool(Cmd::Rig(rigging::Action::Slide(f)))) = &item.action {
-                    Some((*f, item.rect, true))
-                } else {
-                    None
-                }
+            state.tools.rig.slider = hover.and_then(|i| match &hud.items[i].action {
+                Some(Act::Tool(Cmd::Rig(rigging::Action::Slide(f)))) => Some((*f, hud.items[i].rect, true)),
+                _ => None,
             });
         }
         if let Some((field, rect, first)) = state.tools.rig.slider.take() {
@@ -535,8 +523,6 @@ pub(super) fn input(
     if !trigger {
         hud.suppress_hover = false;
     }
-    // Keep the narrow gap between the selected category and the popup
-    // traversable even at low frame rates. Do not open while carrying a part.
     let bubble = hud.items.iter().find(|c| c.shape == Shape::Bubble);
     let inside = bubble.is_some_and(|c| c.rect.contains(cursor));
     let bridge = bubble.is_some_and(|c| {
@@ -547,8 +533,7 @@ pub(super) fn input(
     if modal || state.tools.hidden || state.active_tab != StudioTab::Sculpt {
         state.tools.category_open = false;
     } else if trigger && !hud.suppress_hover && !held && state.placing_part_id.is_none() {
-        state.tools.category_open = true;
-        hud.flyout_until = now + 0.18;
+        (state.tools.category_open, hud.flyout_until) = (true, now + 0.18);
     } else if state.tools.category_open {
         if inside || bridge || trigger {
             hud.flyout_until = now + 0.18;
@@ -556,17 +541,13 @@ pub(super) fn input(
             state.tools.category_open = false;
         }
         if buttons.just_pressed(MouseButton::Right) {
-            state.tools.category_open = false;
-            hud.suppress_hover = true;
+            (state.tools.category_open, hud.suppress_hover) = (false, true);
         }
     }
     state.tools.over_ui = hover.is_some() || bridge || modal;
     if hover != hud.hover {
-        hud.hover = hover;
-        hud.changed = time.elapsed_secs();
+        (hud.hover, hud.changed) = (hover, time.elapsed_secs());
     }
-    // Hold the slider that received the press. A quick drag can end past
-    // either edge or over the other strip without ever landing on the edge.
     let slider = hud.color_drag.is_some() && (held || released) && !modal;
     let item = if slider {
         state.tools.over_ui = true;
@@ -578,17 +559,15 @@ pub(super) fn input(
     let Some(mut action) = item.action.clone() else { return };
     if slider {
         let uv = slider_uv(item, scale(window.size()), cursor);
-        // Preserve hue even if a brightness drag passes through black.
         let rgb = hud.color_source;
+        let peak = rgb.into_iter().max().unwrap_or(255);
         let rgb = if item.art == Some(Art::Value) {
-            let peak = rgb.into_iter().max().unwrap_or(255);
             if peak == 0 {
                 [(255. * uv.x) as u8; 3]
             } else {
                 rgb.map(|v| (v as f32 * 255. * uv.x / peak as f32) as u8)
             }
         } else {
-            let peak = rgb.into_iter().max().unwrap_or(255);
             wheel(uv, if peak == 0 { 1. } else { peak as f32 / 255. })
         };
         if !click {
@@ -604,8 +583,7 @@ pub(super) fn input(
     } else if !click {
         return;
     }
-    state.tools.kit.hex = None;
-    state.tools.category_open = false;
+    (state.tools.kit.hex, state.tools.category_open) = (None, false);
     if matches!(action, Act::Tool(Cmd::Categories)) {
         hud.flyout_until = now + 0.18;
     }
@@ -642,17 +620,44 @@ fn bevel(edge: Color) -> BorderGradient {
     ))
 }
 
-fn position(r: Rect) -> Node {
+fn grad(a: Color, b: Color) -> BackgroundGradient {
+    BackgroundGradient::from(LinearGradient::new(
+        LinearGradient::TO_BOTTOM,
+        vec![ColorStop::new(a, percent(0)), ColorStop::new(b, percent(100))],
+    ))
+}
+
+fn label_bundle(text: impl Into<String>, font: &Handle<Font>, size: f32, color: Color, parent: Entity) -> impl Bundle {
+    (
+        Text::new(text),
+        TextFont::from(font.clone()).with_font_size(size),
+        TextColor(color),
+        Pickable::IGNORE,
+        ChildOf(parent),
+    )
+}
+
+fn abs_box(left: f32, top: f32, width: f32, height: f32) -> Node {
     Node {
         position_type: PositionType::Absolute,
-        left: px(r.min.x),
-        top: px(r.min.y),
-        width: px(r.width()),
-        height: px(r.height()),
-        align_items: AlignItems::Center,
-        justify_content: JustifyContent::Center,
+        left: px(left),
+        top: px(top),
+        width: px(width),
+        height: px(height),
         ..default()
     }
+}
+
+fn position(r: Rect) -> Node {
+    Node {
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::Center,
+        ..abs_box(r.min.x, r.min.y, r.width(), r.height())
+    }
+}
+
+fn overlay_meta(camera: Entity, z: i32) -> impl Bundle {
+    (game::Owned, UiTargetCamera(camera), GlobalZIndex(z), Pickable::IGNORE)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,13 +678,13 @@ pub(super) fn render(
     mut tooltip: Query<&mut Node>,
     mut prev_hover: Local<Option<usize>>,
 ) {
-    let (Ok(window), Ok((bp, driver))) = (windows.single(), subject.single()) else { return };
-    let Ok(camera) = camera.single() else { return };
-    let size = window.size();
+    let (Ok(window), Ok((bp, driver)), Ok(camera)) = (windows.single(), subject.single(), camera.single()) else {
+        return;
+    };
+    let (size, theme) = (window.size(), *skin.theme);
     let s = scale(size);
     let items =
         if state.tools.hidden { Vec::new() } else { layout(size, &state, &bank, &registry, &bp.blueprint, driver) };
-    let theme = *skin.theme;
     if hud.items != items || skin.changed() {
         hud.hover = state.cursor(window).and_then(|p| items.iter().rposition(|c| c.rect.contains(p)));
         *prev_hover = hud.hover;
@@ -688,18 +693,12 @@ pub(super) fn render(
             commands.entity(e).try_despawn();
         }
         let root = commands
-            .spawn((
-                Node { width: percent(100), height: percent(100), ..default() },
-                game::Owned,
-                UiTargetCamera(camera),
-                GlobalZIndex(20),
-                Pickable::IGNORE,
-            ))
+            .spawn((Node { width: percent(100), height: percent(100), ..default() }, overlay_meta(camera, 20)))
             .id();
         hud.root = Some(root);
+        let ink_text = rgb(theme.text);
         for (i, cell) in items.iter().enumerate() {
-            let r = cell.rect;
-            let hover = hud.hover == Some(i);
+            let (r, hover) = (cell.rect, hud.hover == Some(i));
             let (stroke, a, b) = colors(&theme, cell, hover);
             let rim = outline(s, cell.active || hover);
             let radius = match cell.shape {
@@ -718,25 +717,14 @@ pub(super) fn render(
                 ..position(r)
             };
             if matches!(cell.art, Some(Art::Prompt { .. })) {
-                node.flex_direction = FlexDirection::Column;
-                node.align_items = AlignItems::FlexStart;
-                node.justify_content = JustifyContent::Center;
-                node.row_gap = px(6. * s);
+                (node.flex_direction, node.align_items, node.justify_content, node.row_gap) =
+                    (FlexDirection::Column, AlignItems::FlexStart, JustifyContent::Center, px(6. * s));
             } else if matches!(cell.art, Some(Art::Choice { .. })) {
                 node.column_gap = px(10. * s);
             } else if cell.art.as_ref().and_then(Art::swatch_label).is_some() {
                 node.flex_direction = FlexDirection::Column;
             }
-            let mut e = commands.spawn((
-                node,
-                BackgroundGradient::from(LinearGradient::new(
-                    LinearGradient::TO_BOTTOM,
-                    vec![ColorStop::new(a, percent(0)), ColorStop::new(b, percent(100))],
-                )),
-                bevel(stroke),
-                ChildOf(root),
-                Pickable::IGNORE,
-            ));
+            let mut e = commands.spawn((node, grad(a, b), bevel(stroke), ChildOf(root), Pickable::IGNORE));
             if cell.active && theme.glow > 0 {
                 e.insert(BoxShadow::new(
                     rgb(theme.accent).with_alpha(f32::from(theme.glow) / 255.),
@@ -750,179 +738,145 @@ pub(super) fn render(
             }
             let parent = e.id();
             hud.cells.push(parent);
-            if matches!(cell.art, Some(Art::Influence)) {
-                e.insert(BackgroundGradient::from(LinearGradient::new(
-                    LinearGradient::TO_RIGHT,
-                    (0..=4)
-                        .map(|i| ColorStop::new(rgb(rigging::heat_color(i as f32 / 4.)), percent(i as f32 * 25.)))
-                        .collect::<Vec<_>>(),
-                )));
-            } else if let Some(Art::Meter(label, level)) = &cell.art {
-                let length = (r.width() - 22. * s).max(1.);
-                let active = length * f32::from(*level) / 1000.;
-                for (left, width, height, tint) in [
-                    (10. * s, length, 3. * s, rgb(theme.ink)),
-                    (10. * s, active, 3. * s, rgb(theme.accent)),
-                    (6. * s + active, 8. * s, 8. * s, rgb(theme.text)),
-                ] {
-                    commands.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: px(left),
-                            bottom: px(8. * s - height * 0.5),
-                            width: px(width),
-                            height: px(height),
-                            border_radius: BorderRadius::MAX,
-                            ..default()
-                        },
-                        BackgroundColor(tint),
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
+            match &cell.art {
+                None => {}
+                Some(Art::Influence) => {
+                    e.insert(BackgroundGradient::from(LinearGradient::new(
+                        LinearGradient::TO_RIGHT,
+                        (0..=4)
+                            .map(|i| ColorStop::new(rgb(rigging::heat_color(i as f32 / 4.)), percent(i as f32 * 25.)))
+                            .collect(),
+                    )));
                 }
-                commands.spawn((
-                    Text::new(label.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(15. * s),
-                    TextColor(rgb(theme.text)),
-                    Node { margin: UiRect::bottom(px(9. * s)), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Label(value)) = &cell.art {
-                commands.spawn((
-                    Text::new(value.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(16. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Name(value)) = &cell.art {
-                commands.spawn((
-                    Text::new(value.clone()),
-                    TextFont::from(fonts.regular.clone()).with_font_size(21. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Prompt { title, body }) = &cell.art {
-                commands.spawn((
-                    Text::new(title.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(22. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                commands.spawn((
-                    Text::new(body.clone()),
-                    TextFont::from(fonts.regular.clone()).with_font_size(16. * s),
-                    TextColor(rgb(theme.text)),
-                    Node { max_width: px(r.width()), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Choice { icon, label }) = &cell.art {
-                let side = 24. * s;
-                commands.spawn((
-                    skin.node(icon, rgb(theme.text), &mut images),
-                    Node { width: px(side), height: px(side), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                commands.spawn((
-                    Text::new(label.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(17. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(key) = &cell.art {
-                let mut art = match key {
-                    Art::Glyph(name) => skin.node(name, rgb(theme.text), &mut images),
-                    Art::Part(id) if state.tools.shelf.item(id).is_none() && registry.catalog.get(id).is_none() => {
-                        skin.node("cube", rgb(theme.text), &mut images)
-                    }
-                    _ => ImageNode::new(artwork.handle(key, &registry, &state.tools.shelf, &mut images)),
-                };
-                if matches!(key, Art::Value) {
-                    art.image_mode = bevy::ui::widget::NodeImageMode::Stretch;
-                    if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
-                        let hsv = Hsva::from(Color::srgb_u8(r, g, b));
-                        art.color = Color::hsv(hsv.hue, hsv.saturation, 1.);
-                    }
-                }
-                let drawn = art_size(key, cell.shape, r, s);
-                commands.spawn((
-                    art,
-                    Node {
-                        width: px(drawn.x),
-                        height: px(drawn.y),
-                        margin: UiRect::right(px(if cell.shape == Shape::Category { 39. * s } else { 0. })),
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                if let Some(label) = key.swatch_label() {
-                    commands.spawn((
-                        Text::new(label),
-                        TextFont::from(fonts.bold.clone()).with_font_size(13. * s),
-                        TextColor(rgb(theme.text)),
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
-                }
-                if matches!(key, Art::Spectrum | Art::Value) {
-                    if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
-                        let hsv = Hsva::from(Color::srgb_u8(r, g, b));
-                        let angle = -hsv.hue.to_radians();
-                        let offset = if *key == Art::Spectrum {
-                            Vec2::from_angle(angle) * hsv.saturation * drawn.x * 0.5
-                        } else {
-                            Vec2::X * (hsv.value - 0.5) * drawn.x
-                        };
-                        let side = 13. * s;
+                Some(Art::Meter(label, level)) => {
+                    let length = (r.width() - 22. * s).max(1.);
+                    let active = length * f32::from(*level) / 1000.;
+                    for (left, width, height, tint) in [
+                        (10. * s, length, 3. * s, rgb(theme.ink)),
+                        (10. * s, active, 3. * s, rgb(theme.accent)),
+                        (6. * s + active, 8. * s, 8. * s, ink_text),
+                    ] {
                         commands.spawn((
                             Node {
                                 position_type: PositionType::Absolute,
-                                left: px((cell.rect.width() - side) * 0.5 + offset.x - border),
-                                top: px((cell.rect.height() - side) * 0.5 + offset.y - border),
-                                width: px(side),
-                                height: px(side),
-                                border: UiRect::all(px(2. * s)),
+                                left: px(left),
+                                bottom: px(8. * s - height * 0.5),
+                                width: px(width),
+                                height: px(height),
                                 border_radius: BorderRadius::MAX,
                                 ..default()
                             },
-                            BorderColor::all(Color::WHITE),
-                            BackgroundColor(Color::srgb_u8(r, g, b)),
+                            BackgroundColor(tint),
+                            Pickable::IGNORE,
+                            ChildOf(parent),
+                        ));
+                    }
+                    commands.spawn((
+                        label_bundle(label.clone(), &fonts.bold, 15. * s, ink_text, parent),
+                        Node { margin: UiRect::bottom(px(9. * s)), ..default() },
+                    ));
+                }
+                Some(Art::Label(v)) => {
+                    commands.spawn(label_bundle(v.clone(), &fonts.bold, 16. * s, ink_text, parent));
+                }
+                Some(Art::Name(v)) => {
+                    commands.spawn(label_bundle(v.clone(), &fonts.regular, 21. * s, ink_text, parent));
+                }
+                Some(Art::Prompt { title, body }) => {
+                    commands.spawn(label_bundle(title.clone(), &fonts.bold, 22. * s, ink_text, parent));
+                    commands.spawn((
+                        label_bundle(body.clone(), &fonts.regular, 16. * s, ink_text, parent),
+                        Node { max_width: px(r.width()), ..default() },
+                    ));
+                }
+                Some(Art::Choice { icon, label }) => {
+                    let side = 24. * s;
+                    commands.spawn((
+                        skin.node(icon, ink_text, &mut images),
+                        Node { width: px(side), height: px(side), ..default() },
+                        Pickable::IGNORE,
+                        ChildOf(parent),
+                    ));
+                    commands.spawn(label_bundle(label.clone(), &fonts.bold, 17. * s, ink_text, parent));
+                }
+                Some(key) => {
+                    let mut art = match key {
+                        Art::Glyph(name) => skin.node(name, ink_text, &mut images),
+                        Art::Part(id) if state.tools.shelf.item(id).is_none() && registry.catalog.get(id).is_none() => {
+                            skin.node("cube", ink_text, &mut images)
+                        }
+                        _ => ImageNode::new(artwork.handle(key, &registry, &state.tools.shelf, &mut images)),
+                    };
+                    if matches!(key, Art::Value) {
+                        art.image_mode = bevy::ui::widget::NodeImageMode::Stretch;
+                        if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
+                            let hsv = Hsva::from(Color::srgb_u8(r, g, b));
+                            art.color = Color::hsv(hsv.hue, hsv.saturation, 1.);
+                        }
+                    }
+                    let drawn = art_size(key, cell.shape, r, s);
+                    commands.spawn((
+                        art,
+                        Node {
+                            width: px(drawn.x),
+                            height: px(drawn.y),
+                            margin: UiRect::right(px(if cell.shape == Shape::Category { 39. * s } else { 0. })),
+                            ..default()
+                        },
+                        Pickable::IGNORE,
+                        ChildOf(parent),
+                    ));
+                    if let Some(label) = key.swatch_label() {
+                        commands.spawn(label_bundle(label, &fonts.bold, 13. * s, ink_text, parent));
+                    }
+                    if matches!(key, Art::Spectrum | Art::Value) {
+                        if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
+                            let hsv = Hsva::from(Color::srgb_u8(r, g, b));
+                            let offset = if *key == Art::Spectrum {
+                                Vec2::from_angle(-hsv.hue.to_radians()) * hsv.saturation * drawn.x * 0.5
+                            } else {
+                                Vec2::X * (hsv.value - 0.5) * drawn.x
+                            };
+                            let side = 13. * s;
+                            commands.spawn((
+                                Node {
+                                    border: UiRect::all(px(2. * s)),
+                                    border_radius: BorderRadius::MAX,
+                                    ..abs_box(
+                                        (cell.rect.width() - side) * 0.5 + offset.x - border,
+                                        (cell.rect.height() - side) * 0.5 + offset.y - border,
+                                        side,
+                                        side,
+                                    )
+                                },
+                                BorderColor::all(Color::WHITE),
+                                BackgroundColor(Color::srgb_u8(r, g, b)),
+                                Pickable::IGNORE,
+                                ChildOf(parent),
+                            ));
+                        }
+                    }
+                    if cell.shape == Shape::Category {
+                        let (k, side) = (r.height() / 72., 32. * r.height() / 72.);
+                        commands.spawn((
+                            skin.node("next", ink_text, &mut images),
+                            Node {
+                                position_type: PositionType::Absolute,
+                                right: px((10. * k - border).max(0.)),
+                                top: px(((r.height() - side) * 0.5 - border).max(0.)),
+                                width: px(side),
+                                height: px(side),
+                                ..default()
+                            },
                             Pickable::IGNORE,
                             ChildOf(parent),
                         ));
                     }
                 }
-                if cell.shape == Shape::Category {
-                    // The chevron belongs to the pill, so the whole capsule is one
-                    // hit target with one hover frame.
-                    let k = r.height() / 72.;
-                    let side = 32. * k;
-                    commands.spawn((
-                        skin.node("next", rgb(theme.text), &mut images),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            right: px((10. * k - border).max(0.)),
-                            top: px(((r.height() - side) * 0.5 - border).max(0.)),
-                            width: px(side),
-                            height: px(side),
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
-                }
             }
         }
         hud.items = items;
     } else if *prev_hover != hud.hover {
-        // Keep the menu hierarchy and loaded art stable as the cursor moves.
         for index in [*prev_hover, hud.hover].into_iter().flatten() {
             if let (Some(cell), Some(&entity)) = (hud.items.get(index), hud.cells.get(index)) {
                 let lit = hud.hover == Some(index);
@@ -932,19 +886,11 @@ pub(super) fn render(
                         node.border = UiRect::all(px(outline(s, cell.active || lit)));
                     }
                 }
-                commands.entity(entity).insert((
-                    bevel(border),
-                    BackgroundGradient::from(LinearGradient::new(
-                        LinearGradient::TO_BOTTOM,
-                        vec![ColorStop::new(top, percent(0)), ColorStop::new(bottom, percent(100))],
-                    )),
-                ));
+                commands.entity(entity).insert((bevel(border), grad(top, bottom)));
             }
         }
         *prev_hover = hud.hover;
     }
-    // The preview is a separate entity. Moving it never rebuilds the tray
-    // or rerasterizes a saved mesh, and it cannot intercept a drop.
     let carried = state.placing_part_id.as_ref().filter(|_| {
         state.hover_snap.is_none()
             && !state.tools.hidden
@@ -964,10 +910,7 @@ pub(super) fn render(
         let y = (pos.y - side - 12.).max(4.);
         if let Some((e, _)) = &hud.carried {
             if let Ok(mut n) = tooltip.get_mut(*e) {
-                n.left = px(x);
-                n.top = px(y);
-                n.width = px(side);
-                n.height = px(side);
+                (n.left, n.top, n.width, n.height) = (px(x), px(y), px(side), px(side));
             }
         } else if let Some(key) = hud.items.iter().find_map(|c| match &c.action {
             Some(Act::SelectPart(key)) if key == id => c.art.as_ref(),
@@ -977,22 +920,14 @@ pub(super) fn render(
             let entity = commands
                 .spawn((
                     Node {
-                        position_type: PositionType::Absolute,
-                        left: px(x),
-                        top: px(y),
-                        width: px(side),
-                        height: px(side),
                         border: UiRect::all(px(1.8)),
                         border_radius: BorderRadius::all(px(12. * s)),
-                        ..default()
+                        ..abs_box(x, y, side, side)
                     },
                     ImageNode::new(handle).with_color(Color::WHITE.with_alpha(0.76)),
                     BackgroundColor(rgb(theme.ink).with_alpha(0.81)),
                     BorderColor::all(rgb(theme.rim)),
-                    Pickable::IGNORE,
-                    UiTargetCamera(camera),
-                    GlobalZIndex(42),
-                    game::Owned,
+                    overlay_meta(camera, 42),
                 ))
                 .id();
             hud.carried = Some((entity, id.clone()));
@@ -1000,20 +935,14 @@ pub(super) fn render(
     }
     let now = time.elapsed_secs();
     if state.tools.help != hud.help {
-        hud.help = state.tools.help;
-        hud.changed = now;
+        (hud.help, hud.changed) = (state.tools.help, now);
     }
-    if let Some(message) = hud.host_notice.take() {
-        hud.message = Some((message, now + 8., true));
-    } else if let Some(message) = state.tools.notice.take() {
-        hud.message = Some((message, now + 3.8, false));
+    if let Some(message) = state.tools.notice.take() {
+        hud.message = Some((message, now + 3.8));
     }
     let pinned = state.tools.quick_help && !state.tools.hidden;
-    let notice = hud.message.as_ref().filter(|(_, until, _)| now < *until);
-    // A host instruction must remain visible even during a sculpt drag.
-    let text = if let Some((message, _, true)) = notice.filter(|_| !pinned) {
-        message.clone()
-    } else if state.tools.hidden
+    let notice = hud.message.as_ref().filter(|(_, until)| now < *until);
+    let text = if state.tools.hidden
         || state.dragging_limb_joint.is_some()
         || state.scale_drag.is_some()
         || state.tools.drag.is_some()
@@ -1030,7 +959,7 @@ pub(super) fn render(
         shortcuts(state.active_tab, Some(&state.tools))
     } else if state.tools.trash {
         "Release to remove this part".into()
-    } else if let Some((m, ..)) = notice {
+    } else if let Some((m, _)) = notice {
         m.clone()
     } else if now - hud.changed > 0.24 {
         hud.hover
@@ -1085,10 +1014,7 @@ pub(super) fn render(
                         },
                         BackgroundColor(rgb(theme.ink)),
                         BorderColor::all(rgb(theme.rim)),
-                        game::Owned,
-                        UiTargetCamera(camera),
-                        GlobalZIndex(50),
-                        Pickable::IGNORE,
+                        overlay_meta(camera, 50),
                     ))
                     .with_child((
                         Text::new(text.clone()),
@@ -1102,11 +1028,7 @@ pub(super) fn render(
         hud.tip_text = text;
     } else if let Some(e) = hud.tip {
         if let Ok(mut n) = tooltip.get_mut(e) {
-            n.left = px(x);
-            n.top = px(y);
-            n.max_width = px(width);
-            n.max_height = px(room);
+            (n.left, n.top, n.max_width, n.max_height) = (px(x), px(y), px(width), px(room));
         }
     }
 }
-

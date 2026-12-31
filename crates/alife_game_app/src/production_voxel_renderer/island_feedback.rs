@@ -122,7 +122,7 @@ pub(super) fn sync_basket(world: &mut World, destination: Option<VoxelTileCoord>
             MeshMaterial3d(ink),
             Transform::default(),
             NotShadowCaster,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
             bevy::picking::Pickable::IGNORE,
         ))
         .id();
@@ -133,10 +133,10 @@ pub(super) fn sync_basket(world: &mut World, destination: Option<VoxelTileCoord>
 pub(super) fn sync(
     mut commands: Commands,
     time: Res<Time<Real>>,
-    speech: Option<Res<crate::ProductionConversationLineageUiState>>,
+    speech: Option<Res<crate::ConversationLineageUi>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pulses: Query<(Entity, &GroundPulse, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
@@ -153,7 +153,7 @@ pub(super) fn sync(
             MeshMaterial3d(materials.add(ring_material(color))),
             Transform::default(),
             NotShadowCaster,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
             bevy::picking::Pickable::IGNORE,
         ));
     };
@@ -232,7 +232,7 @@ pub(super) fn sync(
                 MeshMaterial3d(materials.add(ring_material(color(valid)))),
                 Transform::default(),
                 NotShadowCaster,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
                 bevy::picking::Pickable::IGNORE,
             ));
         }

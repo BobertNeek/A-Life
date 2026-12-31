@@ -1,10 +1,9 @@
-//! A stored item has one owner. It cannot be smelled, eaten, fired, moved by
-//! construction, or counted as an island occupant until returned to the hand.
+//! A stored item has one owner until returned to the hand.
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredItem {
-    pub object: crate::WorldObjectSaveState,
+    pub object: crate::WorldObject,
     pub food: Option<IslandFood>,
     pub care: Option<IslandCare>,
     pub egg: Option<IslandEgg>,
@@ -13,10 +12,6 @@ pub struct StoredItem {
 }
 
 impl StoredItem {
-    pub fn awakening_remaining(&self) -> Option<u64> {
-        self.egg.as_ref().map(|egg| egg.hatch_at.raw().saturating_sub(self.stored_at.raw()))
-    }
-
     fn valid(&self, world: &HeadlessWorld, key: u64) -> bool {
         let o = &self.object;
         if o.id.raw() != key
@@ -88,10 +83,11 @@ impl HeadlessWorld {
         if state.satchel.is_empty() {
             return true;
         }
-        let mut sequences: BTreeSet<_> = self.objects.values().map(|o| o.tracking_provenance.spawn_sequence).collect();
-        state.satchel.iter().all(|(&raw, item)| {
-            item.valid(self, raw) && sequences.insert(item.object.tracking_provenance.spawn_sequence)
-        })
+        let mut seqs: BTreeSet<_> = self.objects.values().map(|o| o.tracking_provenance.spawn_sequence).collect();
+        state
+            .satchel
+            .iter()
+            .all(|(&raw, item)| item.valid(self, raw) && seqs.insert(item.object.tracking_provenance.spawn_sequence))
     }
 
     pub fn can_store_held_item(&self, id: WorldEntityId) -> bool {
@@ -110,63 +106,49 @@ impl HeadlessWorld {
             && self.autonomous_critter(id).is_none()
     }
 
-    pub fn store_held_item(&mut self, id: WorldEntityId) -> Result<(), ScaffoldContractError> {
-        if !self.can_store_held_item(id) {
-            return Err(ScaffoldContractError::InvalidActionDecision);
-        }
-        // As with village edits, commit only after all physical side records
-        // have transferred. A rejected move leaves the same hold in place.
+    pub fn store_held_item(&mut self, id: WorldEntityId) -> alife_core::ContractResult<()> {
+        bail_if!(!self.can_store_held_item(id), ContractError::InvalidActionDecision);
         let mut staged = self.clone();
         staged.release_player_hold_to(super::super::player_hand::ReleaseTo::Satchel)?;
-        let food = staged.island_food(id);
-        let care = staged.island_care(id);
+        let (food, care) = (staged.island_food(id), staged.island_care(id));
         let egg = staged.dressing_mut().eggs.remove(&id.raw());
         let resource =
             staged.ecology.resources.iter().position(|r| r.object_id == id).map(|i| staged.ecology.resources.remove(i));
-        // Removing a discarded object also clears its bed. Stowing it only
-        // changes custody, so retain the real harvest and its offering history.
         let crop = staged.ecology.orchard_beds.iter().copied().enumerate().find(|(_, b)| b.last_fruit == Some(id));
         let object = staged.editor_remove_object(id)?;
         if let Some((index, bed)) = crop {
             staged.ecology.orchard_beds[index] = bed;
         }
-        let item = StoredItem { object: object.into(), food, egg, care, resource, stored_at: staged.tick };
+        let item = StoredItem { object, food, egg, care, resource, stored_at: staged.tick };
         staged.dressing_mut().satchel.insert(id.raw(), item);
         staged.validate_island_life()?;
         *self = staged;
         Ok(())
     }
 
-    pub fn take_stored_item(&mut self, id: WorldEntityId, at: Option<Vec3f>) -> Result<(), ScaffoldContractError> {
-        if self.player_hold.is_some()
-            || self.led_creature().is_some()
-            || self.objects.len() >= self.ecology.config.max_world_objects
-        {
-            return Err(ScaffoldContractError::InvalidActionDecision);
-        }
-        let Some(item) = self.island_dressing_state().and_then(|s| s.satchel.get(&id.raw())) else {
-            return Err(ScaffoldContractError::InvalidId);
-        };
+    pub fn take_stored_item(&mut self, id: WorldEntityId, at: Option<Vec3f>) -> alife_core::ContractResult<()> {
+        bail_if!(
+            self.player_hold.is_some()
+                || self.led_creature().is_some()
+                || self.objects.len() >= self.ecology.config.max_world_objects,
+            ContractError::InvalidActionDecision
+        );
+        let item =
+            self.island_dressing_state().and_then(|s| s.satchel.get(&id.raw())).ok_or(ContractError::InvalidId)?;
         let village = self.village_snapshot();
-        // Recheck the last support, since the land can be resculpted while
-        // the item is away. Never silently release at an invalid cursor aim.
         let point = at
             .into_iter()
             .chain([item.object.position])
             .filter(|p| p.validate().is_ok())
             .find_map(|origin| self.safe_spot(&village, id, origin, item.object.radius))
-            .ok_or(ScaffoldContractError::InvalidBounds)?;
+            .ok_or(ContractError::InvalidBounds)?;
         let mut staged = self.clone();
-        let mut entry = staged.dressing_mut().satchel.remove(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let mut entry = staged.dressing_mut().satchel.remove(&id.raw()).ok_or(ContractError::InvalidId)?;
         let elapsed = staged.tick.raw() - entry.stored_at.raw();
-        let mut object: WorldObject = entry.object.into();
-        // A restored garden, new harvest or undo may now own the source label.
-        // Preserve the original tracking identity without replacing that owner.
+        let mut object = entry.object;
         let detached = staged.labels.contains_key(&object.label)
             || (entry.food.is_some() && staged.produce_slot_taken(&object.label));
         if detached {
-            // New produce can occupy the old tree slot while this fruit is
-            // packed. Use the same detached harvest identity as Undo.
             object.label = if entry.food.is_some() && object.is_gathered_produce() {
                 format!("harvest-{}", id.raw())
             } else {
@@ -174,7 +156,7 @@ impl HeadlessWorld {
             };
         }
         if staged.labels.contains_key(&object.label) || staged.objects.contains_key(&id.raw()) {
-            return Err(ScaffoldContractError::InvalidId);
+            return Err(ContractError::InvalidId);
         }
         object.position = point;
         object.grounded_physical.velocity = Vec3f::ZERO;
@@ -192,7 +174,6 @@ impl HeadlessWorld {
             staged.dressing_mut().care.insert(id.raw(), care);
         }
         if let Some(mut egg) = entry.egg.take() {
-            // Tick zero is an explicit firing instruction and has no timer.
             if egg.hatch_at != Tick::ZERO {
                 egg.hatch_at = Tick::new(egg.hatch_at.raw().saturating_add(elapsed));
             }
@@ -206,4 +187,3 @@ impl HeadlessWorld {
         Ok(())
     }
 }
-

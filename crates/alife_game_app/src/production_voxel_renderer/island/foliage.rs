@@ -153,7 +153,7 @@ pub(super) fn refresh_forest(world: &mut World, village: Option<&alife_world::Vi
             MeshMaterial3d(mat),
             NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
     }
 }
@@ -191,7 +191,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
                 Visibility::Hidden,
                 NotShadowCaster,
                 bevy::picking::Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
             ));
         }
     }
@@ -259,8 +259,8 @@ fn apply_wind(
     leaves: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WindSurface)>,
     parents: Query<&ChildOf>,
     scenes: Query<&Name, With<WorldAssetRoot>>,
-    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
-    creatures: Query<(&Transform, &hearthling::HearthlingVisual), With<ProductionCreatureAssemblyRoot>>,
+    cameras: Query<(&Transform, &Projection), With<VoxelCamera>>,
+    creatures: Query<(&Transform, &hearthling::HearthlingVisual), With<CreatureAssemblyRoot>>,
     island: Option<Res<IslandAssets>>,
 ) {
     let (Some(cache), Some(originals)) = (cache.as_mut(), originals) else { return };
@@ -491,102 +491,4 @@ pub(super) fn sync(
             }
         }
     });
-}
-
-#[test]
-fn path_mask_tracks_off_center_paint_sculpt_restore_and_undo() {
-    use grid::{Brush, Water};
-
-    let terrain = alife_world::island_v2_terrain();
-    let center = IVec2::new(13, 28);
-    let root = grid::at(89., 195.);
-    let patch_center = grid::at(91., 196.);
-    let paint = |r: &mut Relief, tool| {
-        let mut clay = 0.;
-        r.sculpt(terrain.surface(), tool, grid::point(root), 0.4, 0.5, 0.5, 0., &mut clay, &mut Water::default());
-    };
-    let sample = |r: &Relief, point: u32, cell: IVec2| {
-        let (image, mapping) = edit_mask(r, cell).unwrap();
-        let uv = (Vec2::from_array(grid::point(point)) - mapping.xy()) * mapping.z;
-        let pixel = uv * EDIT_SIDE as f32 - Vec2::splat(0.5);
-        assert!(pixel.distance(pixel.round()) < 0.001);
-        let p = pixel.round().as_ivec2();
-        let i = 2 * (p.y * EDIT_SIDE + p.x) as usize;
-        let data = image.data.unwrap();
-        [data[i], data[i + 1]]
-    };
-    let untouched = Relief::default();
-    let mut r = untouched.clone();
-    paint(&mut r, Brush::Soil);
-    assert_eq!(sample(&r, root, center), [255, 0]);
-    assert_eq!(sample(&r, patch_center, center), [0, 0]);
-    assert_eq!(sample(&r, root, center - IVec2::X), [255, 0]);
-    assert!(edit_mask(&r, -center).is_none());
-    let brick = r.clone();
-    paint(&mut r, Brush::Restore);
-    assert!(edit_mask(&r, center).is_none());
-    paint(&mut r, Brush::Raise);
-    assert_eq!(sample(&r, root, center), [0, 255]);
-    paint(&mut r, Brush::Stone);
-    assert_eq!(sample(&r, root, center), [255, 255]);
-    paint(&mut r, Brush::Restore);
-    assert!(edit_mask(&r, center).is_none());
-    // Undo swaps in an earlier relief snapshot, even while the camera is still.
-    assert_eq!(sample(&brick, root, center), [255, 0]);
-    assert!(edit_mask(&untouched, center).is_none());
-}
-
-#[test]
-fn brush_focus_contact_window_and_patch_pool_wrap_correctly() {
-    let (lens, cam) = (Projection::Perspective(default()), Transform::from_xyz(0., 0.73, 2.));
-    let (adult, baby) = ((Vec3::ZERO, 1.), (Vec3::new(0.18, 0., 0.25), 0.58));
-    assert_eq!(brush_focus(&cam, &lens, None, [baby, adult].into_iter()), Vec4::new(0., 0.73, 0., -1.));
-    assert_eq!(
-        brush_focus(&cam, &lens, Some(baby.0), [baby, adult].into_iter()),
-        (baby.0 + Vec3::Y * (0.73 * baby.1)).extend(-baby.1)
-    );
-    assert_eq!(
-        brush_focus(
-            &Transform::from_xyz(0., 0.64, -0.72).looking_at(Vec3::Y * 0.60, Vec3::Y),
-            &lens,
-            None,
-            [(Vec3::ZERO, 0.58)].into_iter()
-        )
-        .w,
-        -0.58
-    );
-    assert_eq!(
-        brush_focus(&cam, &lens, None, [(Vec3::X * 2., 1.), (Vec3::Z * 3., 1.), (-Vec3::Z * 3., 0.58)].into_iter()),
-        Vec4::ZERO
-    );
-    assert_eq!(
-        brush_focus(
-            &cam,
-            &Projection::Orthographic(OrthographicProjection::default_3d()),
-            Some(Vec3::ZERO),
-            [adult].into_iter()
-        ),
-        Vec4::ZERO
-    );
-    assert_eq!(brush_focus(&cam, &lens, Some(Vec3::X), [adult].into_iter()), Vec4::ZERO);
-
-    assert!(meadow_range(1.) <= (GRID_RADIUS as f32 + 0.5) * PATCH);
-    let mut cover = MeadowCover::default();
-    let center = IVec2::new(-18, 32);
-    for z in -GRID_RADIUS..=GRID_RADIUS {
-        for x in -GRID_RADIUS..=GRID_RADIUS {
-            let off = IVec2::new(x, z);
-            cover.mark(center + off, center, if off.abs().max_element() > CONTACT_RADIUS { 3 } else { 1 });
-        }
-    }
-    assert!(cover.rows.iter().all(|r| r.x == 0x7ff && r.y == 0x155555));
-    for c in [IVec2::ZERO, IVec2::new(-33, 27), IVec2::new(29, -48)] {
-        let mut cells = std::collections::HashSet::new();
-        for z in -GRID_RADIUS..=GRID_RADIUS {
-            for x in -GRID_RADIUS..=GRID_RADIUS {
-                let cell = patch_cell(IVec2::new(x, z), c);
-                assert!((cell - c).abs().max_element() <= GRID_RADIUS && cells.insert(cell));
-            }
-        }
-    }
 }

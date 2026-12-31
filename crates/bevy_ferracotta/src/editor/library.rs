@@ -207,32 +207,10 @@ impl PartLibrary {
         Ok(())
     }
 
-    /// Group the visible objects into one part, keeping each component as well.
-    #[cfg(feature = "standalone")]
-    pub fn import_part(&self, path: &Path) -> Result<PartBlueprint, String> {
-        if files::ext(path) == "fpart" {
-            let item = read(path)?;
-            self.keep(&item)?;
-            return Ok(item);
-        }
-        let draft = blender::ImportDraft::read(path, ferracotta_core::ImportMode::Part)?;
-        let blender::Imported::Part(p) = self.commit_import(&draft, draft.plan())? else { unreachable!() };
-        Ok(*p)
-    }
-
     /// Archive all the embedded source meshes in a card or family document.
     pub fn collect(&self, bp: &CreatureBlueprint) -> Result<(), String> {
         bp.validate().map_err(|e| e.to_string())?;
         collect(&self.base, bp)
-    }
-
-    /// Convert the visible scene to a fitted creature and keep its meshes
-    /// and a native editable PNG. Never modify the file being converted.
-    #[cfg(feature = "standalone")]
-    pub fn import_creature(&self, path: &Path) -> Result<CreatureBlueprint, String> {
-        let draft = blender::ImportDraft::read(path, ferracotta_core::ImportMode::Creature)?;
-        let blender::Imported::Creature(bp) = self.commit_import(&draft, draft.plan())? else { unreachable!() };
-        Ok(*bp)
     }
 
     /// Resolve and archive a reviewed model. Calling ImportDraft::resolve
@@ -267,8 +245,7 @@ pub fn save_part(item: &PartBlueprint, path: &Path) -> Result<(), String> {
 }
 
 pub fn read(path: &Path) -> Result<PartBlueprint, String> {
-    let mut item: PartBlueprint = serde_json::from_slice(&files::read_bytes(path)?).map_err(|e| e.to_string())?;
-    item.part.design.upgrade_legacy_palette();
+    let item: PartBlueprint = serde_json::from_slice(&files::read_bytes(path)?).map_err(|e| e.to_string())?;
     item.validate().map_err(|e| e.to_string())?;
     Ok(item)
 }
@@ -536,4 +513,3 @@ pub(super) fn remember_item(state: &mut StudioState, item: Result<PartBlueprint,
         Err(e) => state.tools.notice = Some(format!("Placed, but couldn't save a library copy • {e}")),
     }
 }
-

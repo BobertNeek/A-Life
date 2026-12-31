@@ -299,4 +299,3 @@ fn apply_jaw_hinge(tf: &mut Transform, part_id: &str, jaw: f32) {
     tf.translation += tf.rotation * (pivot - r * pivot);
     tf.rotation *= r;
 }
-

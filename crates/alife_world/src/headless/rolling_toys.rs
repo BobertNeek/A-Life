@@ -21,10 +21,10 @@ impl HeadlessWorld {
     }
 
     /// X/Z offset in ground metres, not an absolute destination and not a command to an animal.
-    pub fn roll_player_toy(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), ScaffoldContractError> {
+    pub fn roll_player_toy(&mut self, id: WorldEntityId, offset: [f32; 2]) -> alife_core::ContractResult<()> {
         let distance = offset[0].hypot(offset[1]);
         if !self.can_roll_toy(id) || !distance.is_finite() || distance < SETTLE {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         let scale = (MAX_TRAVEL / distance).min(1.0);
         self.toy_rolls.insert(id.raw(), offset.map(|v| v * scale));
@@ -33,9 +33,9 @@ impl HeadlessWorld {
 
     /// Care Dock `J` ball nudge: rolls an explicit loose ball and records it as
     /// the player's last gift without attributing Hand flicks or wild-food rolls.
-    pub fn nudge_player_ball(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), ScaffoldContractError> {
+    pub fn nudge_player_ball(&mut self, id: WorldEntityId, offset: [f32; 2]) -> alife_core::ContractResult<()> {
         if !self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Ball) {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         self.roll_player_toy(id, offset)?;
         self.record_last_player_gift(id);
@@ -185,7 +185,7 @@ impl HeadlessWorld {
 }
 
 impl crate::WorldSaveState {
-    pub(crate) fn validate_toy_rolls(&self) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_toy_rolls(&self) -> alife_core::ContractResult<()> {
         if self.toy_rolls.is_empty() {
             return Ok(());
         }
@@ -206,8 +206,7 @@ impl crate::WorldSaveState {
         if eligible == self.toy_rolls.len() && speeds_valid {
             Ok(())
         } else {
-            Err(ScaffoldContractError::InvalidActionDecision)
+            Err(ContractError::InvalidActionDecision)
         }
     }
 }
-

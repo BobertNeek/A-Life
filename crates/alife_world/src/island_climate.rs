@@ -1,4 +1,4 @@
-use alife_core::{ScaffoldContractError, Tick, Vec3f};
+use alife_core::{ContractError, Tick, Vec3f};
 use serde::{Deserialize, Serialize};
 
 use crate::{EcologyZoneId, TerrainZone, TerrainZoneKind, WorldTerrain, NURSERY_CENTER};
@@ -92,7 +92,7 @@ impl ZoneMicroclimate {
 pub const SILVER_RUN_CROSSING: [f32; 2] = [15., 130.];
 pub const SILVER_RUN_FORD: [f32; 2] = [25., 220.];
 
-pub(crate) fn zones(terrain: &WorldTerrain) -> Result<Vec<TerrainZone>, ScaffoldContractError> {
+pub(crate) fn zones(terrain: &WorldTerrain) -> alife_core::ContractResult<Vec<TerrainZone>> {
     use IslandWater::{Fresh, Salt};
     use TerrainZoneKind::{Grove, Meadow, Nest, Rocky, Wetland};
     // Lake and river form the watershed in numbered region 4.
@@ -116,7 +116,7 @@ pub(crate) fn zones(terrain: &WorldTerrain) -> Result<Vec<TerrainZone>, Scaffold
         .into_iter()
         .enumerate()
         .map(|(i, (name, map, kind, x, z, radius, warmth, wind, humidity, water))| {
-            let y = terrain.surface().height(x, z).ok_or(ScaffoldContractError::InvalidId)?;
+            let y = terrain.surface().height(x, z).ok_or(ContractError::InvalidId)?;
             let mut zone = TerrainZone::new(
                 EcologyZoneId(i as u32 + 1),
                 name,

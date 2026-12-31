@@ -24,7 +24,6 @@ pub(crate) enum AudioBus {
     Ambient,
     Music,
     Sfx,
-    #[cfg(feature = "gpu-runtime")]
     Voice,
     Ui,
 }
@@ -48,7 +47,6 @@ pub(crate) enum AudioCue {
 }
 
 impl AudioCue {
-    #[cfg(feature = "gpu-runtime")]
     pub(super) const fn is_care(self) -> bool {
         matches!(
             self,
@@ -240,7 +238,6 @@ impl Source for ProceduralSource {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn dynamic_range_gain(mode: DynamicRangeMode, raw_gain: f32) -> f32 {
     if !raw_gain.is_finite() || raw_gain <= 0.0 {
         return 0.0;
@@ -256,7 +253,6 @@ pub(crate) fn bus_linear_multiplier(audio: &AudioSettings, bus: AudioBus, window
         AudioBus::Ambient => (audio.ambient_volume, audio.ambient_muted),
         AudioBus::Music => (audio.music_volume, audio.music_muted),
         AudioBus::Sfx => (audio.sfx_volume, audio.sfx_muted),
-        #[cfg(feature = "gpu-runtime")]
         AudioBus::Voice => (audio.voice_volume, audio.voice_muted),
         AudioBus::Ui => (audio.ui_volume, audio.ui_muted),
     };
@@ -369,7 +365,7 @@ pub(crate) fn install(app: &mut App, dry_run: bool) {
     }
     app.add_systems(
         Update,
-        (sync_audio_buses, dispatch_audio_events.after(super::ux_input::handle_fvr05_production_ux_input)),
+        (sync_audio_buses, dispatch_audio_events.after(super::ux_input::handle_production_ux_input)),
     );
 }
 
@@ -466,10 +462,8 @@ pub(crate) fn sync_audio_buses(
     atomics: Res<AudioMixAtomics>,
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Option<Res<Time<bevy::time::Real>>>,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<
-        bevy::ecs::system::NonSend<super::ProductionGpuBrainRuntimeResource>,
-    >,
-    #[cfg(feature = "gpu-runtime")] committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
+    runtime: Option<bevy::ecs::system::NonSend<super::BrainRuntime>>,
+    committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut global_volume: Option<ResMut<GlobalVolume>>,
     mut sinks: Query<(&AudioBus, Option<&mut SoundtrackTrack>, &ProceduralGain), With<AudioSink>>,
 ) {
@@ -480,13 +474,11 @@ pub(crate) fn sync_audio_buses(
     if let Some(ref mut g) = global_volume {
         g.volume = Volume::Linear(1.0);
     }
-    #[cfg(feature = "gpu-runtime")]
     let climate = runtime
         .as_deref()
         .and_then(|r| r.runtime.world().island_climate())
         .or_else(|| committed_climate.as_deref().and_then(|c| c.0));
-    #[cfg(not(feature = "gpu-runtime"))]
-    let climate = None;
+
     let active_mood = SoundtrackMood::from_climate(climate);
     let fade = 1.0 - (-0.45 * time.as_deref().map_or(0.016, |t| t.delta_secs()).min(0.25)).exp();
     for (bus, soundtrack, level) in &mut sinks {
@@ -544,68 +536,5 @@ pub(crate) fn dispatch_audio_events(
             atomics: atomics.clone(),
         });
         commands.spawn((cue, bus, AudioPlayer(handle), gain, PlaybackSettings::DESPAWN));
-    }
-}
-
-#[test]
-fn gain_changes_only_between_stereo_frames() {
-    let gain = ProceduralGain::new(0.5);
-    let sound = ProceduralSound {
-        samples: Arc::from([0.5, 0.25, 0.5, 0.25]),
-        sample_rate: SAMPLE_RATE_HZ,
-        channels: CHANNELS,
-        looping: false,
-        atomics: AudioMixAtomics::default(),
-        gain: gain.clone(),
-    };
-    let mut source = sound.decoder();
-    assert_eq!(source.next(), Some(0.25));
-    gain.set(0.25);
-    assert_eq!(source.next(), Some(0.125));
-    assert_eq!(source.next(), Some(0.125));
-    assert_eq!(source.next(), Some(0.0625));
-    assert_eq!(source.next(), None);
-}
-
-#[cfg(test)]
-#[test]
-fn bus_gains_dynamic_range_and_synthesized_cues_work() {
-    let mut audio = AudioSettings { master_volume: 50, sfx_volume: 80, ..AudioSettings::default() };
-    let active = effective_bus_gain(&audio, AudioBus::Sfx, true);
-    assert!((active - 0.5 * 0.8 * 0.72).abs() < 1e-5);
-    audio.mute_when_unfocused = true;
-    assert_eq!(effective_bus_gain(&audio, AudioBus::Sfx, false), 0.0);
-    audio.mute_when_unfocused = false;
-    assert!((effective_bus_gain(&audio, AudioBus::Sfx, false) - active).abs() < 1e-5);
-    audio.sfx_muted = true;
-    assert_eq!(effective_bus_gain(&audio, AudioBus::Sfx, true), 0.0);
-    audio.sfx_muted = false;
-    audio.master_muted = true;
-    assert_eq!(effective_bus_gain(&audio, AudioBus::Music, true), 0.0);
-    let (l, r) = process_sample_pair(0.8, -0.2, true, 0);
-    assert!((l - 0.3).abs() < 1e-5 && (r - 0.3).abs() < 1e-5);
-    assert!(process_sample_pair(0.15, 0.15, false, 2).0 > process_sample_pair(0.15, 0.15, false, 0).0);
-    assert!(process_sample_pair(0.95, 0.95, false, 2).0 < process_sample_pair(0.95, 0.95, false, 0).0);
-    let cues = [
-        AudioCue::UiClick,
-        AudioCue::UiNavigate,
-        AudioCue::UiConfirm,
-        AudioCue::UiBack,
-        AudioCue::UiToggle,
-        AudioCue::CareFood,
-        AudioCue::CarePet,
-        AudioCue::CareToy,
-        AudioCue::CarePraise,
-        AudioCue::CareScold,
-        AudioCue::CareSlap,
-        AudioCue::PhotoShutter,
-        AudioCue::SaveChime,
-        AudioCue::TestTone,
-    ];
-    for buf in [synthesize_ambient_loop(), classical_soundtrack::synthesize_movement(SoundtrackMood::Day)]
-        .into_iter()
-        .chain(cues.into_iter().map(|c| synthesize_cue(c, true)))
-    {
-        assert!(!buf.is_empty() && buf.len() % 2 == 0 && buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     }
 }

@@ -198,4 +198,3 @@ fn palm_frame(dir: Vec3, side: f32) -> Quat {
     let x = Vec3::from_array(thumb);
     Quat::from_mat3(&Mat3::from_cols(x, dir.cross(x), dir)).normalize()
 }
-

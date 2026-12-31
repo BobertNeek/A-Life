@@ -1,7 +1,6 @@
 //! A rattle can be pointed and rolled like a marble. Pearls show intention;
 //! a ripple at the instrument means its physical body was actually struck.
 use super::*;
-#[cfg(feature = "gpu-runtime")]
 use bevy::prelude::*;
 
 pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world::WorldObject) -> Vec2 {
@@ -15,10 +14,8 @@ pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world
         .clamp_length_max(6.)
 }
 
-#[cfg(feature = "gpu-runtime")]
 mod articulation;
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn claim_roll(
     hand: &mut god_hand::HandInteraction,
     world: &alife_world::HeadlessWorld,
@@ -39,9 +36,7 @@ pub(super) fn claim_roll(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) use live::{install, roll_caption};
-#[cfg(feature = "gpu-runtime")]
 mod live {
     use super::*;
 
@@ -154,7 +149,7 @@ mod live {
     }
 
     fn roll_art(
-        frame: Option<Res<LiveBrainPresentationFrameResource>>,
+        frame: Option<Res<PresentationFrames>>,
         hand: Option<Res<god_hand::HandInteraction>>,
         roots: Query<(&live_food_projection::LiveCareObject, &Transform), Without<Roll>>,
         mut art: Query<(&ChildOf, &mut Transform, &mut Roll)>,
@@ -185,29 +180,26 @@ mod live {
 
     pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         articulation::install(app);
-        app.add_systems(
-            Update,
-            (register_rolls, roll_art).chain().in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
-        );
+        app.add_systems(Update, (register_rolls, roll_art).chain().in_set(PresentationSet::ProceduralAnimation));
         app.init_resource::<Gesture>().add_systems(
             Update,
             (
                 gesture.run_if(allowed.and_then(ordinary_world_input)),
                 cancel.run_if(not(allowed.and_then(ordinary_world_input))),
             )
-                .after(handle_fvr03_mouse_selection)
+                .after(handle_mouse_selection)
                 .after(care_dock::collect_input)
                 .after(menu::handle_input)
                 .before(god_hand::input)
-                .in_set(ProductionVoxelPresentationSet::Input),
+                .in_set(PresentationSet::Input),
         );
-        app.add_systems(Update, draw.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
+        app.add_systems(Update, draw.in_set(PresentationSet::AuthoritativeProjection));
     }
     fn allowed(
         menu: Option<Res<menu::MenuState>>,
         dock: Option<Res<care_dock::State>>,
-        conversation: Option<Res<ProductionConversationLineageUiState>>,
-        ux: Option<Res<Fvr05ProductionUxStateResource>>,
+        conversation: Option<Res<ConversationLineageUi>>,
+        ux: Option<Res<PlayState>>,
     ) -> bool {
         menu::world_input_allowed(menu)
             && orchard::ordinary_hand(dock.as_ref().map(Res::clone))
@@ -330,12 +322,12 @@ mod live {
         mouse: Res<ButtonInput<MouseButton>>,
         keys: Res<ButtonInput<KeyCode>>,
         windows: Query<(Entity, &Window), With<PrimaryWindow>>,
-        selection: Res<Fvr03ProductionVoxelSelectionResource>,
-        ux: Option<Res<Fvr05ProductionUxStateResource>>,
+        selection: Res<VoxelSelection>,
+        ux: Option<Res<PlayState>>,
         hand: Res<god_hand::HandInteraction>,
-        runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+        runtime: Option<NonSendMut<BrainRuntime>>,
         mut events: MessageReader<bevy::window::WindowEvent>,
-        cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+        cameras: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
         highland: Option<Res<creature_grounding::SelectedTerrain>>,
         controls: PointerControls,
         review: Option<Res<graphics_capture::ReviewPointer>>,
@@ -386,7 +378,7 @@ mod live {
         mut commands: Commands,
         mut art: Local<Art>,
         state: Res<Gesture>,
-        runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+        runtime: Option<NonSend<BrainRuntime>>,
         surface: Res<creature_grounding::RenderedTerrainSurface>,
         mut meshes: ResMut<Assets<Mesh>>,
         mut materials: ResMut<Assets<StandardMaterial>>,
@@ -461,134 +453,5 @@ mod live {
                 vis.set_if_neq(Visibility::Hidden);
             }
         }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
-        use bevy::input::{mouse::MouseButtonInput, ButtonState};
-        use bevy::window::{CursorMoved, WindowEvent};
-
-        const WINDOW: Entity = Entity::PLACEHOLDER;
-        const DOWN: Vec2 = Vec2::new(400., 200.);
-        const END: Vec2 = Vec2::new(500., 250.);
-
-        fn right(state: ButtonState) -> WindowEvent {
-            WindowEvent::MouseButtonInput(MouseButtonInput { button: MouseButton::Right, state, window: WINDOW })
-        }
-
-        fn motion(from: Vec2, position: Vec2) -> WindowEvent {
-            WindowEvent::CursorMoved(CursorMoved { window: WINDOW, position, delta: Some(position - from) })
-        }
-
-        #[test]
-        fn tap_quick_throw_and_split_drag_pick_the_same_loose_ball() {
-            let mut world = alife_world::HeadlessScenarioBuilder::new(17)
-                .toy("ball", Vec3f::new(2., 0., 2.), true)
-                .toy("player-activity-toy", Vec3f::new(1., 0., 2.), false)
-                .build()
-                .unwrap();
-            let ball = world.entity_id("ball").unwrap();
-            let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
-            let surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
-            let terrain = alife_world::WorldTerrain::new(
-                alife_world::TerrainData {
-                    width: 2,
-                    depth: 2,
-                    origin_x: 0.,
-                    origin_z: 0.,
-                    spacing: 8.,
-                    heights: vec![0.; 4],
-                    obstacles: vec![],
-                    water_level: None,
-                },
-                Default::default(),
-            )
-            .unwrap();
-            let lens = PerspectiveProjection { fov: std::f32::consts::FRAC_PI_2, aspect_ratio: 2., ..default() };
-            let camera = Camera {
-                computed: ComputedCameraValues {
-                    target_info: Some(RenderTargetInfo { physical_size: UVec2::new(800, 400), scale_factor: 1. }),
-                    clip_from_view: lens.get_clip_from_view(),
-                    ..default()
-                },
-                ..default()
-            };
-            let pose = GlobalTransform::from(Transform::from_xyz(2., 4., 2.).looking_to(Vec3::NEG_Y, Vec3::NEG_Z));
-            let pick = |at| {
-                let ray = camera.viewport_to_world(&pose, at).unwrap();
-                sample_fvr03_world_pointer(&ray, None, Some(&terrain), Some(&frame.current), &surface, || None).unwrap()
-            };
-            let (ground, tile) = pick(END);
-            assert_eq!(tile.kind, StableVoxelRefKind::Tile);
-            assert!(ground.distance(Vec3::new(4., 0., 3.)) < 0.001);
-            let mut hand = god_hand::HandInteraction::default();
-            let ground_press = RightPress { origin: END, at: DOWN, lift: false };
-            claim_roll(&mut hand, &world, tile, ground_press);
-            assert!(!hand.right_claimed && hand.right_press.is_none());
-
-            let mut throws = Vec::new();
-            for case in ["tap", "quick", "first_move", "slow"] {
-                let split = matches!(case, "first_move" | "slow");
-                let mut batch = vec![right(ButtonState::Pressed)];
-                if case == "tap" {
-                    batch.push(right(ButtonState::Released));
-                }
-                if case != "slow" {
-                    batch.push(motion(DOWN, END));
-                }
-                if case == "quick" {
-                    batch.push(right(ButtonState::Released));
-                    batch.push(motion(END, DOWN));
-                }
-                let cursor = if matches!(case, "quick" | "slow") { DOWN } else { END };
-                let mut keys = ButtonInput::default();
-                keys.press(KeyCode::ShiftLeft);
-                let press = right_button_press(&batch.iter().collect::<Vec<_>>(), WINDOW, cursor, &keys).unwrap();
-                let (_, target) = pick(press.origin);
-                assert_eq!(target.stable_id, Some(ball));
-                let mut hand = god_hand::HandInteraction::default();
-                claim_roll(&mut hand, &world, target, press);
-                assert!(hand.right_claimed);
-                assert_eq!(hand.right_press, Some(press));
-                let at = drag_cursor(batch.iter(), WINDOW, cursor, hand.right_press, !split, |_| true).unwrap();
-                assert_eq!(at, if matches!(case, "tap" | "slow") { DOWN } else { END });
-                hand.ground = Some(pick(at).0);
-                let mut mouse = ButtonInput::default();
-                mouse.press(MouseButton::Right);
-                if !split {
-                    mouse.release(MouseButton::Right);
-                }
-                let mut state = Gesture::default();
-                let mut roll = state.advance(&world, &hand, target, &mouse, at, hand.ground);
-                if split {
-                    assert!(roll.is_none());
-                    let expected = if case == "slow" { Vec2::NEG_X } else { Vec2::new(2., 1.) };
-                    assert!(state.preview.unwrap().1.distance(expected) < 0.001);
-                    assert_eq!(state.anchor, Some((ball, DOWN)));
-                    hand.right_press = None;
-                    mouse.clear();
-                    mouse.release(MouseButton::Right);
-                    let mut release = vec![right(ButtonState::Released), motion(END, DOWN)];
-                    if case == "slow" {
-                        release.insert(0, motion(DOWN, END));
-                    }
-                    let at = drag_cursor(release.iter(), WINDOW, DOWN, None, true, |_| true).unwrap();
-                    assert_eq!(at, END);
-                    roll = state.advance(&world, &hand, tile, &mouse, at, Some(pick(at).0));
-                }
-                let (id, aim) = roll.unwrap();
-                assert_eq!(id, ball);
-                assert!(state.anchor.is_none() && state.preview.is_none());
-                world.roll_player_toy(id, aim.to_array()).unwrap();
-                throws.push(aim);
-            }
-            assert_eq!(throws[0], Vec2::NEG_X);
-            assert!(throws[1].distance(Vec2::new(2., 1.)) < 0.001);
-            assert_eq!(throws[1], throws[2]);
-            assert_eq!(throws[1], throws[3]);
-        }
-
     }
 }

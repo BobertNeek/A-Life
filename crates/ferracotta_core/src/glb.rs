@@ -6,6 +6,8 @@ use crate::{
     *,
 };
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const F32: u32 = 5126;
 const U16: u32 = 5123;
@@ -67,7 +69,7 @@ struct Scene {
     parents: Vec<Option<usize>>,
     pieces: Vec<Value>,
     materials: Vec<Value>,
-    surface_mask: std::sync::Arc<Vec<Option<SurfaceTexture>>>,
+    surface_mask: Arc<Vec<Option<SurfaceTexture>>>,
     // Stop before encoding when the Studio requests editable bind geometry.
     capture: Option<(SourceMesh, rig::Rig)>,
 }
@@ -82,7 +84,7 @@ fn linear(c: f32) -> f32 {
 
 impl Scene {
     fn parent_inverse(&self, i: usize) -> [f32; 4] {
-        self.parents[i].map_or(ALIGNED, |p| inverse(self.axes[p]))
+        self.parents[i].map_or(ALIGNED, |p| quat_conj(self.axes[p]))
     }
 
     fn local_rotation(&self, i: usize, rotation: [f32; 4]) -> [f32; 4] {
@@ -175,20 +177,20 @@ impl Scene {
             let start = mesh.vertices.len() as u32;
             mesh.vertices.extend(m.positions);
             if start > 0 {
-                let finishes = std::sync::Arc::make_mut(&mut rig.surfaces);
+                let finishes = Arc::make_mut(&mut rig.surfaces);
                 finishes.resize(start as usize, None);
                 finishes.resize(mesh.vertices.len(), Some(surface));
             }
             mesh.colors.extend(m.colors.iter().map(|c| std::array::from_fn(|i| (c[i] * 255.).round() as u8)));
             mesh.triangles.extend(m.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| start + i)));
-            std::sync::Arc::make_mut(&mut rig.skin).extend(
+            Arc::make_mut(&mut rig.skin).extend(
                 m.joint_indices
                     .into_iter()
                     .zip(m.joint_weights)
                     .map(|(joints, weights)| rig::Weights { joints, weights }),
             );
             if !m.emission.is_empty() || !rig.emission.is_empty() {
-                let emission = std::sync::Arc::make_mut(&mut rig.emission);
+                let emission = Arc::make_mut(&mut rig.emission);
                 emission.resize(start as usize, 0.);
                 emission.extend(m.emission);
                 emission.resize(mesh.vertices.len(), 0.);
@@ -213,24 +215,22 @@ impl Scene {
             b.target(attribute, ARRAY_BUFFER);
         }
         let rough = |surface| {
+            use SurfaceTexture::*;
             if gloss {
-                0.15
-            } else {
-                match surface {
-                    SurfaceTexture::Metal => 0.31,
-                    SurfaceTexture::Slime => 0.19,
-                    SurfaceTexture::Crystal => 0.23,
-                    SurfaceTexture::Chitin => 0.36,
-                    SurfaceTexture::Scales => 0.51,
-                    SurfaceTexture::Fur | SurfaceTexture::Woolly => 0.94,
-                    _ => 0.67,
-                }
+                return 0.15;
+            }
+            match surface {
+                Metal => 0.31,
+                Slime => 0.19,
+                Crystal => 0.23,
+                Chitin => 0.36,
+                Scales => 0.51,
+                Fur | Woolly => 0.94,
+                _ => 0.67,
             }
         };
-        // glTF has no vertex emissive channel. Share every vertex accessor
-        // and partition just the index stream so a kiln keeps a cold frame,
-        // embers, fire and bright cores, even in a generic Blender import.
-        let mut groups = std::collections::BTreeMap::<(SurfaceTexture, usize), Vec<u32>>::new();
+        // Partition index stream by finish/emission band so vertex accessors are shared.
+        let mut groups = BTreeMap::<(SurfaceTexture, usize), Vec<u32>>::new();
         let finishes = std::mem::take(&mut self.surface_mask);
         for tri in m.indices.as_chunks::<3>().0 {
             let local = tri.map(|i| finishes.get(i as usize).copied().flatten().unwrap_or(surface));
@@ -288,7 +288,7 @@ impl Scene {
             .iter()
             .zip(self.axes)
             .map(|(&pivot, axes)| {
-                let inv = inverse(axes);
+                let inv = quat_conj(axes);
                 let [x, y, z] = quat_rotate(inv, [1., 0., 0.]);
                 let [a, b, c] = quat_rotate(inv, [0., 1., 0.]);
                 let [u, v, w] = quat_rotate(inv, [0., 0., 1.]);
@@ -311,11 +311,11 @@ impl Scene {
         let len =
             u32::try_from(28 + header.len() + self.bin.data.len()).map_err(|_| "The model is too large for a GLB")?;
         let mut out = Vec::with_capacity(len as usize);
-        out.extend(b"glTF");
-        out.extend(2u32.to_le_bytes());
-        out.extend(len.to_le_bytes());
-        out.extend((header.len() as u32).to_le_bytes());
-        out.extend(b"JSON");
+        for chunk in
+            [b"glTF".as_slice(), &2u32.to_le_bytes(), &len.to_le_bytes(), &(header.len() as u32).to_le_bytes(), b"JSON"]
+        {
+            out.extend_from_slice(chunk);
+        }
         out.append(&mut header);
         out.extend((self.bin.data.len() as u32).to_le_bytes());
         out.extend(b"BIN\0");
@@ -328,14 +328,13 @@ fn nearest(sdf: &SpineSdf, p: V) -> usize {
     let sample = sdf.sample(p);
     (usize::from(sample.primary_segment) + usize::from(sample.primary_t >= 0.5)).min(sdf.nodes().len() - 1)
 }
+fn part_quat(part: &ModularAttachment, normal: V, mirror: bool) -> [f32; 4] {
+    let [x, y, z] = part.rotation_xyz;
+    let euler = if mirror { [x, -y, -z] } else { [x, y, z] };
+    quat_mul(part.frame_quat(normal), quat_from_euler_xyz(euler))
+}
 fn at(part: &ModularAttachment, normal: V, mirror: bool, offset: V, point: V) -> V {
-    let mut euler = part.rotation_xyz;
-    if mirror {
-        euler[1] *= -1.;
-        euler[2] *= -1.;
-    }
-    let rot = quat_mul(part.frame_quat(normal), quat_from_euler_xyz(euler));
-    add(point, quat_rotate(rot, mul_elem(offset, part.scale)))
+    add(point, quat_rotate(part_quat(part, normal, mirror), mul_elem(offset, part.scale)))
 }
 fn mounted(mut m: BakedMesh, bp: &CreatureBlueprint, part: &ModularAttachment, p: V, n: V, mirror: bool) -> BakedMesh {
     part.design.deform(&mut m);
@@ -345,12 +344,7 @@ fn mounted(mut m: BakedMesh, bp: &CreatureBlueprint, part: &ModularAttachment, p
     if part.design.source.is_some() && bp.design.stamp_count() > 0 {
         bp.design.paint_target(&mut m, Some((part.id, mirror)));
     }
-    let mut euler = part.rotation_xyz;
-    if mirror {
-        euler[1] *= -1.;
-        euler[2] *= -1.;
-    }
-    let q = quat_mul(part.frame_quat(n), quat_from_euler_xyz(euler));
+    let q = part_quat(part, n, mirror);
     for (pos, normal) in m.positions.iter_mut().zip(&mut m.normals) {
         *pos = add(p, quat_rotate(q, mul_elem(*pos, part.scale)));
         *normal = quat_rotate(q, mul_elem(*normal, part.scale.map(f32::recip)));
@@ -380,16 +374,9 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
     }
     let mut scene = Scene::default();
     if capture {
-        scene.capture = Some((
-            SourceMesh {
-                vertices: vec![],
-                triangles: vec![],
-                colors: vec![],
-                rest: sdf.nodes().to_vec(),
-                contacts: vec![],
-            },
-            rig::Rig::default(),
-        ));
+        let rest = sdf.nodes().to_vec();
+        let mesh = SourceMesh { vertices: vec![], triangles: vec![], colors: vec![], rest, contacts: vec![] };
+        scene.capture = Some((mesh, rig::Rig::default()));
     }
     let mut authored = vec![];
     let mut rest = vec![];
@@ -465,12 +452,10 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
         scene.piece(&name, mesh, bones, finish, false)?;
     }
     let mut jaws = Vec::new();
-    let mut part_pivots = std::collections::HashMap::<(u32, bool), usize>::new();
+    let mut part_pivots = HashMap::<(u32, bool), usize>::new();
     let mut remaining: Vec<&ModularAttachment> =
         bp.attachments.iter().filter(|a| a.limb_chain.is_none() && bp.design.region(a).is_none()).collect();
-    // Welded regions are already emitted with the body. Use their pivot
-    // as the common origin for all children instead of each child's nearest bone.
-    let mut emitted = std::collections::BTreeSet::new();
+    let mut emitted = BTreeSet::new();
     for region in bp.attachments.iter().filter(|a| bp.design.region(a).is_some()) {
         if let Some(p) = sdf.resolve_anchor(&region.anchor, region.symmetry).first() {
             let pivot = scene.joint(
@@ -606,7 +591,7 @@ struct Animation<'a> {
     times: &'a [[f32; 1]],
     baked: bool,
     clocks: [Option<usize>; 2],
-    constants: std::collections::BTreeMap<Vec<u32>, usize>,
+    constants: BTreeMap<Vec<u32>, usize>,
     samplers: Vec<Value>,
     channels: Vec<Value>,
 }
@@ -699,9 +684,6 @@ struct Motion<'a> {
     rest: &'a [V],
     fit: rig::WalkFit,
 }
-fn inverse([x, y, z, w]: [f32; 4]) -> [f32; 4] {
-    [-x, -y, -z, w]
-}
 impl Motion<'_> {
     fn sample(
         &self,
@@ -755,8 +737,8 @@ impl Motion<'_> {
                     } else {
                         rotation
                     };
-                    positions[index].push(quat_rotate(inverse(rotation), sub(p, prev)));
-                    rotations[index].push(quat_normalize(quat_mul(inverse(rotation), next)));
+                    positions[index].push(quat_rotate(quat_conj(rotation), sub(p, prev)));
+                    rotations[index].push(quat_normalize(quat_mul(quat_conj(rotation), next)));
                     prev = p;
                     rotation = next;
                 }
@@ -806,8 +788,7 @@ impl Motion<'_> {
                 *q = scene.local_rotation(i, *q);
             }
             for j in 1..keys.len() {
-                let dot: f32 = keys[j - 1].iter().zip(keys[j]).map(|(a, b)| *a * b).sum();
-                if dot < 0. {
+                if keys[j - 1].iter().zip(keys[j]).map(|(a, b)| *a * b).sum::<f32>() < 0. {
                     keys[j] = keys[j].map(|v| -v);
                 }
             }
@@ -816,4 +797,3 @@ impl Motion<'_> {
         animation.finish(name)
     }
 }
-

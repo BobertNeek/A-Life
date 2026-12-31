@@ -172,6 +172,7 @@ pub(in crate::production_voxel_renderer) fn clear_scene_cache(world: &mut World)
 #[derive(Default)]
 struct PrewarmState {
     generation: u64,
+    ticks: u32,
     // Maps live `Arc<CreatureBlueprint>` pointers to their full 5-form digest
     // (ABA-safe via `Weak::upgrade`) so loaded saves with separate `Arc`s for
     // identical coats deduplicate cleanly.
@@ -235,7 +236,7 @@ struct PrewarmContext<'w, 's> {
     opening: Option<Res<'w, island::Opening>>,
     studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
     kiln: Option<Res<'w, kiln::Kiln>>,
-    frame: Option<Res<'w, LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<'w, PresentationFrames>>,
     config: Option<Res<'w, bevy_ferracotta::CreatureRuntimeConfig>>,
     registry: Option<Res<'w, bevy_ferracotta::CreaturePartRegistry>>,
     cache: Option<ResMut<'w, bevy_ferracotta::CreatureMeshCache>>,
@@ -245,7 +246,7 @@ struct PrewarmContext<'w, 's> {
 }
 
 type PrewarmActor<'a> = (
-    &'a Fvr04ProductionCreatureVisualMarker,
+    &'a CreatureVisualMarker,
     &'a HearthlingVisual,
     &'a Dressed,
     &'a bevy_ferracotta::CreatureVisualRig,
@@ -345,6 +346,10 @@ fn prewarm_impending_forms(ctx: PrewarmContext, actors: Query<PrewarmActor<'_>>)
     {
         return;
     }
+    state.ticks = state.ticks.wrapping_add(1);
+    if uploads == 0 && !state.ticks.is_multiple_of(8) {
+        return;
+    }
 
     let mut living = Vec::new();
     for (marker, visual, dressed, rig, tier_comp, _) in &actors {
@@ -410,8 +415,8 @@ fn prewarm_impending_forms(ctx: PrewarmContext, actors: Query<PrewarmActor<'_>>)
 }
 
 fn saved_family(world: &World, root: Entity) -> Option<Family> {
-    let id = world.get::<Fvr04ProductionCreatureVisualMarker>(root)?.organism_id;
-    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?.runtime.world();
+    let id = world.get::<CreatureVisualMarker>(root)?.organism_id;
+    let live = world.get_non_send::<BrainRuntime>()?.runtime.world();
     let form = live.island_dressing_state()?.clay_forms.get(&id.raw())?;
     form.variants.as_ref().map(|_| Family::from_forms(form.clone()))
 }
@@ -425,7 +430,7 @@ pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppear
     };
     let form = choose("Adult", false, appearance.sex() == alife_world::AppearanceSex::Male);
     let bp = family.form(form);
-    let marker = world.get::<Fvr04ProductionCreatureVisualMarker>(root);
+    let marker = world.get::<CreatureVisualMarker>(root);
     let phase = marker.map_or(0., |v| v.phase);
     let yawn_seed = marker.map_or(u64::from(appearance.palette_family), |v| v.organism_id.raw());
     let driver =
@@ -496,18 +501,12 @@ fn crown(skin: &Skin, pose: &bevy_ferracotta::ferracotta_core::SolvedCreaturePos
 
 // Run after the walk cycle and surface contact have been solved. A short
 // arm or the next footfall must not break contact with the Shaper.
-type HandCameraFilter = (With<Fvr03ProductionVoxelCamera>, Without<Fvr04ProductionCreatureVisualMarker>);
+type HandCameraFilter = (With<VoxelCamera>, Without<CreatureVisualMarker>);
 
 fn hand_contact(
     hand: Option<ResMut<god_hand::HandInteraction>>,
-    mut actors: Query<(
-        &Fvr04ProductionCreatureVisualMarker,
-        &bevy_ferracotta::CreatureVisualRig,
-        &mut Transform,
-        &Driver,
-        &Skin,
-    )>,
-    transforms: Query<&Transform, Without<Fvr04ProductionCreatureVisualMarker>>,
+    mut actors: Query<(&CreatureVisualMarker, &bevy_ferracotta::CreatureVisualRig, &mut Transform, &Driver, &Skin)>,
+    transforms: Query<&Transform, Without<CreatureVisualMarker>>,
     cameras: Query<(&Transform, &Projection), HandCameraFilter>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
 ) {
@@ -545,7 +544,7 @@ fn hand_contact(
 }
 
 type DressedActor<'a> = (
-    &'a Fvr04ProductionCreatureVisualMarker,
+    &'a CreatureVisualMarker,
     &'a mut HearthlingVisual,
     &'a mut Dressed,
     &'a mut Skin,
@@ -555,9 +554,9 @@ type DressedActor<'a> = (
 );
 
 fn project(
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    ux: Option<Res<PlayState>>,
     mut actors: Query<DressedActor<'_>>,
 ) {
     for (marker, mut v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
@@ -571,16 +570,15 @@ fn project(
         if changed {
             selection.family = Family::from_forms(saved.unwrap().clone());
         }
-        let family = selection.family.clone();
         let form = choose(v.stage, v.gestation > 0., v.appearance.sex() == alife_world::AppearanceSex::Male);
         let swapped = changed || selection.form != form;
         if swapped {
             selection.form = form;
-            *skin = Skin::new(family.form(form));
+            *skin = Skin::new(selection.family.form(form));
         }
         let mut next = driver.clone();
         next.paused = ux.as_ref().is_some_and(|ux| ux.settings.paused);
-        next.visual_scale = family.scale
+        next.visual_scale = selection.family.scale
             * match v.stage {
                 "Child" => 1.12,
                 "Adolescent" => 0.88,
@@ -623,9 +621,9 @@ fn project(
         next.body_rotation = body_rotation;
         driver.set_if_neq(next);
         tier.set_if_neq(match marker.lod {
-            Fvr04CreatureLod::FullVoxel => RenderTier::Auto,
-            Fvr04CreatureLod::CompactVoxel => RenderTier::Mid,
-            Fvr04CreatureLod::ImpostorVoxel => RenderTier::Far,
+            CreatureLod::FullVoxel => RenderTier::Auto,
+            CreatureLod::CompactVoxel => RenderTier::Mid,
+            CreatureLod::ImpostorVoxel => RenderTier::Far,
         });
     }
 }
@@ -638,4 +636,3 @@ fn set_stride(driver: &mut Driver, bp: &CreatureBlueprint, phase: f32) {
     driver.time_sec = phase * period.unwrap_or(std::f32::consts::TAU / (4.8 + driver.speed * 2.4));
     driver.paused = true;
 }
-

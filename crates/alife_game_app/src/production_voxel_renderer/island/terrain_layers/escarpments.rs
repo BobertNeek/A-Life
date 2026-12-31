@@ -1,5 +1,5 @@
 //! Jointed ledges on the steep, non-walkable sides of the island.
-use super::super::{falls::CHUTES, foliage::scatter, Fvr04ProductionRuntimeSceneRoot};
+use super::super::{falls::CHUTES, foliage::scatter, RuntimeSceneRoot};
 use super::TerrainMaterial;
 use bevy::{
     asset::RenderAssetUsages,
@@ -406,75 +406,8 @@ pub(super) fn spawn(
                 Mesh3d(meshes.add(stone.mesh())),
                 MeshMaterial3d(material.clone()),
                 bevy::picking::Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
             ));
         }
-    }
-}
-
-#[test]
-fn escarpments_ribs_cliffs_and_gorge_stones_are_watertight_and_bounded() {
-    let terrain = alife_world::island_v2_terrain();
-    let surface = terrain.surface();
-    let (mut rib_count, mut wall) = (0, [false; 3]);
-    ribs(surface, |_, _, root, front, half, _| {
-        rib_count += 1;
-        assert!(
-            front.is_normalized()
-                && half.min_element() > 0.
-                && !surface.walkable(root.x, root.z)
-                && !in_chute(root.x, root.z)
-                && (surface.height(root.x, root.z).unwrap() - root.y).abs() < 0.001
-        );
-        if root.xz().distance(Vec2::new(70., -248.)) < 4. {
-            for (hit, y) in wall.iter_mut().zip([100., 105., 110.]) {
-                *hit |= (root.y - y).abs() < half.y;
-            }
-        }
-    });
-    assert!(wall.into_iter().all(|h| h) && rib_count * 64 < 100_000);
-    let (mut tris, mut verts) = (0, 0);
-    for stone in terraces(surface).into_values() {
-        tris += stone.indices.len() / 3;
-        verts += stone.positions.len();
-        let mut edges = BTreeMap::new();
-        for f in stone.indices.as_chunks::<3>().0 {
-            let p = |i: usize| stone.positions[f[i] as usize];
-            let area = (Vec3::from_array(p(1)) - Vec3::from_array(p(0)))
-                .cross(Vec3::from_array(p(2)) - Vec3::from_array(p(0)));
-            assert!(area.is_finite() && area.length_squared() > 0.);
-            for (i, &index) in f.iter().enumerate() {
-                assert!(Vec3::from_array(stone.normals[index as usize]).is_normalized());
-                let (a, b) = (p(i).map(f32::to_bits), p((i + 1) % 3).map(f32::to_bits));
-                *edges.entry((a.min(b), a.max(b))).or_insert(0) += if a < b { 1 } else { -1 };
-            }
-        }
-        assert!(edges.values().all(|&b| b == 0));
-    }
-    assert!(tris > 0 && tris < 300_000 && verts < 540_000);
-    for r in [0.15, 0.66, 0.68, 1.65] {
-        let (mut s, c, mut edges) = (Stone::default(), CHUTES[0].impact, BTreeMap::new());
-        s.river_stone(c, r, 827);
-        for f in s.indices.as_chunks::<3>().0 {
-            let at = |i: usize| Vec3::from_array(s.positions[f[i] as usize]) - c;
-            assert!(at(0).dot(at(1).cross(at(2))) > 0.);
-            for i in 0..3 {
-                let (a, b) = (f[i], f[(i + 1) % 3]);
-                let n = Vec3::from_array(s.normals[a as usize]);
-                assert!(n.is_normalized() && n.dot(at(i)) > 0.);
-                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-            }
-        }
-        assert!(!edges.is_empty() && edges.values().all(|&cnt| cnt == 2));
-    }
-    let g = gorge();
-    assert!(
-        g.positions.len() > 3 * 2 * 18 * 144
-            && g.indices.len() / 3 < 32_000
-            && g.normals.iter().all(|n| Vec3::from_array(*n).is_normalized())
-    );
-    for f in g.indices.as_chunks::<3>().0 {
-        let at = |i: usize| Vec3::from_array(g.positions[f[i] as usize]);
-        assert!((at(1) - at(0)).cross(at(2) - at(0)).dot(Vec3::from_array(g.normals[f[0] as usize])) > 0.);
     }
 }

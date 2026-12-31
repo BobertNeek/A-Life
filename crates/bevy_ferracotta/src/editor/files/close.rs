@@ -95,4 +95,3 @@ fn on_close(
     }
     exit.write(AppExit::Success);
 }
-

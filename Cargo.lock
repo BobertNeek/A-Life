@@ -110,7 +110,6 @@ dependencies = [
 name = "alife_core"
 version = "0.1.0"
 dependencies = [
- "bincode",
  "blake3",
  "bytemuck",
  "serde",
@@ -127,6 +126,7 @@ dependencies = [
  "alife_archive",
  "alife_core",
  "alife_gpu_backend",
+ "alife_live_runtime",
  "alife_runtime",
  "alife_semantic",
  "alife_storage",
@@ -156,6 +156,27 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "wgpu",
+]
+
+[[package]]
+name = "alife_live_runtime"
+version = "0.1.0"
+dependencies = [
+ "alife_archive",
+ "alife_core",
+ "alife_gpu_backend",
+ "alife_runtime",
+ "alife_semantic",
+ "alife_storage",
+ "alife_world",
+ "blake3",
+ "ferracotta_core",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1914,16 +1935,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bincode"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
-dependencies = [
- "serde",
- "unty",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2620,6 +2631,7 @@ dependencies = [
  "ferracotta_core",
  "find-msvc-tools",
  "rfd",
+ "serde",
  "serde_json",
  "winit",
 ]
@@ -5416,12 +5428,6 @@ dependencies = [
  "proc-macro2",
  "rustc-hash 2.1.2",
 ]
-
-[[package]]
-name = "unty"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 
 [[package]]
 name = "utf8_iter"

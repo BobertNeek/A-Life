@@ -24,12 +24,8 @@ fn compact(
             continue;
         }
         *id = n as u32;
-        s.vertices[n] = s.vertices[i];
-        s.colors[n] = s.colors[i];
-        skin[n] = skin[i];
-        protected[n] = protected[i];
-        pieces[n] = pieces[i];
-        planes[n] = planes[i];
+        (s.vertices[n], s.colors[n], skin[n]) = (s.vertices[i], s.colors[i], skin[i]);
+        (protected[n], pieces[n], planes[n]) = (protected[i], pieces[i], planes[i]);
         if !heat.is_empty() {
             heat[n] = heat[i];
         }
@@ -66,7 +62,7 @@ fn extremities(s: &SourceMesh, r: &Rig) -> Vec<bool> {
     let mut outer = vec![[(f32::NEG_INFINITY, None); 12]; r.bones.len()];
     for (i, (&p, skin)) in s.vertices.iter().zip(r.skin.iter()).enumerate() {
         let Some((joint, _)) = skin.dominant() else { continue };
-        let q = skin.iter().fold([0.; 3], |sum, (j, w)| add(sum, scale(flex[j as usize].point(p), w)));
+        let q = skin.deform(p, &flex);
         let axes = p.into_iter().chain(q).flat_map(|x| [x, -x]);
         for (best, value) in outer[joint as usize].iter_mut().zip(axes) {
             if value > best.0 {
@@ -148,16 +144,14 @@ pub(super) fn reduce(s: &mut SourceMesh, r: &mut Rig, fraction: f32) -> Result<(
             let (a, b) = if protected[b] { (b, a) } else { (a, b) };
             let mid = lerp3(s.vertices[a], s.vertices[b], 0.5);
             let q = planes[a].offset(sub(mid, s.vertices[a])).combine(planes[b].offset(sub(mid, s.vertices[b])));
-            let shift = if protected[a] { sub(s.vertices[a], mid) } else { q.choose(len_sq(delta).sqrt()) };
             let p = if protected[a] {
                 s.vertices[a]
             } else {
-                let lo = min3(s.vertices[a], s.vertices[b]);
-                let hi = max3(s.vertices[a], s.vertices[b]);
-                min3(hi, max3(lo, add(mid, shift)))
+                let shift = q.choose(len_sq(delta).sqrt());
+                min3(max3(s.vertices[a], s.vertices[b]), max3(min3(s.vertices[a], s.vertices[b]), add(mid, shift)))
             };
-            let shift = sub(p, mid);
-            let cost = (q.offset(shift).error + len_sq(delta) * 0.14) * (1. + weight * 3. + pigment as f32 * 0.09);
+            let cost =
+                (q.offset(sub(p, mid)).error + len_sq(delta) * 0.14) * (1. + weight * 3. + pigment as f32 * 0.09);
             candidates.push((cost, a, b, p));
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -175,12 +169,7 @@ pub(super) fn reduce(s: &mut SourceMesh, r: &mut Rig, fraction: f32) -> Result<(
         let mut map: Vec<_> = (0..n as u32).collect();
         let mut removed = 0;
         for (_, a, b, p) in candidates {
-            // Re-rank after a fraction of the mesh has changed. Let cheap
-            // regions simplify again before consuming an expensive crease.
-            if removed >= (s.triangles.len() / 6).max(4) {
-                break;
-            }
-            if s.triangles.len() - removed <= target + 1 {
+            if removed >= (s.triangles.len() / 6).max(4) || s.triangles.len() - removed <= target + 1 {
                 break;
             }
             if used[a] || used[b] || neighbors[a].iter().filter(|v| neighbors[b].contains(v)).count() != 2 {
@@ -192,29 +181,20 @@ pub(super) fn reduce(s: &mut SourceMesh, r: &mut Rig, fraction: f32) -> Result<(
                     return true;
                 }
                 let xyz = tri.map(|v| if v as usize == a { p } else { s.vertices[v as usize] });
-                let m = normal(xyz);
-                let [x, y, z] = xyz;
-                // Reject slivers with altitude below 5% of the longest edge.
+                let (m, [x, y, z], q) = (normal(xyz), xyz, normals[i]);
                 let longest = len_sq(sub(x, y)).max(len_sq(sub(y, z))).max(len_sq(sub(x, z)));
-                if len_sq(m) < 0.0025 * longest * longest {
+                if len_sq(m) < 0.0025 * longest * longest || dot(q, m) <= 0.35 * (len_sq(q) * len_sq(m)).sqrt() {
                     return false;
                 }
-                let q = normals[i];
-                if dot(q, m) <= 0.35 * (len_sq(q) * len_sq(m)).sqrt() {
-                    return false;
-                }
-                // A closed foot or ear can still fold through the opposite side.
-                // Keep independently layered pieces free to overlap as authored.
                 let (lo, hi) = fuse::bounds(xyz.into_iter());
                 !tree.any(lo, hi, &|f| {
                     if pieces[f[0] as usize] != pieces[a] {
                         return false;
                     }
                     let other = f.map(|j| if j as usize == b { a as u32 } else { map[j as usize] });
-                    if !unique(other) || other.iter().any(|k| tri.contains(k)) {
-                        return false;
-                    }
-                    spatial::intersects(xyz, other.map(|j| s.vertices[j as usize]), (lo, hi))
+                    unique(other)
+                        && !other.iter().any(|k| tri.contains(k))
+                        && spatial::intersects(xyz, other.map(|j| s.vertices[j as usize]), (lo, hi))
                 })
             });
             if !valid {
@@ -251,17 +231,8 @@ pub(super) fn reduce(s: &mut SourceMesh, r: &mut Rig, fraction: f32) -> Result<(
     Ok(())
 }
 
-// A small pupil can share a joint with an entire head. Preserve a sample
-// of each connected piece in the 26 directions around a cube, so none
-// collapses to a sliver before the rest of the model has simplified.
 fn protect_pieces(s: &SourceMesh, mask: &mut [bool]) -> Vec<usize> {
-    let mut links = vec![Vec::new(); s.vertices.len()];
-    for &[a, b, c] in &s.triangles {
-        for (j, k) in [(a, b), (b, c), (c, a)] {
-            links[j as usize].push(k as usize);
-            links[k as usize].push(j as usize);
-        }
-    }
+    let links = mesh::adjacency(s.vertices.len(), &s.triangles).unwrap_or_default();
     let mut pieces = vec![usize::MAX; s.vertices.len()];
     let mut stack = Vec::new();
     for seed in 0..s.vertices.len() {

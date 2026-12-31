@@ -4,37 +4,30 @@ use super::*;
 use crate::terrain_lighting::PRODUCTION_CAMERA_MAX_ZOOM;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::math::{Rect, Vec2};
+use bevy::prelude::Query;
 
 pub(super) const ENCOUNTER_HEIGHT: f32 = 4.8;
 pub(super) const FIELD_HEIGHT: f32 = 9.8;
+const EDGE: f32 = 16.0;
 
-// Continue can reopen a free camera. The static scene origin is on the coast,
-// nowhere near most creatures. Frame the hand or the opening portrait once,
-// without turning on follow or carrying the previous world's selection across.
 pub(super) fn carried_position(save: &PortableSaveFile) -> Option<Vec3> {
     let held = save.world.player_hold.as_ref()?.object_id;
     let obj = save.world.objects.iter().find(|o| o.id == held && !o.consumed)?;
     Some(world_position_for_render(obj.position, save.world.terrain.is_some()))
 }
 
-// A held creature takes priority. A loose object in the hand can have a
-// different recipient on the card. Use today's tile and chunk for either
-// resident, never a stale location from the last session.
 pub(super) fn returning_portrait(
     residents: impl Iterator<Item = StableVoxelObjectRef>,
     hand: Option<WorldEntityId>,
     remembered: Option<WorldEntityId>,
 ) -> Option<StableVoxelObjectRef> {
     let mut recipient = None;
-    for resident in residents {
-        if resident.kind != StableVoxelRefKind::Creature || resident.stable_id.is_none() {
-            continue;
+    for r in residents.filter(|r| r.kind == StableVoxelRefKind::Creature && r.stable_id.is_some()) {
+        if r.stable_id == hand {
+            return Some(r);
         }
-        if resident.stable_id == hand {
-            return Some(resident);
-        }
-        if resident.stable_id == remembered {
-            recipient = Some(resident);
+        if r.stable_id == remembered {
+            recipient = Some(r);
             if hand.is_none() {
                 break;
             }
@@ -48,7 +41,7 @@ pub(super) struct Arrival {
     resident: Option<(WorldEntityId, std::sync::Arc<alife_world::Village>)>,
 }
 
-pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<Vec3>) -> Option<Arrival> {
+pub(super) fn arrival_target(prepared: &PreparedRuntimeScene, held: Option<Vec3>) -> Option<Arrival> {
     let state = &prepared.candidate.runtime_state;
     let terrain = state.terrain.as_ref().filter(|t| island::is_v2(t))?;
     let (p, resident) = if let Some(hand) = held {
@@ -58,16 +51,13 @@ pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<
         let creature = prepared.creatures.creatures.iter().find(|c| c.record.stable_ref == selected)?;
         (creature.root_transform.translation, selected.stable_id.zip(state.returning_village.clone()))
     };
-    let floor = terrain.surface().height(p.x, p.z).unwrap_or(p.y);
-    Some(Arrival { ground: Vec3::new(p.x, floor, p.z), resident })
+    Some(Arrival { ground: Vec3::new(p.x, terrain.surface().height(p.x, p.z).unwrap_or(p.y), p.z), resident })
 }
 
-// Save just the initial field relative to the resident. Follow can translate
-// it and zoom into the usual portrait without re-solving the bearing per tick.
 #[derive(Resource)]
 pub(super) struct ReturnField {
     pub id: WorldEntityId,
-    pub mode: Fvr03ProductionVoxelCameraMode,
+    pub mode: VoxelCameraMode,
     pub height: f32,
     offset: Transform,
 }
@@ -83,7 +73,7 @@ impl Arrival {
         &self,
         pose: &mut Transform,
         projection: &mut Projection,
-        mode: Fvr03ProductionVoxelCameraMode,
+        mode: VoxelCameraMode,
         extent: f32,
         distance: f32,
     ) -> Option<ReturnField> {
@@ -98,17 +88,10 @@ impl Arrival {
             }
             _ => return None,
         }
-        clear_foreground(pose, focus, village);
+        choose_bearing(pose, focus, Some(village), |_| 0);
         let offset = Transform { translation: pose.translation - self.ground, ..*pose };
         Some(ReturnField { id: *id, mode, height: island::view_height(projection), offset })
     }
-}
-
-// Meshes may still be streaming. Use the pavilion GLB's local post centres
-// and collars and the Kiln's footprint. Leave 60 cm either side of the
-// resident, preferring the usual bearing and then the smallest turn.
-fn clear_foreground(pose: &mut Transform, focus: Vec3, village: &alife_world::Village) {
-    choose_bearing(pose, focus, Some(village), |_| 0);
 }
 
 pub(super) fn choose_bearing(
@@ -123,43 +106,38 @@ pub(super) fn choose_bearing(
         let center = Vec3::new(piece.x, focus.y, piece.z);
         if piece.kind == Building::Pavilion.asset() {
             let turn = Quat::from_rotation_y(piece.yaw);
-            for x in [-3.48, 3.48] {
-                for z in [-2.84, 2.84] {
-                    obstacles.push((
-                        center + turn * Vec3::new(x, 0., z) * piece.scale,
-                        0.36 * piece.scale,
-                        3.1 * piece.scale,
-                    ));
-                }
+            for (x, z) in [(-3.48, -2.84), (-3.48, 2.84), (3.48, -2.84), (3.48, 2.84)] {
+                obstacles.push((
+                    center + turn * Vec3::new(x, 0., z) * piece.scale,
+                    0.36 * piece.scale,
+                    3.1 * piece.scale,
+                ));
             }
         } else if piece.kind == Building::Kiln.asset() {
             obstacles.push((center, piece.radius(), 1.43 * piece.scale));
         }
     }
-    let mut best = *pose;
-    let mut fewest = usize::MAX;
+    let (mut best, mut fewest) = (*pose, usize::MAX);
     for step in [0., 1., -1., 2., -2., 3., -3., 4., -4., 5., -5., 6.] {
-        let mut candidate = *pose;
+        let mut cand = *pose;
         if step != 0. {
-            revolve(&mut candidate, focus, Vec2::new(step * std::f32::consts::FRAC_PI_6, 0.));
+            revolve(&mut cand, focus, Vec2::new(step * std::f32::consts::FRAC_PI_6, 0.));
         }
-        let eye = candidate.translation - focus;
+        let eye = cand.translation - focus;
         let reach = eye.with_y(0.).length();
-        let along = eye.with_y(0.) / reach;
-        let slope = eye.y / reach;
-        if obstacles.iter().all(|&(center, radius, height)| {
+        let (along, slope) = (eye.with_y(0.) / reach, eye.y / reach);
+        let clear = obstacles.iter().all(|&(center, radius, height)| {
             let delta = center - focus;
             let depth = delta.dot(along);
             depth <= 0.
                 || depth - radius > reach
                 || (depth - radius) * slope > height
-                || delta.dot(*candidate.right()).abs() > radius + 0.60
-        }) {
-            // Prefer the smallest turn on ties, even if no view is fully clear.
-            let blocked = obstructions(&candidate);
+                || delta.dot(*cand.right()).abs() > radius + 0.60
+        });
+        if clear {
+            let blocked = obstructions(&cand);
             if blocked < fewest {
-                best = candidate;
-                fewest = blocked;
+                (best, fewest) = (cand, blocked);
                 if blocked == 0 {
                     break;
                 }
@@ -172,7 +150,7 @@ pub(super) fn choose_bearing(
 pub(super) fn arrival_view(
     pose: &mut Transform,
     projection: &mut Projection,
-    mode: Fvr03ProductionVoxelCameraMode,
+    mode: VoxelCameraMode,
     extent: f32,
     distance: f32,
     target: Vec3,
@@ -193,15 +171,11 @@ pub(super) fn arrival_view(
     }
 }
 
-// Play steps in from the island overview to the group around the hearth.
-// Keep the player's distance preset, and leave closer views and orbit alone.
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn frame_nursery(projection: &mut Projection) {
     if let Projection::Orthographic(camera) = projection {
         if let ScalingMode::FixedVertical { viewport_height } = camera.scaling_mode {
-            const NURSERY_HEIGHT: f32 = 14.;
-            if viewport_height > NURSERY_HEIGHT {
-                camera.scale *= NURSERY_HEIGHT / viewport_height;
+            if viewport_height > 14. {
+                camera.scale *= 14. / viewport_height;
             }
         }
     }
@@ -222,7 +196,6 @@ pub(super) fn frame_creature(projection: &mut Projection) {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct CameraTravel<'w> {
     map: Option<ResMut<'w, menu::island_map::Glide>>,
-    #[cfg(feature = "gpu-runtime")]
     pub(super) dock: Option<ResMut<'w, care_dock::State>>,
 }
 
@@ -231,7 +204,6 @@ impl CameraTravel<'_> {
         if let Some(map) = self.map.as_deref_mut() {
             map.cancel();
         }
-        #[cfg(feature = "gpu-runtime")]
         if let Some(dock) = self.dock.as_deref_mut() {
             dock.hand_focus = None;
             dock.framing = None;
@@ -240,12 +212,11 @@ impl CameraTravel<'_> {
 }
 
 pub(super) fn yield_map_to_focus(
-    follow: Res<Fvr04ProductionCreatureFollowResource>,
+    follow: Res<CreatureFollow>,
     map: Option<ResMut<menu::island_map::Glide>>,
-    #[cfg(feature = "gpu-runtime")] dock: Option<Res<care_dock::State>>,
+    dock: Option<Res<care_dock::State>>,
 ) {
     let focus = follow.enabled;
-    #[cfg(feature = "gpu-runtime")]
     let focus = focus || dock.is_some_and(|d| d.hand_focus.is_some());
     if focus {
         if let Some(mut map) = map {
@@ -269,44 +240,54 @@ pub(super) fn viewport_cursor(window: &Window, viewport: Rect) -> Option<Vec2> {
     window.cursor_position().filter(|p| window.focused && p.cmpge(viewport.min).all() && p.cmplt(viewport.max).all())
 }
 
-fn scroll_lines(event: &MouseWheel, scale_factor: f32) -> Option<f32> {
-    if !event.y.is_finite() {
-        return None;
+fn ortho_viewport_height(p: &OrthographicProjection, fallback: f32) -> f32 {
+    match p.scaling_mode {
+        ScalingMode::FixedVertical { viewport_height } => viewport_height,
+        _ => fallback,
     }
-    let lines = match event.unit {
-        MouseScrollUnit::Line => event.y,
-        MouseScrollUnit::Pixel => {
-            if !scale_factor.is_finite() || scale_factor <= 0.0 {
-                return None;
-            }
-            event.y / scale_factor / 100.0
-        }
-    };
-    lines.is_finite().then_some(lines)
 }
 
-fn zoom_scale(scale: f32, wheel: f32, terrain_viewport_height: Option<f32>) -> f32 {
-    let max = terrain_viewport_height.map_or(PRODUCTION_CAMERA_MAX_ZOOM, |h| 1600.0 / h);
-    let min = terrain_viewport_height.map_or(0.35, |h| ENCOUNTER_HEIGHT / h);
-    (scale * (-wheel * 0.10).exp()).clamp(min, max)
+fn horizontal_axes(rot: Quat) -> (Vec3, Vec3) {
+    ((rot * Vec3::X).with_y(0.0).normalize_or_zero(), (rot * Vec3::NEG_Z).with_y(0.0).normalize_or_zero())
+}
+
+fn drag_sensitivity(settings: Option<&super::settings_runtime::PlayerSettingsState>) -> Vec2 {
+    settings.map_or(Vec2::ONE, |s| {
+        let k = &s.live_preview().kbm;
+        Vec2::new(
+            f32::from(k.drag_sensitivity_x) * if k.invert_drag_x { -0.01 } else { 0.01 },
+            f32::from(k.drag_sensitivity_y) * if k.invert_drag_y { -0.01 } else { 0.01 },
+        )
+    })
+}
+
+fn perspective_depth(camera: &Transform, terrain: Option<&creature_grounding::SelectedTerrain>) -> f32 {
+    terrain.map_or(24.0, |t| camera.translation.distance(island::focus_on_surface(camera, t.0.surface())))
+}
+
+fn scroll_lines(event: &MouseWheel, scale_factor: f32) -> Option<f32> {
+    let lines = match event.unit {
+        MouseScrollUnit::Line => event.y,
+        MouseScrollUnit::Pixel if scale_factor.is_finite() && scale_factor > 0.0 => event.y / scale_factor / 100.0,
+        MouseScrollUnit::Pixel => return None,
+    };
+    (event.y.is_finite() && lines.is_finite()).then_some(lines)
 }
 
 pub(super) fn zoom_camera(world: &mut World) {
     world.run_system_cached(apply_zoom).expect("camera zoom system");
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
     if !ordinary_world_input(world) {
         return false;
     }
-    use bevy::prelude::Query;
     #[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
     fn camera_only(
         menu_state: Option<Res<menu::MenuState>>,
         dock: Option<Res<care_dock::State>>,
-        ux: Option<Res<Fvr05ProductionUxStateResource>>,
-        conversation: Option<Res<ProductionConversationLineageUiState>>,
+        ux: Option<Res<PlayState>>,
+        conversation: Option<Res<ConversationLineageUi>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
         hud: Option<Res<status_hud::HudInput>>,
         interactions: Query<&UiPointer>,
@@ -328,68 +309,65 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
     world.run_system_cached(camera_only).unwrap_or(false)
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
-    use crate::player_settings::GameAction;
-    if world.get_resource::<ButtonInput<KeyCode>>().is_some_and(ux_input::system_chord) {
+    use crate::player_settings::GameAction as GA;
+    use KeyCode::*;
+    if world.get_resource::<ButtonInput<KeyCode>>().is_some_and(ux_input::system_chord)
+        || matches!(
+            key,
+            Escape
+                | Enter
+                | NumpadEnter
+                | Backspace
+                | Space
+                | KeyM
+                | KeyQ
+                | Digit1
+                | Digit2
+                | Digit3
+                | F1
+                | F2
+                | F3
+                | F4
+                | F5
+                | F6
+                | F7
+                | F8
+                | F9
+                | F10
+                | F11
+                | F12
+        )
+    {
         return false;
     }
-    if matches!(
-        key,
-        KeyCode::Escape
-            | KeyCode::Enter
-            | KeyCode::NumpadEnter
-            | KeyCode::Backspace
-            | KeyCode::Space
-            | KeyCode::KeyM
-            | KeyCode::KeyQ
-            | KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::F1
-            | KeyCode::F2
-            | KeyCode::F3
-            | KeyCode::F4
-            | KeyCode::F5
-            | KeyCode::F6
-            | KeyCode::F7
-            | KeyCode::F8
-            | KeyCode::F9
-            | KeyCode::F10
-            | KeyCode::F11
-            | KeyCode::F12
-    ) {
-        return false;
-    }
-    const CAMERA_ONLY: [GameAction; 12] = [
-        GameAction::PanUp,
-        GameAction::PanDown,
-        GameAction::PanLeft,
-        GameAction::PanRight,
-        GameAction::CameraOrbit,
-        GameAction::CameraIsometric,
-        GameAction::CameraReset,
-        GameAction::FindCreature,
-        GameAction::FollowToggle,
-        GameAction::PrevCreature,
-        GameAction::NextCreature,
-        GameAction::UrgentCreature,
+    const CAMERA_ONLY: [GA; 12] = [
+        GA::PanUp,
+        GA::PanDown,
+        GA::PanLeft,
+        GA::PanRight,
+        GA::CameraOrbit,
+        GA::CameraIsometric,
+        GA::CameraReset,
+        GA::FindCreature,
+        GA::FollowToggle,
+        GA::PrevCreature,
+        GA::NextCreature,
+        GA::UrgentCreature,
     ];
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
-    let uses = |action: GameAction| {
+    let uses = |action: GA| {
         let slot = settings.map_or_else(|| action.default_slot(), |s| s.live_preview().kbm.slot_for(action));
         [slot.primary, slot.secondary].into_iter().flatten().any(|b| settings_runtime::bindable_to_keycode(b) == key)
     };
-    CAMERA_ONLY.into_iter().any(uses) && !GameAction::ALL.into_iter().any(|a| !CAMERA_ONLY.contains(&a) && uses(a))
+    CAMERA_ONLY.into_iter().any(uses) && !GA::ALL.into_iter().any(|a| !CAMERA_ONLY.contains(&a) && uses(a))
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn camera_button_action(action: crate::player_settings::GamepadAction) -> bool {
     use crate::player_settings::GamepadAction::*;
     matches!(action, NextCreature | PrevCreature | UrgentCreature | FollowToggle | ResetView)
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn is_camera_only_button(world: &World, button: bevy::input::gamepad::GamepadButton) -> bool {
     use crate::player_settings::GamepadAction;
     let Some(pad) = world.get_resource::<settings_runtime::GamepadWorldInput>() else { return false };
@@ -403,7 +381,6 @@ pub(crate) fn is_camera_only_button(world: &World, button: bevy::input::gamepad:
     matches.next().is_some_and(|a| camera_button_action(a) && pad.consumed_action(a)) && matches.next().is_none()
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn drive_camera_between_ticks(world: &mut World) {
     if station_open(world) {
         return;
@@ -419,13 +396,11 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
     {
         return;
     }
-    if world.contains_resource::<Fvr03ProductionVoxelSelectionResource>()
-        && world.contains_resource::<Fvr04ProductionCreatureFollowResource>()
-    {
-        world.run_system_cached(handle_fvr04_camera_follow_input).expect("camera follow input");
+    if world.contains_resource::<VoxelSelection>() && world.contains_resource::<CreatureFollow>() {
+        world.run_system_cached(handle_camera_follow_input).expect("camera follow input");
     }
-    if world.contains_resource::<Fvr03ProductionVoxelSceneResource>() {
-        world.run_system_cached(handle_fvr03_camera_mode_input).expect("camera mode input");
+    if world.contains_resource::<VoxelScene>() {
+        world.run_system_cached(handle_camera_mode_input).expect("camera mode input");
     }
 }
 
@@ -433,18 +408,15 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
 fn apply_zoom(
     mut wheel: bevy::prelude::MessageReader<MouseWheel>,
     mut travel: CameraTravel,
-    windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
     time: Option<Res<Time>>,
-    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
-    ui: bevy::prelude::Query<&UiPointer>,
+    follow: Option<Res<CreatureFollow>>,
+    ui: Query<&UiPointer>,
     #[cfg(feature = "production-voxel-frontend")] mut shaper: shaper::WheelInput,
-    mut cameras: bevy::prelude::Query<
-        (&mut Projection, Option<&Camera>, Option<&mut Transform>),
-        With<Fvr03ProductionVoxelCamera>,
-    >,
+    mut cameras: Query<(&mut Projection, Option<&Camera>, Option<&mut Transform>), With<VoxelCamera>>,
 ) {
     let Ok((window_entity, window)) = windows.single() else {
         wheel.clear();
@@ -467,12 +439,7 @@ fn apply_zoom(
         .sum();
     let kbm_zoom = settings.as_deref().map_or(1.0, |s| {
         let k = &s.live_preview().kbm;
-        let m = f32::from(k.zoom_sensitivity) / 100.0;
-        if k.invert_zoom {
-            -m
-        } else {
-            m
-        }
+        f32::from(k.zoom_sensitivity) * if k.invert_zoom { -0.01 } else { 0.01 }
     });
     let dt = time.as_deref().map_or(0.016, Time::delta_secs).min(0.05);
     let pad_zoom = gamepad_world.as_deref().filter(|_| window.focused).map_or(0.0, |g| g.zoom_delta * 6.0 * dt);
@@ -480,25 +447,19 @@ fn apply_zoom(
         return;
     }
     let over_ui = ui.iter().any(|i| *i != UiPointer::None);
-    // Shaper tiles use Pickable::IGNORE. Route the same normalized sample once,
-    // including when only the camera runs between simulation ticks.
     #[cfg(feature = "production-voxel-frontend")]
     let over_ui = over_ui
         || (wheel_delta != 0.
             && terrain.as_ref().is_some_and(|t| island::is_v2(&t.0))
             && shaper.capture(window, travel.dock.as_deref(), wheel_delta, pixel));
     for (mut projection, view, pose) in &mut cameras {
-        let wheel_inside = !over_ui
-            && view.is_none_or(|c| {
-                c.viewport.is_none() || viewport_cursor(window, game_viewport(window, Some(c))).is_some()
-            });
+        let viewport = game_viewport(window, view);
+        let wheel_inside =
+            !over_ui && view.is_none_or(|c| c.viewport.is_none() || viewport_cursor(window, viewport).is_some());
         let delta = pad_zoom + if wheel_inside { wheel_delta * kbm_zoom } else { 0.0 };
         if delta == 0.0 || !delta.is_finite() {
             continue;
         }
-        // Follow owns the centre of a portrait. A controller has no mouse
-        // target, so a parked pointer must not steer its zoom either.
-        let viewport = game_viewport(window, view);
         let anchor = view
             .and_then(|_| viewport_cursor(window, viewport))
             .filter(|_| pad_zoom == 0. && !follow.as_ref().is_some_and(|f| f.enabled))
@@ -517,27 +478,26 @@ fn apply_zoom(
                 }
             }
             Projection::Orthographic(camera) => {
-                let height = terrain.is_some().then_some(match camera.scaling_mode {
-                    ScalingMode::FixedVertical { viewport_height } => viewport_height,
-                    _ => 32.0,
-                });
+                let height = terrain.is_some().then(|| ortho_viewport_height(camera, 32.0));
+                let (min, max) =
+                    height.map_or((0.35, PRODUCTION_CAMERA_MAX_ZOOM), |h| (ENCOUNTER_HEIGHT / h, 1600.0 / h));
                 let old = camera.scale;
-                camera.scale = zoom_scale(old, delta, height);
+                camera.scale = (old * (-delta * 0.10).exp()).clamp(min, max);
                 if old == camera.scale {
                     continue;
                 }
                 if let (Some(((cursor, _), mut pose)), ScalingMode::FixedVertical { viewport_height }) =
                     (anchor, &camera.scaling_mode)
                 {
-                    let shift = drag_pan_world_delta(
+                    let (right, up) = (*pose.right(), *pose.up());
+                    pose.translation += drag_pan_world_delta(
                         (cursor - viewport.center()) * (camera.scale - old),
                         viewport.height(),
                         *viewport_height,
                         1.,
-                        *pose.right(),
-                        *pose.up(),
+                        right,
+                        up,
                     );
-                    pose.translation += shift;
                 }
             }
             _ => continue,
@@ -546,8 +506,6 @@ fn apply_zoom(
     }
 }
 
-// Reproject the old ground hit at the new FOV, translating parallel to
-// the ground. Never chase a sky ray or a horizon hundreds of metres away.
 fn field_zoom_shift(
     pose: &Transform,
     viewport: Rect,
@@ -556,37 +514,25 @@ fn field_zoom_shift(
     new: f32,
     terrain: &alife_world::TerrainSurface,
 ) -> Vec3 {
-    let ray = god_hand::hover_ray(pose, old, viewport.size(), (cursor - viewport.min) / viewport.size());
+    let dir = god_hand::hover_ray(pose, old, viewport.size(), (cursor - viewport.min) / viewport.size()).normalize();
     let eye = pose.translation;
-    let dir = ray.normalize();
     let Some(hit) = terrain.ray_hit(Vec3f::new(eye.x, eye.y, eye.z), Vec3f::new(dir.x, dir.y, dir.z), 80.) else {
         return Vec3::ZERO;
     };
     let pixels = (cursor - viewport.center()) * (1. - (old * 0.5).tan() / (new * 0.5).tan());
-    ground_plane_delta(pose, new, viewport, cursor, pixels, hit.y)
-        .filter(|delta| delta.length() <= 12.)
-        .unwrap_or(Vec3::ZERO)
+    ground_plane_delta(pose, new, viewport, cursor, pixels, hit.y).filter(|d| d.length() <= 12.).unwrap_or(Vec3::ZERO)
 }
 
-const EDGE: f32 = 16.0;
-
-fn camera_pan_axis(
-    keys: Vec2,
-    cursor: Option<Vec2>,
-    window_size: Vec2,
-    focused: bool,
-    keyboard_speed: f32,
-    stick: Vec2,
-) -> Vec2 {
+fn camera_pan_axis(keys: Vec2, cursor: Option<Vec2>, size: Vec2, focused: bool, speed: f32, stick: Vec2) -> Vec2 {
     if !focused {
         return Vec2::ZERO;
     }
     let mut axis = keys;
-    if let Some(c) = cursor.filter(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < window_size.x && p.y < window_size.y) {
-        axis.x += f32::from(c.x >= window_size.x - EDGE) - f32::from(c.x < EDGE);
-        axis.y += f32::from(c.y < EDGE) - f32::from(c.y >= window_size.y - EDGE);
+    if let Some(c) = cursor.filter(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < size.x && p.y < size.y) {
+        axis.x += f32::from(c.x >= size.x - EDGE) - f32::from(c.x < EDGE);
+        axis.y += f32::from(c.y < EDGE) - f32::from(c.y >= size.y - EDGE);
     }
-    let kb = axis.clamp_length_max(1.0) * keyboard_speed;
+    let kb = axis.clamp_length_max(1.0) * speed;
     if stick.length_squared() > 1e-6 {
         (kb + stick.clamp_length_max(2.0)).clamp_length_max(3.0)
     } else {
@@ -594,24 +540,23 @@ fn camera_pan_axis(
     }
 }
 
-fn drag_pan_world_delta(drag_pixels: Vec2, window_height: f32, extent: f32, scale: f32, right: Vec3, up: Vec3) -> Vec3 {
-    if !drag_pixels.is_finite()
-        || !window_height.is_finite()
-        || window_height <= 1.0
+fn drag_pan_world_delta(drag: Vec2, height: f32, extent: f32, scale: f32, right: Vec3, up: Vec3) -> Vec3 {
+    let det = right.x * up.z - right.z * up.x;
+    if !drag.is_finite()
+        || !height.is_finite()
+        || height <= 1.0
         || !extent.is_finite()
         || extent <= 0.0
         || !scale.is_finite()
         || scale <= 0.0
         || !right.is_finite()
         || !up.is_finite()
+        || !det.is_finite()
+        || det.abs() <= 1.0e-3
     {
         return Vec3::ZERO;
     }
-    let det = right.x * up.z - right.z * up.x;
-    if !det.is_finite() || det.abs() <= 1.0e-3 {
-        return Vec3::ZERO;
-    }
-    let s = Vec2::new(-drag_pixels.x, drag_pixels.y) * ((extent * scale) / window_height);
+    let s = Vec2::new(-drag.x, drag.y) * ((extent * scale) / height);
     let delta = Vec3::new((s.x * up.z - right.z * s.y) / det, 0.0, (right.x * s.y - s.x * up.x) / det);
     if delta.is_finite() {
         delta
@@ -625,14 +570,10 @@ fn field_drag_delta(pose: &Transform, fov: f32, depth: f32, pixels: Vec2, height
     if !pixels.is_finite() || !extent.is_finite() || !height.is_finite() || height <= 1.0 {
         return Vec3::ZERO;
     }
-    let right = (pose.rotation * Vec3::X).with_y(0.0).normalize_or_zero();
-    let forward = (pose.rotation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
-    let slope = pose.forward().y.abs().max(0.15);
-    (forward * (pixels.y / slope) - right * pixels.x) * (extent / height)
+    let (right, forward) = horizontal_axes(pose.rotation);
+    (forward * (pixels.y / pose.forward().y.abs().max(0.15)) - right * pixels.x) * (extent / height)
 }
 
-// Project both cursor positions onto the height we grabbed. Sampling new terrain
-// heights while crossing a cliff would pull the camera toward the cliff.
 fn ground_plane_delta(
     camera: &Transform,
     fov: f32,
@@ -642,29 +583,11 @@ fn ground_plane_delta(
     ground_y: f32,
 ) -> Option<Vec3> {
     let intersect = |pos: Vec2| {
-        let uv = (pos - viewport.min) / viewport.size();
-        let ray = god_hand::hover_ray(camera, fov, viewport.size(), uv);
+        let ray = god_hand::hover_ray(camera, fov, viewport.size(), (pos - viewport.min) / viewport.size());
         let depth = (ground_y - camera.translation.y) / ray.y;
         (ray.y < -0.05 && (0.0..=2600.0).contains(&depth)).then_some(ray * depth)
     };
     Some((intersect(cursor - pixels)? - intersect(cursor)?).with_y(0.0))
-}
-
-fn sample_drag_delta(anchor: &mut Option<Vec2>, cursor: Option<Vec2>, active: bool, fresh_press: bool) -> Vec2 {
-    if !active || fresh_press {
-        *anchor = None;
-    }
-    let Some(cursor) = cursor.filter(|p| active && p.is_finite()) else {
-        *anchor = None;
-        return Vec2::ZERO;
-    };
-    let delta = anchor.map_or(Vec2::ZERO, |prev| cursor - prev);
-    *anchor = Some(cursor);
-    if delta.is_finite() {
-        delta
-    } else {
-        Vec2::ZERO
-    }
 }
 
 struct Orbit {
@@ -673,8 +596,6 @@ struct Orbit {
     focus: Vec3,
 }
 
-// A single fixed pivot prevents the view climbing a hill as the camera turns.
-// Keep a level horizon and never flip over or look up from below the island.
 fn revolve(camera: &mut Transform, pivot: Vec3, angles: Vec2) {
     let radius = camera.translation.distance(pivot);
     if !angles.is_finite() || !radius.is_finite() || radius < 0.01 {
@@ -692,8 +613,8 @@ pub(super) struct DragInput<'w, 's> {
     middle: Local<'s, Option<Vec2>>,
     orbit: Local<'s, Option<Orbit>>,
     edge_armed: Local<'s, bool>,
-    selection: Option<Res<'w, Fvr03ProductionVoxelSelectionResource>>,
-    ui: bevy::prelude::Query<'w, 's, &'static UiPointer>,
+    selection: Option<Res<'w, VoxelSelection>>,
+    ui: Query<'w, 's, &'static UiPointer>,
     frame: Local<'s, Option<u32>>,
     hand: Option<ResMut<'w, god_hand::HandInteraction>>,
     #[cfg(feature = "production-voxel-frontend")]
@@ -723,17 +644,17 @@ pub(super) fn pan_camera(
     mut travel: CameraTravel,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
     time: Res<Time>,
-    windows: bevy::prelude::Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    scene: Res<VoxelScene>,
+    mut follow: ResMut<CreatureFollow>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    mut cameras: bevy::prelude::Query<(&mut Transform, &Projection, Option<&Camera>), With<Fvr03ProductionVoxelCamera>>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    mut cameras: Query<(&mut Transform, &Projection, Option<&Camera>), With<VoxelCamera>>,
+    ux: Option<Res<PlayState>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
-    #[cfg(feature = "gpu-runtime")] conversation: Option<Res<crate::ProductionConversationLineageUiState>>,
+    conversation: Option<Res<crate::ConversationLineageUi>>,
 ) {
-    use crate::player_settings::{GameAction, GamepadAction};
+    use crate::player_settings::{GameAction as GA, GamepadAction as PA};
     if let Some(frame) = frame {
         if drag.frame.is_some_and(|p| p.wrapping_add(1) != frame.0)
             && !mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Left))
@@ -742,80 +663,60 @@ pub(super) fn pan_camera(
         }
         *drag.frame = Some(frame.0);
     }
-    #[cfg(feature = "gpu-runtime")]
     if conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts()) {
         drag.cancel();
         return;
     }
     let s_ref = settings.as_deref();
-    let player_mode = ux.as_ref().is_none_or(|s| !s.debug_mode);
     let idle_keys = ButtonInput::default();
     let keys = ux_input::player_keys(&keyboard, &idle_keys);
     let snap = [
-        GameAction::FindCreature,
-        GameAction::FollowToggle,
-        GameAction::PrevCreature,
-        GameAction::NextCreature,
-        GameAction::CameraReset,
-        GameAction::CameraOrbit,
-        GameAction::CameraIsometric,
+        GA::FindCreature,
+        GA::FollowToggle,
+        GA::PrevCreature,
+        GA::NextCreature,
+        GA::CameraReset,
+        GA::CameraOrbit,
+        GA::CameraIsometric,
     ]
     .into_iter()
     .any(|a| super::settings_runtime::is_action_just_pressed(s_ref, keys, a))
         || gamepad_world.as_deref().is_some_and(|p| {
-            [
-                GamepadAction::FollowToggle,
-                GamepadAction::PrevCreature,
-                GamepadAction::NextCreature,
-                GamepadAction::ResetView,
-                GamepadAction::UrgentCreature,
-            ]
-            .into_iter()
-            .any(|a| p.consumed_action(a))
+            [PA::FollowToggle, PA::PrevCreature, PA::NextCreature, PA::ResetView, PA::UrgentCreature]
+                .into_iter()
+                .any(|a| p.consumed_action(a))
         })
-        || (player_mode && super::settings_runtime::is_action_just_pressed(s_ref, keys, GameAction::UrgentCreature));
-    if snap {
-        drag.cancel();
-        return;
-    }
-
+        || (ux.as_ref().is_none_or(|s| !s.debug_mode)
+            && super::settings_runtime::is_action_just_pressed(s_ref, keys, GA::UrgentCreature));
     let Ok(window) = windows.single() else {
         drag.cancel();
         return;
     };
-    if !window.focused || keyboard.just_pressed(KeyCode::Escape) {
+    if snap || !window.focused || keyboard.just_pressed(KeyCode::Escape) {
         drag.cancel();
         return;
     }
     let viewport = game_viewport(window, cameras.iter().find_map(|(_, _, v)| v));
     let cursor = viewport_cursor(window, viewport).filter(|_| drag.ui.iter().all(|i| *i == UiPointer::None));
     if cursor.is_none() {
-        // Never turn a trip across the HUD or another monitor into one
-        // enormous drag sample on re-entry.
         drag.cancel();
     }
     let button = |b| mouse.as_ref().is_some_and(|m| m.just_pressed(b));
     if cursor.is_some() && (button(MouseButton::Left) || button(MouseButton::Right)) {
-        // Stop a pending map or orchard glide at button-down. Waiting for
-        // drag slop or the hold timer moves the target out from under us.
         travel.interrupt();
     }
     let alt = keyboard.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
-    // A fresh press cannot inherit the last right drag's pivot, even
-    // when the intervening release arrived in this same input batch.
     if button(MouseButton::Right) && drag.orbit.as_ref().is_some_and(|o| o.button == MouseButton::Right) {
         *drag.orbit = None;
     }
     let right_on_ground = button(MouseButton::Right)
-        && !fvr05_overlay_modifier_pressed(&keyboard)
+        && !overlay_modifier_pressed(&keyboard)
         && drag.hand.as_ref().is_none_or(|h| !h.right_claimed)
         && drag.selection.as_ref().and_then(|s| s.hovered).is_none_or(|h| h.kind == StableVoxelRefKind::Tile);
     #[cfg(feature = "production-voxel-frontend")]
     let right_on_ground = right_on_ground && !drag.tray.as_deref().is_some_and(shaper::Tray::captured);
-    // Shaper consumes the button edges in Update, so a stale hover from
-    // before editing cannot claim this turn for a creature or a toy.
     #[cfg(feature = "production-voxel-frontend")]
-    let shaping = if let Some(tray) = drag.tray.as_deref_mut().filter(|t| t.captured()) {
+    let shaping = drag.tray.as_deref_mut().filter(|t| t.captured()).and_then(|tray| {
         let sample = tray
             .turn_sample(window.cursor_position())
             .filter(|(origin, at)| cursor.is_some() && viewport.contains(*origin) && viewport.contains(*at));
@@ -823,19 +724,15 @@ pub(super) fn pan_camera(
             *drag.orbit = None;
         }
         sample
-    } else {
-        None
-    };
+    });
     #[cfg(not(feature = "production-voxel-frontend"))]
     let shaping: Option<(Vec2, Vec2)> = None;
     let right_on_ground = right_on_ground || (shaping.is_some() && drag.orbit.is_none());
-    // Decide who owns the gesture on the first frame. Crossing a creature
-    // during a turn must not lead it, and walking off one must not turn.
     if (right_on_ground || (alt && button(MouseButton::Middle)))
         && drag.hand.as_ref().is_none_or(|h| h.held.is_none() && h.leading.is_none())
         && !mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Left))
     {
-        let start = shaping.filter(|_| right_on_ground).map(|(origin, _)| origin).or(cursor);
+        let start = shaping.filter(|_| right_on_ground).map(|(o, _)| o).or(cursor);
         if let (Some(cursor), Some((camera, _, _))) = (start, cameras.iter().next()) {
             let focus = terrain.as_ref().map_or_else(
                 || camera.translation + *camera.forward() * (camera.translation.y / (-camera.forward().y).max(0.1)),
@@ -864,14 +761,7 @@ pub(super) fn pan_camera(
                 if delta.length_squared() > 0. {
                     follow.enabled = false;
                     travel.interrupt();
-                    let (sx, sy) = s_ref.map_or((1., 1.), |s| {
-                        let k = &s.live_preview().kbm;
-                        (
-                            f32::from(k.drag_sensitivity_x) * if k.invert_drag_x { -0.01 } else { 0.01 },
-                            f32::from(k.drag_sensitivity_y) * if k.invert_drag_y { -0.01 } else { 0.01 },
-                        )
-                    });
-                    let angles = delta * Vec2::new(4.2 * sx, 2.25 * sy) / viewport.height().max(1.);
+                    let angles = delta * drag_sensitivity(s_ref) * Vec2::new(4.2, 2.25) / viewport.height().max(1.);
                     for (mut camera, _, _) in &mut cameras {
                         revolve(&mut camera, turn.focus, angles);
                     }
@@ -898,24 +788,27 @@ pub(super) fn pan_camera(
     if released {
         drag.cancel();
     }
-    let middle_delta = sample_drag_delta(
-        &mut drag.middle,
-        cursor,
-        middle_dragging,
-        mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Middle)),
-    );
+    let middle_delta = if !middle_dragging || button(MouseButton::Middle) {
+        *drag.middle = cursor.filter(|p| middle_dragging && p.is_finite());
+        Vec2::ZERO
+    } else if let Some(c) = cursor.filter(|p| p.is_finite()) {
+        let d = drag.middle.replace(c).map_or(Vec2::ZERO, |prev| c - prev);
+        if d.is_finite() {
+            d
+        } else {
+            Vec2::ZERO
+        }
+    } else {
+        *drag.middle = None;
+        Vec2::ZERO
+    };
     if middle_dragging || ground.is_some() {
         *drag.edge_armed = false;
         let drag_delta = ground.map_or(middle_delta, |(d, _)| d);
         if drag_delta == Vec2::ZERO {
             return;
         }
-        let scaled = s_ref.map_or(drag_delta, |s| {
-            let k = &s.live_preview().kbm;
-            let sx = f32::from(k.drag_sensitivity_x) / 100.0 * if k.invert_drag_x { -1.0 } else { 1.0 };
-            let sy = f32::from(k.drag_sensitivity_y) / 100.0 * if k.invert_drag_y { -1.0 } else { 1.0 };
-            Vec2::new(drag_delta.x * sx, drag_delta.y * sy)
-        });
+        let scaled = drag_delta * drag_sensitivity(s_ref);
         let base_extent = production_camera_extent(scene.profile_id);
         for (mut camera, projection, _) in &mut cameras {
             let h = viewport.height();
@@ -924,18 +817,16 @@ pub(super) fn pan_camera(
                     .zip(cursor)
                     .and_then(|((_, y), pos)| ground_plane_delta(&camera, p.fov, viewport, pos, scaled, y))
                     .unwrap_or_else(|| {
-                        let depth = terrain.as_ref().map_or(24.0, |t| {
-                            camera.translation.distance(island::focus_on_surface(&camera, t.0.surface()))
-                        });
-                        field_drag_delta(&camera, p.fov, depth, scaled, h)
+                        field_drag_delta(&camera, p.fov, perspective_depth(&camera, terrain.as_deref()), scaled, h)
                     }),
-                Projection::Orthographic(p) => {
-                    let ext = match p.scaling_mode {
-                        ScalingMode::FixedVertical { viewport_height } => viewport_height,
-                        _ => base_extent,
-                    };
-                    drag_pan_world_delta(scaled, h, ext, p.scale, camera.rotation * Vec3::X, camera.rotation * Vec3::Y)
-                }
+                Projection::Orthographic(p) => drag_pan_world_delta(
+                    scaled,
+                    h,
+                    ortho_viewport_height(p, base_extent),
+                    p.scale,
+                    camera.rotation * Vec3::X,
+                    camera.rotation * Vec3::Y,
+                ),
                 _ => Vec3::ZERO,
             };
             if delta != Vec3::ZERO {
@@ -947,13 +838,8 @@ pub(super) fn pan_camera(
         return;
     }
     let pressed = |a| f32::from(super::settings_runtime::is_action_pressed(s_ref, keys, a));
-    let keys = Vec2::new(
-        pressed(GameAction::PanRight) - pressed(GameAction::PanLeft),
-        pressed(GameAction::PanUp) - pressed(GameAction::PanDown),
-    );
+    let keys = Vec2::new(pressed(GA::PanRight) - pressed(GA::PanLeft), pressed(GA::PanUp) - pressed(GA::PanDown));
     let pad_pan = gamepad_world.as_deref().map_or(Vec2::ZERO, |g| g.pan);
-    // Enter the edge from the game area. A parked cursor at launch, after
-    // Home/Tab, or after returning from a panel must not steal the camera.
     let edge = s_ref.is_none_or(|s| s.live_preview().kbm.edge_scrolling)
         && !ux_input::system_chord(&keyboard)
         && !mouse.as_ref().is_some_and(|m| m.get_pressed().next().is_some())
@@ -978,24 +864,17 @@ pub(super) fn pan_camera(
     }
     travel.interrupt();
     follow.enabled = false;
+    let base_extent = production_camera_extent(scene.profile_id);
+    let step = 0.55 * time.delta_secs().min(0.05);
     for (mut camera, projection, _) in &mut cameras {
         let height = match projection {
-            Projection::Orthographic(p) => match p.scaling_mode {
-                ScalingMode::FixedVertical { viewport_height } => viewport_height * p.scale,
-                _ => production_camera_extent(scene.profile_id) * p.scale,
-            },
+            Projection::Orthographic(p) => ortho_viewport_height(p, base_extent) * p.scale,
             Projection::Perspective(p) => {
-                let depth = terrain
-                    .as_ref()
-                    .map_or(24., |t| camera.translation.distance(island::focus_on_surface(&camera, t.0.surface())));
-                (2. * depth * (0.5 * p.fov).tan()).clamp(ENCOUNTER_HEIGHT, 80.)
+                (2. * perspective_depth(&camera, terrain.as_deref()) * (0.5 * p.fov).tan()).clamp(ENCOUNTER_HEIGHT, 80.)
             }
-            _ => production_camera_extent(scene.profile_id),
+            _ => base_extent,
         };
-        let dist = height * 0.55 * time.delta_secs().min(0.05);
-        let right = (camera.rotation * Vec3::X).with_y(0.0).normalize_or_zero();
-        let forward = (camera.rotation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
-        camera.translation += (right * axis.x + forward * axis.y) * dist;
+        let (right, forward) = horizontal_axes(camera.rotation);
+        camera.translation += (right * axis.x + forward * axis.y) * (height * step);
     }
 }
-

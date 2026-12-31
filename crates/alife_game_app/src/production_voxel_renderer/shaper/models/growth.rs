@@ -77,7 +77,7 @@ impl Nursery {
                 leaves,
                 NotShadowCaster,
                 Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
             ))
             .id()
     }

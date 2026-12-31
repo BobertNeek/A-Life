@@ -1,7 +1,8 @@
-//! Physical hand manipulation and atomic Eat acquire-and-first-bite; no activity preference.
+//! Physical hand manipulation and atomic Eat acquire-and-first-bite.
 use super::*;
+use alife_core::ContractError::InvalidId;
+use alife_core::ContractResult;
 
-/// Explicit protocol identifier for single-step reach-gated Eat (atomic acquire + first normal bite).
 pub const EAT_INTERACTION_PROTOCOL: &str = "single_eat_acquire_first_bite_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,126 +30,112 @@ pub struct GripTransfer {
     pub kind: GripTransferKind,
 }
 
+fn transfer(
+    object: WorldEntityId,
+    previous_owner: Option<OrganismId>,
+    new_owner: Option<OrganismId>,
+    previous_position: Vec3f,
+    new_position: Vec3f,
+    kind: GripTransferKind,
+) -> GripTransfer {
+    GripTransfer { object, previous_owner, new_owner, previous_position, new_position, kind }
+}
+
 impl HeadlessWorld {
     pub(super) fn activity_grip_available(&self, organism: OrganismId, target: WorldEntityId) -> bool {
-        let mut held = self.objects.values().filter(|object| !object.consumed && object.carried_by == Some(organism));
-        let Some(object) = held.next() else {
-            return true;
-        };
-        // Provenance is historical evidence, not a veto on physical release.
+        let mut held = self.objects.values().filter(|o| !o.consumed && o.carried_by == Some(organism));
+        let Some(object) = held.next() else { return true };
         held.next().is_none()
             && (object.id == target || self.hand_placement(organism, object.id, Some(target)).is_some())
     }
 
-    /// Atomic reach-gated Eat on food:
-    /// - If unheld and legal, places any existing held item safely, physically picks up
-    ///   the exact target to the carry grip, and takes its exact first normal bite in one
-    ///   manipulation interval (0.06 effort, -0.03 pickup energy/ATP). Remaining multi-bite
-    ///   food stays held (`activity_hold = true`).
-    /// - If already held, takes the next normal bite unchanged (0.03 effort, no pickup cost).
-    ///
-    /// All validation and fallible receipt construction complete before mutating world state.
+    fn stage_placed_object(&self, held: WorldEntityId, position: Vec3f) -> ContractResult<(WorldObject, GripTransfer)> {
+        position.validate()?;
+        let mut object = self.objects.get(&held.raw()).ok_or(InvalidId)?.clone();
+        let xfer = transfer(held, object.carried_by, None, object.position, position, GripTransferKind::Placed);
+        object.grounded_physical.velocity = subtract(position, object.position);
+        object.position = position;
+        object.carried_by = None;
+        object.activity_hold = false;
+        Ok((object, xfer))
+    }
+
     pub(super) fn execute_eat_food(
         &mut self,
         command: ActionCommand,
         agent: WorldEntityId,
         target: WorldEntityId,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
-        let actor = self.objects.get(&agent.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let object = self.objects.get(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+    ) -> ContractResult<HeadlessActionResult> {
+        let actor = self.objects.get(&agent.raw()).ok_or(InvalidId)?;
+        let object = self.objects.get(&target.raw()).ok_or(InvalidId)?;
         let already_held = object.carried_by == Some(command.organism_id);
-        let has_manipulation = self
-            .organism_registry
-            .get(command.organism_id)
-            .is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0);
-        let has_ingestion = self
-            .organism_registry
-            .get(command.organism_id)
-            .is_none_or(|record| record.embodiment().effector_gain(EffectorCapability::Ingestion) > 0.0);
+        let reg = self.organism_registry.get(command.organism_id);
         let valid = object.kind == WorldObjectKind::Food
             && actor.organism_id == Some(command.organism_id)
             && !actor.consumed
-            && self.organism_registry.get(command.organism_id).is_none_or(|record| record.lifecycle().is_alive())
-            && has_manipulation
-            && has_ingestion
+            && reg.is_none_or(|r| {
+                r.lifecycle().is_alive()
+                    && r.embodiment().effector_gain(EffectorCapability::Manipulation) > 0.0
+                    && r.embodiment().effector_gain(EffectorCapability::Ingestion) > 0.0
+            })
             && !object.consumed
             && self.player_held_object() != Some(target)
             && object.carried_by.is_none_or(|owner| owner == command.organism_id)
             && self.physical_contact_reachable(actor.position, object.position)
-            // Validate physical capability, not hidden desirability. Ingesting
-            // harmful food retains its ordinary measured consequences.
             && self.grasp_target_is_reachable(command.organism_id, agent, target);
         if !valid {
             return self.hand_preparation_failure(command, target);
         }
-        let (held, multiple_held) = {
-            let mut held = self
-                .objects
-                .values()
-                .filter(|object| !object.consumed && object.carried_by == Some(command.organism_id));
-            (held.next().map(|object| object.id), held.next().is_some())
-        };
-        if multiple_held {
+        let mut held_iter = self.objects.values().filter(|o| !o.consumed && o.carried_by == Some(command.organism_id));
+        let held = held_iter.next().map(|o| o.id);
+        if held_iter.next().is_some() {
             return self.hand_preparation_failure(command, target);
         }
-        let target_prev_pos = object.position;
-        let nutrition = object.nutrition;
-        let pain = object.hazard_pain;
-        let repair = object.ingested_repair_v1;
-        let taste = object.grounded_physical.chemical[2];
+        let (target_prev_pos, nutrition, pain, repair, taste) = (
+            object.position,
+            object.nutrition,
+            object.hazard_pain,
+            object.ingested_repair_v1,
+            object.grounded_physical.chemical[2],
+        );
         let (fraction, finished) = self.island_bite_preview(target).unwrap_or((1.0, true));
         let mut profile = OutcomeProfile::food(nutrition * fraction, pain * fraction);
         profile.body_event.ingested_repair_v1 = repair * fraction;
-        let mut staged_placement: Option<(WorldEntityId, WorldObject)> = None;
-        let mut grip: Option<Vec3f> = None;
-        let mut transfers = Vec::with_capacity(3);
-        let mut touched = Vec::with_capacity(2);
+        let (mut staged_placement, mut grip) = (None, None);
+        let (mut transfers, mut touched) = (Vec::with_capacity(3), Vec::with_capacity(2));
         let effort = if !already_held {
             if let Some(held_id) = held.filter(|id| *id != target) {
                 let Some(position) = self.hand_placement(command.organism_id, held_id, Some(target)) else {
                     return self.hand_preparation_failure(command, target);
                 };
-                position.validate()?;
-                let mut placed = self.objects.get(&held_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.clone();
-                transfers.push(GripTransfer {
-                    object: held_id,
-                    previous_owner: placed.carried_by,
-                    new_owner: None,
-                    previous_position: placed.position,
-                    new_position: position,
-                    kind: GripTransferKind::Placed,
-                });
-                placed.grounded_physical.velocity = subtract(position, placed.position);
-                placed.position = position;
-                placed.carried_by = None;
-                placed.activity_hold = false;
+                let (placed, xfer) = self.stage_placed_object(held_id, position)?;
+                transfers.push(xfer);
                 touched.push(held_id);
                 staged_placement = Some((held_id, placed));
             }
-            let actor = self.objects.get(&agent.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+            let actor = self.objects.get(&agent.raw()).ok_or(InvalidId)?;
             let carry_grip = self.carry_grip(actor.position, actor.body_yaw);
             carry_grip.validate()?;
             grip = Some(carry_grip);
-            transfers.push(GripTransfer {
-                object: target,
-                previous_owner: None,
-                new_owner: Some(command.organism_id),
-                previous_position: target_prev_pos,
-                new_position: carry_grip,
-                kind: GripTransferKind::Acquired,
-            });
+            transfers.push(transfer(
+                target,
+                None,
+                Some(command.organism_id),
+                target_prev_pos,
+                carry_grip,
+                GripTransferKind::Acquired,
+            ));
             if finished {
-                transfers.push(GripTransfer {
-                    object: target,
-                    previous_owner: Some(command.organism_id),
-                    new_owner: None,
-                    previous_position: carry_grip,
-                    new_position: carry_grip,
-                    kind: GripTransferKind::Consumed,
-                });
+                transfers.push(transfer(
+                    target,
+                    Some(command.organism_id),
+                    None,
+                    carry_grip,
+                    carry_grip,
+                    GripTransferKind::Consumed,
+                ));
             }
             touched.push(target);
-            // Real pickup + first normal bite pays manipulation pickup effort (matching Grab/swap).
             profile.energy = (profile.energy - 0.03).clamp(-1.0, 1.0);
             profile.body_event.energy = profile.energy;
             profile.homeostatic_delta.drives.brain_atp =
@@ -156,14 +143,14 @@ impl HeadlessWorld {
             0.06
         } else {
             if finished {
-                transfers.push(GripTransfer {
-                    object: target,
-                    previous_owner: Some(command.organism_id),
-                    new_owner: None,
-                    previous_position: target_prev_pos,
-                    new_position: target_prev_pos,
-                    kind: GripTransferKind::Consumed,
-                });
+                transfers.push(transfer(
+                    target,
+                    Some(command.organism_id),
+                    None,
+                    target_prev_pos,
+                    target_prev_pos,
+                    GripTransferKind::Consumed,
+                ));
             }
             touched.push(target);
             0.03
@@ -176,7 +163,6 @@ impl HeadlessWorld {
             profile,
             touched,
         )?;
-        // No fallible work after finish_action commits interval velocity.
         let _ = self.island_bite(command.organism_id, target);
         if let Some((held_id, placed)) = staged_placement {
             self.toy_rolls.remove(&held_id.raw());
@@ -187,15 +173,9 @@ impl HeadlessWorld {
             target_obj.grounded_physical.velocity = subtract(carry_grip, target_prev_pos);
             target_obj.position = carry_grip;
             self.toy_rolls.remove(&target.raw());
-            if finished {
-                target_obj.consumed = true;
-                target_obj.carried_by = None;
-                target_obj.activity_hold = false;
-            } else {
-                target_obj.consumed = false;
-                target_obj.carried_by = Some(command.organism_id);
-                target_obj.activity_hold = true;
-            }
+            target_obj.consumed = finished;
+            target_obj.carried_by = (!finished).then_some(command.organism_id);
+            target_obj.activity_hold = !finished;
         } else if finished {
             target_obj.consumed = true;
             target_obj.carried_by = None;
@@ -215,7 +195,7 @@ impl HeadlessWorld {
         &mut self,
         command: ActionCommand,
         target: WorldEntityId,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         self.finish_action(
             command,
             false,
@@ -226,9 +206,6 @@ impl HeadlessWorld {
         )
     }
 
-    /// Stage at most two item records. All fallible receipt work completes
-    /// before publishing either item; the registered transaction additionally
-    /// covers biology, clocks and final joint-receipt construction.
     pub(super) fn commit_hand_transition(
         &mut self,
         command: ActionCommand,
@@ -236,7 +213,7 @@ impl HeadlessWorld {
         target: WorldEntityId,
         placement: Option<(WorldEntityId, Vec3f)>,
         acquire: bool,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         self.commit_hand_transition_with_play(command, agent, target, placement, acquire, 0.0, false)
     }
     #[allow(clippy::too_many_arguments)]
@@ -249,51 +226,35 @@ impl HeadlessWorld {
         acquire: bool,
         play_stimulation: f32,
         activity_hold: bool,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
-        let actor = self.objects.get(&agent.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if actor.organism_id != Some(command.organism_id) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> ContractResult<HeadlessActionResult> {
+        let actor = self.objects.get(&agent.raw()).ok_or(InvalidId)?;
+        bail_if!(actor.organism_id != Some(command.organism_id), InvalidId);
         let grip = self.carry_grip(actor.position, actor.body_yaw);
         grip.validate()?;
-        let mut staged = Vec::with_capacity(2);
-        let mut transfers = Vec::with_capacity(2);
+        let (mut staged, mut transfers) = (Vec::with_capacity(2), Vec::with_capacity(2));
         if let Some((held, position)) = placement {
-            position.validate()?;
-            let mut object = self.objects.get(&held.raw()).ok_or(ScaffoldContractError::InvalidId)?.clone();
-            transfers.push(GripTransfer {
-                object: held,
-                previous_owner: object.carried_by,
-                new_owner: None,
-                previous_position: object.position,
-                new_position: position,
-                kind: GripTransferKind::Placed,
-            });
-            object.grounded_physical.velocity = subtract(position, object.position);
-            object.position = position;
-            object.carried_by = None;
-            object.activity_hold = false;
+            let (object, xfer) = self.stage_placed_object(held, position)?;
+            transfers.push(xfer);
             staged.push(object);
         }
         if acquire {
-            let mut object = self.objects.get(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?.clone();
-            transfers.push(GripTransfer {
-                object: target,
-                previous_owner: object.carried_by,
-                new_owner: Some(command.organism_id),
-                previous_position: object.position,
-                new_position: grip,
-                kind: GripTransferKind::Acquired,
-            });
+            let mut object = self.objects.get(&target.raw()).ok_or(InvalidId)?.clone();
+            transfers.push(transfer(
+                target,
+                object.carried_by,
+                Some(command.organism_id),
+                object.position,
+                grip,
+                GripTransferKind::Acquired,
+            ));
             object.grounded_physical.velocity = subtract(grip, object.position);
             object.position = grip;
             object.carried_by = Some(command.organism_id);
             object.activity_hold = activity_hold;
             staged.push(object);
         }
-        let touched = staged.iter().map(|object| object.id).collect();
-        let contact_target =
-            if acquire { target } else { placement.map(|(held, _)| held).ok_or(ScaffoldContractError::InvalidId)? };
+        let touched = staged.iter().map(|o| o.id).collect();
+        let contact_target = if acquire { target } else { placement.map(|(held, _)| held).ok_or(InvalidId)? };
         let mut profile = OutcomeProfile::grab();
         profile.body_event.play_stimulation = play_stimulation;
         let mut result = self.finish_action(
@@ -304,7 +265,6 @@ impl HeadlessWorld {
             profile,
             touched,
         )?;
-        // No fallible work after finish_action's final velocity commit.
         for object in staged {
             self.toy_rolls.remove(&object.id.raw());
             self.objects.insert(object.id.raw(), object);
@@ -327,24 +287,20 @@ impl HeadlessWorld {
         {
             return None;
         }
-        let body_radius = self.locomotion_body_radius();
-        let reach = (body_radius + object.radius + 0.05).clamp(CARRY_GRIP_DISTANCE, EAT_RADIUS);
+        let reach = (self.locomotion_body_radius() + object.radius + 0.05).clamp(CARRY_GRIP_DISTANCE, EAT_RADIUS);
         let outer_reach = (EAT_RADIUS - 0.10).clamp(reach, EAT_RADIUS);
         let angles = [0.0_f32, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0];
         let ring = move |radius: f32| {
-            angles.into_iter().map(move |degrees| {
-                let yaw = agent.body_yaw + degrees.to_radians();
+            angles.into_iter().map(move |deg| {
+                let yaw = agent.body_yaw + deg.to_radians();
                 add(agent.position, Vec3f::new(yaw.cos() * radius, 0.0, yaw.sin() * radius))
             })
         };
         let outer = (outer_reach > reach + 0.05).then(|| ring(outer_reach)).into_iter().flatten();
-        // Prefer comfortable arm's-length placement, then extended reach within
-        // EAT_RADIUS when standing over a large nearby item (e.g., nursery food),
-        // and fall back to the ground anchor beneath the actor last.
         ring(reach)
             .chain(outer)
             .chain(std::iter::once(agent.position))
-            .find_map(|position| self.supported_hand_placement(agent.id, object, acquiring, position))
+            .find_map(|pos| self.supported_hand_placement(agent.id, object, acquiring, pos))
     }
     fn is_island_egg(&self, id: WorldEntityId) -> bool {
         self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::Egg)
@@ -360,48 +316,29 @@ impl HeadlessWorld {
         let placing_egg = self.is_island_egg(object.id);
         if let Some(terrain) = &self.terrain {
             let surface = terrain.surface();
-            // Items use grounded anchors, including underwater terrain, as in
-            // editor_move_object. They do not walk: wading/slope limits must not
-            // silently encode a safe-food preference. No buoyancy is invented.
             let limits =
                 crate::LocomotionLimits { body_radius: object.radius, max_wading_depth: f32::MAX, max_slope: f32::MAX };
-            // The held anchor may legitimately extend outside the terrain.
-            // Only the destination needs ground support; the airborne path is
-            // checked separately against actual solids with the item's radius.
             position = surface.resolve_move_with(position, position, limits)?;
-            // Eggs hatch into walkable agents; do not strand a dropped egg in
-            // unwalkable water or on an unwalkable cliff.
             if placing_egg && !terrain.walkable(position.x, position.z) {
                 return None;
             }
-            // Center support alone does not prove an arbitrary item's footprint
-            // fits the map. The radius also governs terrain obstacle clearance.
-            for (x, z) in [
-                (position.x - object.radius, position.z),
-                (position.x + object.radius, position.z),
-                (position.x, position.z - object.radius),
-                (position.x, position.z + object.radius),
-            ] {
-                surface.height(x, z)?;
+            for (dx, dz) in [(-object.radius, 0.0), (object.radius, 0.0), (0.0, -object.radius), (0.0, object.radius)] {
+                surface.height(position.x + dx, position.z + dz)?;
             }
         }
-        if distance(self.objects[&agent.raw()].position, position) > EAT_RADIUS
-            || !self.solid_segment_clear(self.objects[&agent.raw()].position, position)
+        let agent_pos = self.objects[&agent.raw()].position;
+        if distance(agent_pos, position) > EAT_RADIUS
+            || !self.solid_segment_clear(agent_pos, position)
             || !self.hand_solid_sweep_clear(object, position)
         {
             return None;
         }
-        // Keep the existing conservative spacing for unrelated items/peers.
-        // This is placement policy, not a new universal hard-sphere model:
-        // the carrier, atomically acquired target, and a deployed nest bed or
-        // egg incubator cradle for an egg are the only exceptions.
         if self.objects.values().any(|other| {
             other.id != object.id
                 && other.id != agent
                 && Some(other.id) != acquiring
                 && !other.consumed
-                && other.kind != WorldObjectKind::Obstacle
-                && other.kind != WorldObjectKind::PressurePlate
+                && !matches!(other.kind, WorldObjectKind::Obstacle | WorldObjectKind::PressurePlate)
                 && !(placing_egg
                     && other.carried_by.is_none()
                     && self.island_care(other.id).is_some_and(|care| {
@@ -418,23 +355,16 @@ impl HeadlessWorld {
         Some(position)
     }
     fn hand_solid_sweep_clear(&self, object: &WorldObject, position: Vec3f) -> bool {
-        let travel = subtract(position, object.position);
-        let length = distance(position, object.position);
+        let (travel, length) = (subtract(position, object.position), distance(position, object.position));
         if !length.is_finite() || !object.radius.is_finite() || object.radius <= 0.0 {
             return false;
         }
-        let direction = if length > f32::EPSILON { scale(travel, length.recip()) } else { Vec3f::ZERO };
+        let dir = if length > f32::EPSILON { scale(travel, length.recip()) } else { Vec3f::ZERO };
+        let r = object.radius;
         if self.terrain.as_ref().is_some_and(|terrain| {
-            terrain.surface().obstacles.iter().any(|bounds| {
-                let expanded = [
-                    bounds[0] - object.radius,
-                    bounds[1] - object.radius,
-                    bounds[2] + object.radius,
-                    bounds[3] + object.radius,
-                    bounds[4] - object.radius,
-                    bounds[5] + object.radius,
-                ];
-                sight_box_hit(object.position, direction, expanded, length).is_some()
+            terrain.surface().obstacles.iter().any(|b| {
+                let expanded = [b[0] - r, b[1] - r, b[2] + r, b[3] + r, b[4] - r, b[5] + r];
+                sight_box_hit(object.position, dir, expanded, length).is_some()
             })
         }) {
             return false;
@@ -442,10 +372,9 @@ impl HeadlessWorld {
         self.objects.values().all(|other| {
             other.kind != WorldObjectKind::Obstacle
                 || other.consumed
-                || (distance(other.position, position) > other.radius + object.radius
+                || (distance(other.position, position) > other.radius + r
                     && !other.blocks_segment(object.position, position)
-                    && motion_sphere_entry(object.position, position, other.position, other.radius + object.radius)
-                        .is_none())
+                    && motion_sphere_entry(object.position, position, other.position, other.radius + r).is_none())
         })
     }
 }
@@ -492,7 +421,7 @@ mod tests {
         let ball = scene.spawn_toy("ball", Vec3f::new(1., 0., 0.), true).unwrap();
         let actor = scene.entity_id("actor").unwrap();
         let before = scene.entity(actor).unwrap().position;
-        for (distance, usable) in [
+        for (dist, usable) in [
             (1.080887_f32, true),
             (1.154269, true),
             (1.221201, true),
@@ -501,7 +430,7 @@ mod tests {
             (1.70, false),
         ] {
             let mut w = scene.clone();
-            w.objects.get_mut(&ball.raw()).unwrap().position = Vec3f::new(distance, 0., 0.);
+            w.objects.get_mut(&ball.raw()).unwrap().position = Vec3f::new(dist, 0., 0.);
             let play = w.apply_command(&command(HeadlessActionIds::PLAY, ball)).unwrap();
             assert_eq!(play.phase == ActionPhase::Completed, usable);
             assert_eq!(play.body_event.play_stimulation > 0., usable);
@@ -537,44 +466,35 @@ mod tests {
         let food_before = world.entity(food).unwrap().position;
         let play_pickup = world.apply_command(&command(HeadlessActionIds::PLAY, ball)).unwrap();
         assert_eq!(play_pickup.phase, ActionPhase::Completed);
-        assert!(play_pickup.body_event.play_stimulation > 0.0);
-        assert_eq!(play_pickup.body_event.nutrition, 0.0);
+        assert!(play_pickup.body_event.play_stimulation > 0.0 && play_pickup.body_event.nutrition == 0.0);
         let eat = HeadlessWorldCommand::eat(ORGANISM, food).unwrap();
         assert_eq!(world.check_action(&eat), crate::ActionLegality::Legal);
         let meal = world.apply_command(&eat).unwrap();
         assert_eq!(meal.command, eat);
-        assert!(meal.execution.succeeded);
-        assert_eq!(meal.phase, ActionPhase::Completed);
+        assert!(meal.execution.succeeded && meal.phase == ActionPhase::Completed);
         assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
         assert_eq!(meal.execution.physical.target_entity, Some(food));
         assert_eq!(meal.execution.physical.energy_cost.raw(), 0.06);
-        assert_eq!(meal.body_event.nutrition, 0.6);
-        assert_eq!(meal.body_event.energy, 0.6 * 0.5 - 0.03);
+        assert_eq!((meal.body_event.nutrition, meal.body_event.energy), (0.6, 0.6 * 0.5 - 0.03));
         assert_eq!(meal.grip_transfers.len(), 3);
-        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Placed);
-        assert_eq!(meal.grip_transfers[0].object, ball);
-        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Acquired);
-        assert_eq!(meal.grip_transfers[1].object, food);
-        assert_eq!(meal.grip_transfers[1].previous_position, food_before);
-        assert_eq!(meal.grip_transfers[2].kind, GripTransferKind::Consumed);
-        assert_eq!(meal.grip_transfers[2].object, food);
-        assert_eq!(world.entity(ball).unwrap().carried_by, None);
-        assert!(!world.entity(ball).unwrap().activity_hold);
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        assert!(world.entity(food).unwrap().consumed);
-        assert!(!world.entity(food).unwrap().activity_hold);
+        assert_eq!((meal.grip_transfers[0].kind, meal.grip_transfers[0].object), (GripTransferKind::Placed, ball));
+        assert_eq!(
+            (meal.grip_transfers[1].kind, meal.grip_transfers[1].object, meal.grip_transfers[1].previous_position),
+            (GripTransferKind::Acquired, food, food_before)
+        );
+        assert_eq!((meal.grip_transfers[2].kind, meal.grip_transfers[2].object), (GripTransferKind::Consumed, food));
+        assert_eq!((world.entity(ball).unwrap().carried_by, world.entity(ball).unwrap().activity_hold), (None, false));
+        let food_obj = world.entity(food).unwrap();
+        assert!(food_obj.carried_by.is_none() && food_obj.consumed && !food_obj.activity_hold);
         assert!(world.ingestion_observations.contains_key(&ORGANISM.raw()));
         let stale = world.apply_command(&eat).unwrap();
-        assert!(!stale.execution.succeeded);
-        assert_eq!(stale.body_event.nutrition, 0.0);
+        assert!(!stale.execution.succeeded && stale.body_event.nutrition == 0.0);
     }
 
     #[test]
     fn unsafe_swap_eat_rejects_atomically_and_preserves_old_hold_and_loose_food() {
         let (mut world, ball, food) = world();
         world.apply_command(&command(HeadlessActionIds::GRAB, ball)).unwrap();
-        // Surround the actor with obstacles outside the grip corridor so no local
-        // hand_placement slot is available for the held ball.
         world.terrain = Some(
             crate::WorldTerrain::new(
                 crate::TerrainData {
@@ -594,92 +514,28 @@ mod tests {
         let eat = HeadlessWorldCommand::eat(ORGANISM, food).unwrap();
         assert_eq!(world.check_action(&eat), crate::ActionLegality::BlockedByWorldState);
         let failed = world.apply_command(&eat).unwrap();
-        assert!(!failed.execution.succeeded);
-        assert_eq!(failed.phase, ActionPhase::Attempt);
+        assert!(!failed.execution.succeeded && failed.phase == ActionPhase::Attempt);
         assert_eq!(failed.body_event.nutrition, 0.0);
         assert!(failed.grip_transfers.is_empty());
         assert_eq!(world.entity(ball).unwrap().carried_by, Some(ORGANISM));
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        assert!(!world.entity(food).unwrap().consumed);
+        assert!(world.entity(food).unwrap().carried_by.is_none() && !world.entity(food).unwrap().consumed);
         assert!(!world.ingestion_observations.contains_key(&ORGANISM.raw()));
-    }
-    fn register(world: &mut HeadlessWorld) -> WorldEntityId {
-        let agent = world.agent_entity_id(ORGANISM).unwrap();
-        let genome = alife_core::CreatureGenome::early_mammal_founder(
-            0xE10_3601,
-            alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let biology = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        world
-            .register_organism_record(
-                WorldOrganismRecord::new(ORGANISM, agent, genome, phenotype, biology, Tick::ZERO).unwrap(),
-            )
-            .unwrap();
-        agent
-    }
-
-    fn flat_terrain(obstacles: Vec<[f32; 6]>, water_level: Option<f32>) -> crate::WorldTerrain {
-        crate::WorldTerrain::new(
-            crate::TerrainData {
-                width: 5,
-                depth: 5,
-                origin_x: -10.0,
-                origin_z: -10.0,
-                spacing: 5.0,
-                heights: vec![0.0; 25],
-                obstacles,
-                water_level,
-            },
-            crate::LocomotionLimits::default(),
-        )
-        .unwrap()
-    }
-
-    fn sloped_shore_terrain() -> crate::WorldTerrain {
-        // Gentle walkable slope in Z, dropping into unwalkable deep water at X >= 1.5.
-        let width = 7;
-        let depth = 7;
-        let mut heights = Vec::with_capacity(width * depth);
-        for j in 0..depth {
-            let z = -3.0 + j as f32;
-            for i in 0..width {
-                let x = -3.0 + i as f32;
-                let h = if x >= 1.0 { -1.5 } else { 0.4 + 0.25 * z };
-                heights.push(h);
-            }
-        }
-        crate::WorldTerrain::new(
-            crate::TerrainData {
-                width,
-                depth,
-                origin_x: -3.0,
-                origin_z: -3.0,
-                spacing: 1.0,
-                heights,
-                obstacles: vec![],
-                water_level: Some(0.0),
-            },
-            crate::LocomotionLimits::default(),
-        )
-        .unwrap()
     }
 
     #[test]
     fn grabbing_hazard_cannot_bypass_contact_damage_or_withdrawal() {
         let mut world = HeadlessScenarioBuilder::new(2026_0833).agent("actor", ORGANISM, Vec3f::ZERO).build().unwrap();
-        let actor = register(&mut world);
+        let actor = world.agent_entity_id(ORGANISM).unwrap();
+        world.register_organism_record(test_founder_record(0xE10_3601, ORGANISM, actor)).unwrap();
         let hazard = world
             .editor_spawn_object(WorldEditorSpawnSpec {
-                label: "small-hazard".into(),
-                kind: WorldObjectKind::Hazard,
-                organism_id: None,
-                position: Vec3f::new(0.65, 0.0, 0.0),
-                radius: 0.30,
-                nutrition: 0.0,
                 hazard_pain: 0.45,
-                token_id: None,
+                ..WorldEditorSpawnSpec::simple(
+                    "small-hazard",
+                    WorldObjectKind::Hazard,
+                    Vec3f::new(0.65, 0.0, 0.0),
+                    0.30,
+                )
             })
             .unwrap();
         assert!(!world.can_acquire_with_grab(ORGANISM, hazard));
@@ -695,18 +551,12 @@ mod tests {
         )
         .unwrap();
         let receipt = world.apply_registered_motor_bundle_with_shared_contact_priority(&bundle, actor).unwrap();
-        assert!(!receipt.voluntary.succeeded);
-        assert_eq!(world.entity(hazard).unwrap().carried_by, None);
+        assert!(!receipt.voluntary.succeeded && world.entity(hazard).unwrap().carried_by.is_none());
         assert_eq!(receipt.voluntary.body_event.damage, 0.45);
-        assert!(receipt.withdrawal.is_some());
-        assert!(receipt.withdrawal.unwrap().displacement.x < 0.0);
-
-        // Legacy carried hazard can still be released cleanly.
+        assert!(receipt.withdrawal.is_some_and(|w| w.displacement.x < 0.0));
         world.objects.get_mut(&hazard.raw()).unwrap().carried_by = Some(ORGANISM);
         world.sync_carried_pose(ORGANISM).unwrap();
         let released = world.apply_command(&command(HeadlessActionIds::GRAB, hazard)).unwrap();
-        assert!(released.execution.succeeded);
-        assert_eq!(world.entity(hazard).unwrap().carried_by, None);
+        assert!(released.execution.succeeded && world.entity(hazard).unwrap().carried_by.is_none());
     }
-
 }

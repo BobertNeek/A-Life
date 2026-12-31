@@ -1,5 +1,6 @@
 //! Let Bevy compile pipelines in the background while showing the opening artwork.
 use super::*;
+use crate::production_voxel_renderer::settings_runtime::PlayerSettingsState;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
 use bevy::{
     camera::visibility::NoFrustumCulling,
@@ -37,8 +38,6 @@ const CHECK_DRAWS: u8 = 1;
 const FINISHED: u8 = 2;
 const CHECK_HIGH_SHADOWS: u8 = 3;
 const CHECK_FINAL: u8 = 6;
-const FADE: f32 = 0.45;
-const STALL_TIMEOUT: f32 = 45.;
 const UNSET_MS: u32 = u32::MAX;
 
 #[repr(u8)]
@@ -58,55 +57,31 @@ impl AlternateWarmMode {
             _ => Self::None,
         }
     }
-}
-
-fn check_stage_for_mode(mode: AlternateWarmMode) -> u8 {
-    match mode {
-        AlternateWarmMode::HighShadows => CHECK_HIGH_SHADOWS,
-        AlternateWarmMode::Standard => CHECK_DRAWS,
-        AlternateWarmMode::None => CHECK_FINAL,
+    fn check_stage(self) -> u8 {
+        match self {
+            Self::HighShadows => CHECK_HIGH_SHADOWS,
+            Self::Standard => CHECK_DRAWS,
+            Self::None => CHECK_FINAL,
+        }
     }
-}
-
-fn required_alternate_mode(stage: u8) -> AlternateWarmMode {
-    match stage {
-        CHECK_HIGH_SHADOWS => AlternateWarmMode::HighShadows,
-        CHECK_DRAWS => AlternateWarmMode::Standard,
-        _ => AlternateWarmMode::None,
+    fn from_stage(stage: u8) -> Self {
+        match stage {
+            CHECK_HIGH_SHADOWS => Self::HighShadows,
+            CHECK_DRAWS => Self::Standard,
+            _ => Self::None,
+        }
     }
-}
-
-fn desired_alternate_mode_for(
-    v2: bool,
-    shadow_quality: Option<crate::player_settings::ShadowQuality>,
-) -> AlternateWarmMode {
-    if !v2 {
-        return AlternateWarmMode::None;
+    fn desired(island: Option<&IslandAssets>, settings: Option<&PlayerSettingsState>) -> Self {
+        if island.is_none() {
+            Self::None
+        } else if settings.map(|s| s.applied.graphics.shadow_quality)
+            == Some(crate::player_settings::ShadowQuality::High)
+        {
+            Self::HighShadows
+        } else {
+            Self::Standard
+        }
     }
-    if shadow_quality == Some(crate::player_settings::ShadowQuality::High) {
-        AlternateWarmMode::HighShadows
-    } else {
-        AlternateWarmMode::Standard
-    }
-}
-
-fn desired_alternate_mode(
-    island: Option<&IslandAssets>,
-    settings: Option<&crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
-) -> AlternateWarmMode {
-    desired_alternate_mode_for(island.is_some_and(|i| i.v2), settings.map(|s| s.applied.graphics.shadow_quality))
-}
-
-fn extract_opening_snapshot(raw_stage: Option<u8>, mode: AlternateWarmMode) -> (u8, AlternateWarmMode) {
-    let Some(raw_stage) = raw_stage else {
-        return (FINISHED, AlternateWarmMode::None);
-    };
-    if raw_stage == FINISHED {
-        return (FINISHED, AlternateWarmMode::None);
-    }
-    let stage =
-        if matches!(raw_stage, CHECK_DRAWS | CHECK_HIGH_SHADOWS) { check_stage_for_mode(mode) } else { raw_stage };
-    (stage, mode)
 }
 
 fn alternate_view_key(primary: MeshPipelineKey, mode: AlternateWarmMode) -> Option<MeshPipelineKey> {
@@ -137,38 +112,24 @@ fn alternate_material_mesh_key(
     crossfading_visibility: bool,
     instance_flags: RenderMeshInstanceFlags,
 ) -> MeshPipelineKey {
-    let mut mesh_pipeline_key_bits: MeshPipelineKey = properties.mesh_pipeline_key_bits.downcast();
-    mesh_pipeline_key_bits
-        .insert(alpha_mode_pipeline_key(properties.alpha_mode, &Msaa::from_samples(alt_view_key.msaa_samples())));
-    let mut mesh_key = alt_view_key | MeshPipelineKey::from_bits_retain(mesh_key_bits) | mesh_pipeline_key_bits;
+    let mut prop_bits: MeshPipelineKey = properties.mesh_pipeline_key_bits.downcast();
+    prop_bits.insert(alpha_mode_pipeline_key(properties.alpha_mode, &Msaa::from_samples(alt_view_key.msaa_samples())));
+    let mut key = alt_view_key | MeshPipelineKey::from_bits_retain(mesh_key_bits) | prop_bits;
     if lightmapped {
-        mesh_key |= MeshPipelineKey::LIGHTMAPPED;
+        key |= MeshPipelineKey::LIGHTMAPPED;
     }
     if crossfading_visibility {
-        mesh_key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
+        key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
     }
     if alt_view_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS) {
         if instance_flags.contains(RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN) {
-            mesh_key |= MeshPipelineKey::HAS_PREVIOUS_SKIN;
+            key |= MeshPipelineKey::HAS_PREVIOUS_SKIN;
         }
         if instance_flags.contains(RenderMeshInstanceFlags::HAS_PREVIOUS_MORPH) {
-            mesh_key |= MeshPipelineKey::HAS_PREVIOUS_MORPH;
+            key |= MeshPipelineKey::HAS_PREVIOUS_MORPH;
         }
     }
-    mesh_key
-}
-
-fn check_mode_label(stage: u8) -> &'static str {
-    match stage {
-        CHECK_HIGH_SHADOWS => "high_shadows",
-        CHECK_DRAWS => "draws",
-        CHECK_FINAL => "direct_final",
-        _ => "streaming",
-    }
-}
-
-fn fmt_opt_seconds(seconds: Option<f32>) -> String {
-    seconds.map_or_else(|| "na".to_owned(), |s| format!("{s:.3}"))
+    key
 }
 
 struct RenderStages {
@@ -199,21 +160,14 @@ impl RenderStages {
             alt_warmed: AtomicUsize::new(0),
         }
     }
-
-    fn mark_started(&self, started: std::time::Instant) {
-        let _ = self.started.set(started);
-    }
-
     fn elapsed_ms(&self) -> u32 {
         self.started.get().map_or(UNSET_MS, |t| {
             u32::try_from(t.elapsed().as_millis()).map_or(UNSET_MS - 1, |ms| ms.min(UNSET_MS - 1))
         })
     }
-
     fn primary_done(&self) -> bool {
         self.primary_done_ms.load(Ordering::Acquire) != UNSET_MS
     }
-
     fn record_frame(&self, stage: u8, total_waiting: usize, primary_waiting: usize) {
         self.final_frames.fetch_add(1, Ordering::Relaxed);
         self.final_peak_wait.fetch_max(total_waiting, Ordering::Relaxed);
@@ -222,20 +176,16 @@ impl RenderStages {
             self.primary_peak_wait.fetch_max(primary_waiting, Ordering::Relaxed);
         }
     }
-
     fn record_primary_complete(&self, compiled_primary: usize) {
-        let ms = self.elapsed_ms();
         self.primary_compiled.store(compiled_primary, Ordering::Relaxed);
-        let _ = self.primary_done_ms.compare_exchange(UNSET_MS, ms, Ordering::Release, Ordering::Acquire);
+        let _ =
+            self.primary_done_ms.compare_exchange(UNSET_MS, self.elapsed_ms(), Ordering::Release, Ordering::Acquire);
     }
-
     fn record_final_complete(&self, compiled_total: usize, alt_warmed: usize) {
-        let ms = self.elapsed_ms();
         self.final_compiled.store(compiled_total, Ordering::Relaxed);
         self.alt_warmed.store(alt_warmed, Ordering::Relaxed);
-        self.final_done_ms.store(ms, Ordering::Release);
+        self.final_done_ms.store(self.elapsed_ms(), Ordering::Release);
     }
-
     fn done_seconds(slot: &AtomicU32) -> Option<f32> {
         let ms = slot.load(Ordering::Acquire);
         (ms != UNSET_MS).then_some(ms as f32 / 1000.)
@@ -255,42 +205,36 @@ struct StageTimings {
 }
 
 impl StageTimings {
-    fn observe_frame(&mut self, elapsed: f32, terrain_ready: bool, water_ready: bool, dressing_ready: bool) {
+    fn observe_frame(&mut self, elapsed: f32, terrain: bool, water: bool, dressing: bool) {
         self.first_frame_s.get_or_insert(elapsed);
-        if terrain_ready {
+        if terrain {
             self.terrain_s.get_or_insert(elapsed);
         }
-        if water_ready {
+        if water {
             self.water_s.get_or_insert(elapsed);
         }
-        if dressing_ready {
+        if dressing {
             self.dressing_s.get_or_insert(elapsed);
         }
     }
-
     fn observe_streaming(&mut self, elapsed: f32, next_stage: u8, compiled: usize) {
         self.streaming_frames = self.streaming_frames.saturating_add(1);
         if next_stage != STREAMING && self.streaming_s.is_none() {
             self.streaming_s = Some(elapsed);
             self.streaming_compiled = compiled;
-            self.check_mode = check_mode_label(next_stage);
+            self.check_mode = match next_stage {
+                CHECK_HIGH_SHADOWS => "high_shadows",
+                CHECK_DRAWS => "draws",
+                CHECK_FINAL => "direct_final",
+                _ => "streaming",
+            };
         }
     }
-
     fn format_line(&self, fade_s: Option<f32>, render: Option<&RenderStages>) -> String {
+        let fmt = |s: Option<f32>| s.map_or_else(|| "na".to_owned(), |s| format!("{s:.3}"));
         let mode = if self.check_mode.is_empty() { "streaming" } else { self.check_mode };
-        let (
-            primary_s,
-            primary_frames,
-            primary_peak_wait,
-            primary_compiled,
-            final_s,
-            final_frames,
-            final_peak_wait,
-            final_compiled,
-            alt_warmed,
-        ) = match render {
-            Some(r) => (
+        let (ps, pf, ppw, pc, fs, ff, fpw, fc, aw) = render.map_or((None, 0, 0, 0, None, 0, 0, 0, 0), |r| {
+            (
                 RenderStages::done_seconds(&r.primary_done_ms),
                 r.primary_frames.load(Ordering::Relaxed),
                 r.primary_peak_wait.load(Ordering::Relaxed),
@@ -300,26 +244,23 @@ impl StageTimings {
                 r.final_peak_wait.load(Ordering::Relaxed),
                 r.final_compiled.load(Ordering::Relaxed),
                 r.alt_warmed.load(Ordering::Relaxed),
-            ),
-            None => (None, 0, 0, 0, None, 0, 0, 0, 0),
-        };
-        let first_frame = fmt_opt_seconds(self.first_frame_s);
-        let terrain = fmt_opt_seconds(self.terrain_s);
-        let water = fmt_opt_seconds(self.water_s);
-        let dressing = fmt_opt_seconds(self.dressing_s);
-        let streaming = fmt_opt_seconds(self.streaming_s);
-        let streaming_frames = self.streaming_frames;
-        let streaming_compiled = self.streaming_compiled;
-        let primary = fmt_opt_seconds(primary_s);
-        let final_done = fmt_opt_seconds(final_s);
-        let fade = fmt_opt_seconds(fade_s);
+            )
+        });
         format!(
-            "island_opening_stages mode={mode} first_frame_s={first_frame} terrain_s={terrain} water_s={water} \
-             dressing_s={dressing} streaming_s={streaming} streaming_frames={streaming_frames} \
-             streaming_compiled={streaming_compiled} primary_s={primary} primary_frames={primary_frames} \
-             primary_peak_wait={primary_peak_wait} primary_compiled={primary_compiled} final_s={final_done} \
-             final_frames={final_frames} final_peak_wait={final_peak_wait} final_compiled={final_compiled} \
-             fade_s={fade} alt_warmed={alt_warmed}"
+            "island_opening_stages mode={mode} first_frame_s={} terrain_s={} water_s={} dressing_s={} \
+             streaming_s={} streaming_frames={} streaming_compiled={} primary_s={} primary_frames={pf} \
+             primary_peak_wait={ppw} primary_compiled={pc} final_s={} final_frames={ff} \
+             final_peak_wait={fpw} final_compiled={fc} fade_s={} alt_warmed={aw}",
+            fmt(self.first_frame_s),
+            fmt(self.terrain_s),
+            fmt(self.water_s),
+            fmt(self.dressing_s),
+            fmt(self.streaming_s),
+            self.streaming_frames,
+            self.streaming_compiled,
+            fmt(ps),
+            fmt(fs),
+            fmt(fade_s),
         )
     }
 }
@@ -340,26 +281,6 @@ impl Opening {
     pub(super) fn is_streaming(&self) -> bool {
         self.stage.load(Ordering::Acquire) == STREAMING
     }
-
-    fn alternate_mode(&self) -> AlternateWarmMode {
-        AlternateWarmMode::from_u8(self.alternate_mode.load(Ordering::Acquire))
-    }
-
-    fn set_alternate_mode(&self, mode: AlternateWarmMode) {
-        self.alternate_mode.store(mode as u8, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_test(streaming: bool) -> Self {
-        Self(Arc::new(OpeningState {
-            stage: AtomicU8::new(if streaming { STREAMING } else { FINISHED }),
-            alternate_mode: AtomicU8::new(AlternateWarmMode::None as u8),
-            compiled: AtomicUsize::new(0),
-            render_stages: None,
-            illustration: Handle::default(),
-            _blit: Handle::default(),
-        }))
-    }
 }
 
 #[derive(Component)]
@@ -369,7 +290,6 @@ struct Caption {
     phase: &'static str,
     seconds: u32,
 }
-
 impl Caption {
     fn label(self) -> String {
         if self.seconds < 3 {
@@ -396,16 +316,6 @@ struct AlternateWarmState {
 }
 
 impl AlternateWarmState {
-    fn reset_gpu_cache(&mut self) {
-        self.warmed.clear();
-        self.primary_pipelines.clear();
-        self.alternate_pipelines.clear();
-        self.checked_views.clear();
-        self.has_unchecked_specialized_views = false;
-        self.last_mode = AlternateWarmMode::None;
-        self.queued_this_frame = 0;
-    }
-
     fn active_stage(&self, state: &Opening) -> u8 {
         let live = state.stage.load(Ordering::Acquire);
         if live == FINISHED {
@@ -414,11 +324,6 @@ impl AlternateWarmState {
             self.extracted_stage.unwrap_or(live)
         }
     }
-
-    fn active_mode(&self, state: &Opening) -> AlternateWarmMode {
-        self.extracted_mode.unwrap_or_else(|| state.alternate_mode())
-    }
-
     fn is_ready_for(&self, required: AlternateWarmMode) -> bool {
         required == AlternateWarmMode::None
             || (self.last_mode == required
@@ -450,10 +355,15 @@ struct WarmAlternateParam<'w> {
     render_visibility_ranges: Res<'w, RenderVisibilityRanges>,
 }
 
+fn reset_alternate_warm_state(warm: Option<ResMut<AlternateWarmState>>) {
+    if let Some(mut w) = warm {
+        *w = AlternateWarmState { extracted_stage: w.extracted_stage, extracted_mode: w.extracted_mode, ..default() };
+    }
+}
+
 pub(super) fn install(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
-    // Bevy requests its final blit shader during RenderStartup. Load it with
-    // the illustration before the island meshes can fill the compiler queue.
+    // Pre-load the final blit shader alongside the cover art before meshes saturate the compiler queue.
     let server = render.world().resource::<AssetServer>();
     let state = Opening(Arc::new(OpeningState {
         stage: AtomicU8::new(STREAMING),
@@ -478,34 +388,27 @@ pub(super) fn install(app: &mut App) {
     app.insert_resource(state).add_systems(Update, reveal.run_if(resource_exists::<Opening>));
 }
 
-fn reset_alternate_warm_state(warm: Option<ResMut<AlternateWarmState>>) {
-    if let Some(mut warm) = warm {
-        warm.reset_gpu_cache();
-    }
-}
-
-// Snapshot main-world opening stage and shadow-quality mode in ExtractSchedule
-// so pipelined render frames always pair AlternateWarmMode with the matching
-// extracted camera ViewKeyCache.
 fn extract_opening(
     warm: Option<ResMut<AlternateWarmState>>,
     opening: Extract<Option<Res<Opening>>>,
     island: Extract<Option<Res<IslandAssets>>>,
-    settings: Extract<Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>>,
+    settings: Extract<Option<Res<PlayerSettingsState>>>,
 ) {
-    let Some(mut warm) = warm else {
-        return;
+    let Some(mut warm) = warm else { return };
+    let raw = opening.as_deref().map(|o| o.stage.load(Ordering::Acquire));
+    let (stage, mode) = match raw {
+        None | Some(FINISHED) => (FINISHED, AlternateWarmMode::None),
+        Some(raw_stage) => {
+            let mode = AlternateWarmMode::desired(island.as_deref(), settings.as_deref());
+            let stage =
+                if matches!(raw_stage, CHECK_DRAWS | CHECK_HIGH_SHADOWS) { mode.check_stage() } else { raw_stage };
+            (stage, mode)
+        }
     };
-    let raw_stage = opening.as_deref().map(|o| o.stage.load(Ordering::Acquire));
-    let mode = desired_alternate_mode(island.as_deref(), settings.as_deref());
-    let (stage, mode) = extract_opening_snapshot(raw_stage, mode);
     warm.extracted_stage = Some(stage);
     warm.extracted_mode = Some(mode);
 }
 
-// Specialize the alternate projection's real material pipelines alongside the
-// primary view in PrepareViews (immediately after Bevy's Specialize pass)
-// without mutating ViewKeyCache or wiping render phases.
 fn warm_alternate_projection(
     world: &mut World,
     params: &mut SystemState<WarmAlternateParam<'static>>,
@@ -514,7 +417,6 @@ fn warm_alternate_projection(
 ) {
     work_items.clear();
     seen_this_frame.clear();
-
     let mode = {
         let Ok(WarmAlternateParam {
             state,
@@ -530,12 +432,12 @@ fn warm_alternate_projection(
         else {
             return;
         };
-
         if warm.active_stage(&state) == FINISHED {
             return;
         }
-
-        let mode = warm.active_mode(&state);
+        let mode = warm
+            .extracted_mode
+            .unwrap_or_else(|| AlternateWarmMode::from_u8(state.alternate_mode.load(Ordering::Acquire)));
         warm.last_mode = mode;
         warm.checked_views.clear();
         warm.has_unchecked_specialized_views = false;
@@ -543,40 +445,30 @@ fn warm_alternate_projection(
         if mode == AlternateWarmMode::None {
             return;
         }
-
         warm.has_unchecked_specialized_views =
-            specialized.iter().any(|(view, view_cache)| !view_cache.is_empty() && !view_keys.contains_key(view));
-
+            specialized.iter().any(|(view, cache)| !cache.is_empty() && !view_keys.contains_key(view));
         for (&view, &primary_view_key) in view_keys.iter() {
-            let Some(view_cache) = specialized.get(&view) else {
-                continue;
-            };
-            if view_cache.is_empty() {
-                continue;
-            }
+            let Some(view_cache) = specialized.get(&view).filter(|c| !c.is_empty()) else { continue };
             warm.checked_views.insert(view);
             let alt_view_key = alternate_view_key(primary_view_key, mode);
             for (&visible_entity, &primary_pipeline) in view_cache.iter() {
                 let primary_id = primary_pipeline.id();
                 warm.primary_pipelines.insert(primary_id);
                 warm.alternate_pipelines.remove(&primary_id);
-                let Some(alt_view_key) = alt_view_key else {
-                    continue;
-                };
+                let Some(alt_view_key) = alt_view_key else { continue };
                 let token = (view, alt_view_key, primary_pipeline);
                 if warm.warmed.contains(&token) || seen_this_frame.contains(&token) {
                     continue;
                 }
-                let Some(material_instance) = render_material_instances.instances.get(&visible_entity) else {
+                let (Some(mat_inst), Some(mesh_inst)) = (
+                    render_material_instances.instances.get(&visible_entity),
+                    render_mesh_instances.render_mesh_queue_data(visible_entity),
+                ) else {
                     continue;
                 };
-                let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(visible_entity) else {
-                    continue;
-                };
-                let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
-                    continue;
-                };
-                let Some(material) = render_materials.get(material_instance.asset_id) else {
+                let (Some(mesh), Some(material)) =
+                    (render_meshes.get(mesh_inst.mesh_asset_id()), render_materials.get(mat_inst.asset_id))
+                else {
                     continue;
                 };
                 if material.properties.base_specialize.is_none() {
@@ -587,9 +479,9 @@ fn warm_alternate_projection(
                     alt_view_key,
                     mesh.key_bits.bits(),
                     &material.properties,
-                    mesh_instance.lightmap_slab_index().is_some(),
+                    mesh_inst.lightmap_slab_index().is_some(),
                     render_visibility_ranges.entity_has_crossfading_visibility_ranges(visible_entity),
-                    mesh_instance.flags(),
+                    mesh_inst.flags(),
                 );
                 seen_this_frame.insert(token);
                 work_items.push(AlternateWorkItem {
@@ -597,7 +489,7 @@ fn warm_alternate_projection(
                     alt_view_key,
                     primary_pipeline,
                     key: ErasedMaterialPipelineKey {
-                        type_id: material_instance.asset_id.type_id(),
+                        type_id: mat_inst.asset_id.type_id(),
                         mesh_key: ErasedMeshPipelineKey::new(mesh_key),
                         material_key: material.properties.material_key.clone(),
                     },
@@ -608,31 +500,27 @@ fn warm_alternate_projection(
         }
         mode
     };
-
     if work_items.is_empty() {
         return;
     }
-
     let mut queued_this_frame = 0usize;
     let mut completed = Vec::with_capacity(work_items.len());
     for item in work_items.drain(..) {
         let token = (item.view, item.alt_view_key, item.primary_pipeline);
-        let Some(base_specialize) = item.properties.base_specialize else {
-            completed.push((token, None));
-            continue;
-        };
-        match base_specialize(world, item.key, &item.layout, &item.properties) {
-            Ok(alt_pipeline) => {
-                queued_this_frame += 1;
-                completed.push((token, Some(alt_pipeline.id())));
+        let alt = item.properties.base_specialize.and_then(|specialize| {
+            match specialize(world, item.key, &item.layout, &item.properties) {
+                Ok(p) => {
+                    queued_this_frame += 1;
+                    Some(p.id())
+                }
+                Err(err) => {
+                    bevy::log::error!("{err}");
+                    None
+                }
             }
-            Err(err) => {
-                bevy::log::error!("{err}");
-                completed.push((token, None));
-            }
-        }
+        });
+        completed.push((token, alt));
     }
-
     if let Some(mut warm) = world.get_resource_mut::<AlternateWarmState>() {
         warm.last_mode = mode;
         warm.queued_this_frame = queued_this_frame;
@@ -661,25 +549,15 @@ struct DrawCheckState {
     last_stage: u8,
 }
 
-impl DrawCheckState {
-    fn sync_stage(&mut self, stage: u8) {
-        if self.last_stage != stage {
-            self.quiet.0 = 0;
-            self.primary_quiet.0 = 0;
-            self.last_stage = stage;
-        }
-    }
+fn phase_has_draws(p: &BinnedRenderPhase<Opaque3d>) -> bool {
+    !p.multidrawable_meshes.is_empty() || !p.batchable_meshes.is_empty() || !p.unbatchable_meshes.is_empty()
 }
 
-fn phase_has_draws(phase: &BinnedRenderPhase<Opaque3d>) -> bool {
-    !phase.multidrawable_meshes.is_empty() || !phase.batchable_meshes.is_empty() || !phase.unbatchable_meshes.is_empty()
-}
-
-fn count_compiled_primary(cache: &PipelineCache, alternate_pipelines: &HashSet<usize>) -> usize {
+fn count_compiled_primary(cache: &PipelineCache, alts: &HashSet<usize>) -> usize {
     cache
         .pipelines()
         .enumerate()
-        .filter(|(id, p)| matches!(p.state, CachedPipelineState::Ok(_)) && !alternate_pipelines.contains(id))
+        .filter(|(id, p)| matches!(p.state, CachedPipelineState::Ok(_)) && !alts.contains(id))
         .count()
 }
 
@@ -694,14 +572,18 @@ fn check_draws(
     let compiled = cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Ok(_))).count();
     state.compiled.store(compiled, Ordering::Relaxed);
     let stage = warm.active_stage(&state);
-    check.sync_stage(stage);
+    if check.last_stage != stage {
+        check.quiet.0 = 0;
+        check.primary_quiet.0 = 0;
+        check.last_stage = stage;
+    }
     match stage {
         STREAMING => return,
         stage @ (CHECK_DRAWS | CHECK_HIGH_SHADOWS | CHECK_FINAL) => {
-            let required_mode = required_alternate_mode(stage);
+            let required = AlternateWarmMode::from_stage(stage);
             let queued = opaque.values().any(phase_has_draws);
-            let alternate_ready = warm.is_ready_for(required_mode)
-                && (required_mode == AlternateWarmMode::None
+            let alt_ready = warm.is_ready_for(required)
+                && (required == AlternateWarmMode::None
                     || opaque.iter().any(|(view, phase)| phase_has_draws(phase) && warm.checked_views.contains(view)));
             let compiling = if let Some(stages) = state.render_stages.as_ref() {
                 let (mut waiting, mut primary_waiting) = (0usize, 0usize);
@@ -722,7 +604,7 @@ fn check_draws(
             } else {
                 cache.waiting_pipelines().next().is_some()
             };
-            if !check.quiet.ready(queued && alternate_ready, compiling) {
+            if !check.quiet.ready(queued && alt_ready, compiling) {
                 return;
             }
             if let Some(stages) = state.render_stages.as_ref() {
@@ -755,19 +637,15 @@ struct Transition {
 }
 
 impl Transition {
-    // A fixed deadline can expose a blank sky while the other camera is
-    // still compiling. Keep the escape hatch for genuinely stalled loads.
     fn stalled(&mut self, elapsed: f32, compiled: usize) -> bool {
         if compiled > self.compiled {
             self.compiled = compiled;
             self.last_progress = elapsed;
         }
-        elapsed - self.last_progress >= STALL_TIMEOUT
+        elapsed - self.last_progress >= 45.
     }
 }
 
-// Use the same readiness checks for the cover and for entering the draw check.
-// The total number of pipelines is unknown while assets arrive.
 fn loading_assets(
     island: Option<&IslandAssets>,
     water: Option<&water_surface::BakedWater>,
@@ -775,39 +653,21 @@ fn loading_assets(
 ) -> Option<&'static str> {
     let island = island?;
     if !island.spawned {
-        return Some("Loading the island");
+        Some("Loading the island")
+    } else if water.is_none() {
+        Some("Preparing water")
+    } else if dressing.is_some_and(|d| !d.initial_scenes_attached()) {
+        Some("Placing the village")
+    } else {
+        None
     }
-    if island.v2 {
-        if water.is_none() {
-            return Some("Preparing water");
-        }
-        if dressing.is_some_and(|d| !d.initial_scenes_attached()) {
-            return Some("Placing the village");
-        }
-    }
-    None
-}
-
-// Scenes without v2 water or a sanctuary still need
-// the render thread to confirm opaque draws and a quiet pipeline queue.
-fn initial_draw_check(
-    island: Option<&IslandAssets>,
-    water: Option<&water_surface::BakedWater>,
-    dressing: Option<&sanctuary_render::Dressing>,
-    settings: Option<&crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
-) -> u8 {
-    if loading_assets(island, water, dressing).is_some() {
-        return STREAMING;
-    }
-    let Some(island) = island.filter(|i| i.v2) else { return CHECK_FINAL };
-    check_stage_for_mode(desired_alternate_mode(Some(island), settings))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reveal(
     mut commands: Commands,
     state: Res<Opening>,
-    settings: Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>,
+    settings: Option<Res<PlayerSettingsState>>,
     island: Option<Res<IslandAssets>>,
     water: Option<Res<water_surface::BakedWater>>,
     dressing: Option<Res<sanctuary_render::Dressing>>,
@@ -822,12 +682,12 @@ fn reveal(
     let now = time.elapsed_secs();
     let skip = keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let rect = window.single().ok().map(|w| cover(w.size()));
-    let mode = desired_alternate_mode(island.as_deref(), settings.as_deref());
-    state.set_alternate_mode(mode);
+    let mode = AlternateWarmMode::desired(island.as_deref(), settings.as_deref());
+    state.alternate_mode.store(mode as u8, Ordering::Release);
     if transition.start.is_none() && !skip {
         transition.start = Some(now);
         if let Some(stages) = state.render_stages.as_ref() {
-            stages.mark_started(time.last_update().unwrap_or_else(std::time::Instant::now));
+            let _ = stages.started.set(time.last_update().unwrap_or_else(std::time::Instant::now));
         }
         if renderer_benchmark::enabled() && std::env::var("ALIFE_RENDER_SCENERY_TRACE").as_deref() == Ok("observe") {
             return;
@@ -869,7 +729,7 @@ fn reveal(
             dressing.as_ref().is_some_and(|d| d.initial_scenes_attached()),
         );
     }
-    if !skip && island.as_ref().is_some_and(|i| i.v2 && i.spawned) && transition.fade.is_none() {
+    if !skip && island.as_ref().is_some_and(|i| i.spawned) && transition.fade.is_none() {
         for (entity, lod) in &chunks {
             if transition.warm_chunks[lod.current].is_none() {
                 commands.entity(entity).insert(NoFrustumCulling);
@@ -879,13 +739,19 @@ fn reveal(
     }
     let current_stage = state.stage.load(Ordering::Acquire);
     if current_stage == STREAMING {
-        let check = initial_draw_check(island.as_deref(), water.as_deref(), dressing.as_deref(), settings.as_deref());
+        let check = if loading_assets(island.as_deref(), water.as_deref(), dressing.as_deref()).is_some() {
+            STREAMING
+        } else if island.is_some() {
+            mode.check_stage()
+        } else {
+            CHECK_FINAL
+        };
         if state.render_stages.is_some() {
             transition.stages.observe_streaming(elapsed, check, state.compiled.load(Ordering::Relaxed));
         }
         state.stage.store(check, Ordering::Release);
     } else if matches!(current_stage, CHECK_DRAWS | CHECK_HIGH_SHADOWS) {
-        let target_stage = check_stage_for_mode(mode);
+        let target_stage = mode.check_stage();
         if current_stage != target_stage {
             let _ = state.stage.compare_exchange(current_stage, target_stage, Ordering::AcqRel, Ordering::Acquire);
         }
@@ -895,7 +761,7 @@ fn reveal(
         0.
     } else if ready || transition.fade.is_some() || transition.stalled(elapsed, state.compiled.load(Ordering::Relaxed))
     {
-        let t = ((now - *transition.fade.get_or_insert(now)) / FADE).clamp(0., 1.);
+        let t = ((now - *transition.fade.get_or_insert(now)) / 0.45).clamp(0., 1.);
         1. - t * t * (3. - 2. * t)
     } else {
         1.
@@ -942,4 +808,3 @@ fn reveal(
         }
     }
 }
-

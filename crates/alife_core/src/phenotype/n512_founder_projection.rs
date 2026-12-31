@@ -5,10 +5,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     AlleleSide, Blake3Digest, BrainCapacityClass, BrainClassId, BrainGenome, BrainPhenotype, CanonicalDigestBuilder,
-    ChromosomeKind, CreaturePhenotype, DevelopmentState, FoundationAbiSelection, FoundationCompatibilityFamilyId,
-    FoundationGeneticIdentity, FoundationId, FoundationVersion, FoundationWeightAsset, GeneticLineageProvenance,
-    GenomeId, LegacyNano512CompatibilityAbiDescriptor, LineageId, MutationRecord, PhenotypeCompiler,
-    PhenotypeCompilerInputs, PhenotypeHash, ScaffoldContractError, SensorProfile, Tick, Validate,
+    ChromosomeKind, ContractError::PhenotypeCompile, ContractResult, CreaturePhenotype, DevelopmentState,
+    FoundationAbiSelection, FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId,
+    FoundationVersion, FoundationWeightAsset, GeneticLineageProvenance, GenomeId,
+    LegacyNano512CompatibilityAbiDescriptor, LineageId, MutationRecord, PhenotypeCompiler, PhenotypeCompilerInputs,
+    PhenotypeHash, SensorProfile, Tick, Validate,
 };
 
 const N512_PROJECTION_SCHEMA_VERSION: u16 = 1;
@@ -54,24 +55,13 @@ impl N512FrozenAbiRecipe {
             plasticity_abi_digest: compiled.plasticity_abi_digest(),
         }
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub const fn foundation_abi(&self) -> &FoundationAbiSelection {
-        &self.foundation_abi
-    }
     copy_getters! {
-        layout_digest: Blake3Digest,
-        address_map_digest: Blake3Digest,
-        decoder_digest: [u64; 4],
-        route_abi_digest: Blake3Digest,
-        plasticity_abi_digest: Blake3Digest,
+        schema_version: u16, layout_digest: Blake3Digest, address_map_digest: Blake3Digest,
+        decoder_digest: [u64; 4], route_abi_digest: Blake3Digest, plasticity_abi_digest: Blake3Digest,
     }
-    pub const fn coordinate_genome(&self) -> &BrainGenome {
-        &self.coordinate_genome
-    }
-    pub const fn coordinate_development_state(&self) -> &DevelopmentState {
-        &self.coordinate_development_state
+    ref_getters! {
+        foundation_abi: &FoundationAbiSelection, coordinate_genome: &BrainGenome,
+        coordinate_development_state: &DevelopmentState,
     }
 }
 
@@ -118,10 +108,8 @@ impl N512FounderProjectionReceipt {
         genetic_provenance_digest: [u64; 4],
         overlay_seed: u64,
         phenotype_hash: PhenotypeHash,
-    ) -> Result<Self, ScaffoldContractError> {
-        if foundation != expected_foundation() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+    ) -> ContractResult<Self> {
+        bail_if!(foundation != expected_foundation(), PhenotypeCompile);
         let mut value = Self {
             schema_version: N512_PROJECTION_SCHEMA_VERSION,
             source_genome_id,
@@ -165,64 +153,51 @@ impl N512FounderProjectionReceipt {
         phenotype_hash: PhenotypeHash,
         digest: [u64; 4],
     }
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
-        let foundation = FoundationWeightAsset::builtin_nano512_v1(self.sensor_profile)
-            .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    pub fn validate(&self) -> ContractResult<()> {
+        let foundation =
+            FoundationWeightAsset::builtin_nano512_v1(self.sensor_profile).map_err(|_| PhenotypeCompile)?;
         let frozen_abi = canonical_frozen_abi(self.sensor_profile)?;
-        if self.schema_version != N512_PROJECTION_SCHEMA_VERSION
-            || self.source_genome_id.0 == 0
-            || self.lineage_id.0 == 0
-            || self.foundation_id != FoundationId::N512_V1
-            || self.foundation_version != FoundationVersion::V1
-            || self.compatibility_family_id != FoundationCompatibilityFamilyId::N512_FOUNDATION
-            || self.capacity_class_id != BrainCapacityClass::N512_ID
-            || self.overlay_seed == 0
-            || self.foundation_asset_digest.bytes() == &[0; 32]
-            || self.foundation_asset_digest != foundation.digest()
-            || self.coordinate_layout_digest != frozen_abi.layout_digest
-            || self.coordinate_address_map_digest != frozen_abi.address_map_digest
-            || self.coordinate_decoder_digest != frozen_abi.decoder_digest
-            || self.coordinate_route_abi_digest != frozen_abi.route_abi_digest
-            || self.coordinate_plasticity_abi_digest != frozen_abi.plasticity_abi_digest
-            || self.digest != self.recompute_digest()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
-    }
-    pub fn validate_against_projection(
-        &self,
-        projection: &N512FounderFoundationProjection,
-    ) -> Result<(), ScaffoldContractError> {
-        self.validate()?;
-        projection.validate()?;
-        if self != &projection.receipt {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(
+            self.schema_version != N512_PROJECTION_SCHEMA_VERSION
+                || self.source_genome_id.0 == 0
+                || self.lineage_id.0 == 0
+                || self.foundation_id != FoundationId::N512_V1
+                || self.foundation_version != FoundationVersion::V1
+                || self.compatibility_family_id != FoundationCompatibilityFamilyId::N512_FOUNDATION
+                || self.capacity_class_id != BrainCapacityClass::N512_ID
+                || self.overlay_seed == 0
+                || self.foundation_asset_digest.bytes() == &[0; 32]
+                || self.foundation_asset_digest != foundation.digest()
+                || self.coordinate_layout_digest != frozen_abi.layout_digest
+                || self.coordinate_address_map_digest != frozen_abi.address_map_digest
+                || self.coordinate_decoder_digest != frozen_abi.decoder_digest
+                || self.coordinate_route_abi_digest != frozen_abi.route_abi_digest
+                || self.coordinate_plasticity_abi_digest != frozen_abi.plasticity_abi_digest
+                || self.digest != self.recompute_digest(),
+            PhenotypeCompile,
+        )
     }
     fn recompute_digest(&self) -> [u64; 4] {
-        let mut digest = CanonicalDigestBuilder::new(RECEIPT_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_u64(self.source_genome_id.0);
-        digest.write_u64(self.lineage_id.0);
-        write_digest4(&mut digest, self.source_inputs_digest);
-        digest.write_u64(self.foundation_id.raw());
-        digest.write_u32(self.foundation_version.raw());
-        digest.write_u64(self.compatibility_family_id.raw());
-        digest.write_u16(self.capacity_class_id.raw());
-        digest.write_u16(self.sensor_profile.raw());
-        write_blake3(&mut digest, self.foundation_asset_digest);
-        write_blake3(&mut digest, self.coordinate_layout_digest);
-        write_blake3(&mut digest, self.coordinate_address_map_digest);
-        write_digest4(&mut digest, self.coordinate_decoder_digest);
-        write_blake3(&mut digest, self.coordinate_route_abi_digest);
-        write_blake3(&mut digest, self.coordinate_plasticity_abi_digest);
-        write_digest4(&mut digest, self.runtime_development_digest);
-        write_digest4(&mut digest, self.genetic_provenance_digest);
-        digest.write_u64(self.overlay_seed);
-        write_digest4(&mut digest, self.phenotype_hash.0);
-        digest.finish256()
+        let mut d = CanonicalDigestBuilder::new(RECEIPT_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_u64s(&[self.source_genome_id.0, self.lineage_id.0]);
+        d.write_u64s(&self.source_inputs_digest);
+        d.write_u64(self.foundation_id.raw());
+        d.write_u32(self.foundation_version.raw());
+        d.write_u64(self.compatibility_family_id.raw());
+        d.write_u16s(&[self.capacity_class_id.raw(), self.sensor_profile.raw()]);
+        for b in [self.foundation_asset_digest, self.coordinate_layout_digest, self.coordinate_address_map_digest] {
+            d.write_bytes(b.bytes());
+        }
+        d.write_u64s(&self.coordinate_decoder_digest);
+        for b in [self.coordinate_route_abi_digest, self.coordinate_plasticity_abi_digest] {
+            d.write_bytes(b.bytes());
+        }
+        d.write_u64s(&self.runtime_development_digest);
+        d.write_u64s(&self.genetic_provenance_digest);
+        d.write_u64(self.overlay_seed);
+        d.write_u64s(&self.phenotype_hash.0);
+        d.finish256()
     }
 }
 
@@ -245,7 +220,7 @@ impl N512FounderFoundationProjection {
         phenotype: &CreaturePhenotype,
         sensor_profile: SensorProfile,
         foundation: &FoundationWeightAsset,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let capacity = BrainCapacityClass::n512();
         validate_source(phenotype, &capacity)?;
         let foundation = canonical_builtin_foundation(sensor_profile, foundation)?;
@@ -307,45 +282,41 @@ impl N512FounderFoundationProjection {
         projection.validate()?;
         Ok(projection)
     }
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate(&self) -> ContractResult<()> {
         let capacity = BrainCapacityClass::n512();
         self.source_brain_genome.validate_contract()?;
-        if self.source_genome_id != self.source_brain_genome.id
-            || self.source_brain_genome.brain_class_id != capacity.id()
-            || self.source_brain_genome.lineage_id != Some(self.lineage_id)
-            || self.foundation != expected_foundation()
-            || self.runtime_development_state.genome_id != self.source_brain_genome.id
-            || self.compiled_phenotype.brain_class_id() != capacity.id()
-            || self.compiled_phenotype.sensor_profile() != self.receipt.sensor_profile()
-            || self.overlay_seed != self.receipt.overlay_seed()
-            || self.compiled_phenotype.phenotype_hash() != self.receipt.phenotype_hash()
-            || self.compiled_phenotype.foundation_abi() != self.frozen_abi.foundation_abi()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            self.source_genome_id != self.source_brain_genome.id
+                || self.source_brain_genome.brain_class_id != capacity.id()
+                || self.source_brain_genome.lineage_id != Some(self.lineage_id)
+                || self.foundation != expected_foundation()
+                || self.runtime_development_state.genome_id != self.source_brain_genome.id
+                || self.compiled_phenotype.brain_class_id() != capacity.id()
+                || self.compiled_phenotype.sensor_profile() != self.receipt.sensor_profile()
+                || self.overlay_seed != self.receipt.overlay_seed()
+                || self.compiled_phenotype.phenotype_hash() != self.receipt.phenotype_hash()
+                || self.compiled_phenotype.foundation_abi() != self.frozen_abi.foundation_abi(),
+            PhenotypeCompile
+        );
         self.foundation.validate_contract()?;
         self.runtime_development_state.validate_contract()?;
         self.frozen_abi.validate_against(&capacity, &self.compiled_phenotype)?;
         self.receipt.validate()?;
         let compiler_inputs = self.compiler_inputs()?;
         if PhenotypeCompiler::compile_validated(&compiler_inputs, &capacity)? != self.compiled_phenotype {
-            return Err(ScaffoldContractError::PhenotypeCompile);
+            return Err(PhenotypeCompile);
         }
-        if self.receipt.source_genome_id() != self.source_genome_id
-            || self.receipt.lineage_id() != self.lineage_id
-            || self.receipt.capacity_class_id() != capacity.id()
-            || self.receipt.foundation_id() != FoundationId::N512_V1
-            || self.receipt.foundation_version() != FoundationVersion::V1
-            || self.receipt.compatibility_family_id() != FoundationCompatibilityFamilyId::N512_FOUNDATION
-            || self.receipt.foundation_asset_digest()
-                != self
-                    .frozen_abi
-                    .foundation_abi()
-                    .foundation_payload_digest()
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            self.receipt.source_genome_id() != self.source_genome_id
+                || self.receipt.lineage_id() != self.lineage_id
+                || self.receipt.capacity_class_id() != capacity.id()
+                || self.receipt.foundation_id() != FoundationId::N512_V1
+                || self.receipt.foundation_version() != FoundationVersion::V1
+                || self.receipt.compatibility_family_id() != FoundationCompatibilityFamilyId::N512_FOUNDATION
+                || self.receipt.foundation_asset_digest()
+                    != self.frozen_abi.foundation_abi().foundation_payload_digest().ok_or(PhenotypeCompile)?,
+            PhenotypeCompile
+        );
         let material = projection_material(
             &self.source_brain_genome,
             self.source_genome_id,
@@ -357,57 +328,23 @@ impl N512FounderFoundationProjection {
             self.receipt.sensor_profile(),
             self.frozen_abi.foundation_abi(),
         )?;
-        if material.source_inputs_digest != self.receipt.source_inputs_digest()
-            || material.overlay_seed != self.overlay_seed
-            || material.runtime_development_digest != self.receipt.runtime_development_digest()
-            || material.genetic_provenance_digest != self.receipt.genetic_provenance_digest()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(
+            material.source_inputs_digest != self.receipt.source_inputs_digest()
+                || material.overlay_seed != self.overlay_seed
+                || material.runtime_development_digest != self.receipt.runtime_development_digest()
+                || material.genetic_provenance_digest != self.receipt.genetic_provenance_digest(),
+            PhenotypeCompile,
+        )
     }
-    pub const fn source_genome_id(&self) -> GenomeId {
-        self.source_genome_id
+    copy_getters! { source_genome_id: GenomeId, lineage_id: LineageId, overlay_seed: u64 }
+    ref_getters! {
+        foundation: &FoundationGeneticIdentity, source_brain_genome: &BrainGenome,
+        genetic_provenance: &GeneticLineageProvenance, runtime_development_state: &DevelopmentState,
+        frozen_abi: &N512FrozenAbiRecipe, receipt: &N512FounderProjectionReceipt, compiled_phenotype: &BrainPhenotype,
     }
-    pub const fn lineage_id(&self) -> LineageId {
-        self.lineage_id
-    }
-    pub const fn foundation(&self) -> &FoundationGeneticIdentity {
-        &self.foundation
-    }
-    pub const fn source_brain_genome(&self) -> &BrainGenome {
-        &self.source_brain_genome
-    }
-    pub const fn genetic_provenance(&self) -> &GeneticLineageProvenance {
-        &self.genetic_provenance
-    }
-    pub const fn runtime_development_state(&self) -> &DevelopmentState {
-        &self.runtime_development_state
-    }
-    pub const fn frozen_abi(&self) -> &N512FrozenAbiRecipe {
-        &self.frozen_abi
-    }
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.receipt.sensor_profile()
-    }
-    pub const fn foundation_asset_digest(&self) -> Blake3Digest {
-        self.receipt.foundation_asset_digest()
-    }
-    pub const fn overlay_seed(&self) -> u64 {
-        self.overlay_seed
-    }
-    pub const fn receipt(&self) -> &N512FounderProjectionReceipt {
-        &self.receipt
-    }
-    pub const fn compiled_phenotype(&self) -> &BrainPhenotype {
-        &self.compiled_phenotype
-    }
-    pub fn compiler_inputs(&self) -> Result<PhenotypeCompilerInputs, ScaffoldContractError> {
-        let descriptor = self
-            .frozen_abi
-            .foundation_abi()
-            .legacy_nano512_compatibility_v1()
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    delegate_getters! { receipt => sensor_profile: SensorProfile, foundation_asset_digest: Blake3Digest }
+    pub fn compiler_inputs(&self) -> ContractResult<PhenotypeCompilerInputs> {
+        let descriptor = self.frozen_abi.foundation_abi().legacy_nano512_compatibility_v1().ok_or(PhenotypeCompile)?;
         PhenotypeCompilerInputs::try_new_with_nano512_founder_overlay(
             self.frozen_abi.coordinate_genome().clone(),
             &BrainCapacityClass::n512(),
@@ -420,27 +357,22 @@ impl N512FounderFoundationProjection {
 }
 
 impl N512FrozenAbiRecipe {
-    fn validate_against(
-        &self,
-        capacity: &BrainCapacityClass,
-        compiled: &BrainPhenotype,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate_against(&self, capacity: &BrainCapacityClass, compiled: &BrainPhenotype) -> ContractResult<()> {
         let compiled_foundation_abi = compiled.foundation_abi();
-        let descriptor =
-            compiled_foundation_abi.legacy_nano512_compatibility_v1().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        if self.schema_version != N512_PROJECTION_SCHEMA_VERSION
-            || self.coordinate_genome.brain_class_id != capacity.id()
-            || self.coordinate_development_state.genome_id != self.coordinate_genome.id
-            || self.coordinate_development_state.maturation.raw() != 1.0
-            || &self.foundation_abi != compiled_foundation_abi
-            || self.layout_digest != descriptor.runtime_layout_digest()
-            || self.address_map_digest != compiled.persistent_address_map().digest()
-            || self.decoder_digest != compiled.candidate_decoder().canonical_digest()
-            || self.route_abi_digest != compiled.route_abi_digest()
-            || self.plasticity_abi_digest != compiled.plasticity_abi_digest()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        let descriptor = compiled_foundation_abi.legacy_nano512_compatibility_v1().ok_or(PhenotypeCompile)?;
+        bail_if!(
+            self.schema_version != N512_PROJECTION_SCHEMA_VERSION
+                || self.coordinate_genome.brain_class_id != capacity.id()
+                || self.coordinate_development_state.genome_id != self.coordinate_genome.id
+                || self.coordinate_development_state.maturation.raw() != 1.0
+                || &self.foundation_abi != compiled_foundation_abi
+                || self.layout_digest != descriptor.runtime_layout_digest()
+                || self.address_map_digest != compiled.persistent_address_map().digest()
+                || self.decoder_digest != compiled.candidate_decoder().canonical_digest()
+                || self.route_abi_digest != compiled.route_abi_digest()
+                || self.plasticity_abi_digest != compiled.plasticity_abi_digest(),
+            PhenotypeCompile
+        );
         descriptor.validate_contract()
     }
 }
@@ -448,15 +380,15 @@ impl N512FrozenAbiRecipe {
 fn canonical_builtin_foundation(
     sensor_profile: SensorProfile,
     supplied: &FoundationWeightAsset,
-) -> Result<FoundationWeightAsset, ScaffoldContractError> {
+) -> ContractResult<FoundationWeightAsset> {
     let builtin = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)?;
     if supplied.digest() != builtin.digest() || supplied.encode_canonical()? != builtin.encode_canonical()? {
-        return Err(ScaffoldContractError::PhenotypeCompile);
+        return Err(PhenotypeCompile);
     }
     Ok(builtin)
 }
 
-fn canonical_frozen_abi(sensor_profile: SensorProfile) -> Result<N512FrozenAbiRecipe, ScaffoldContractError> {
+fn canonical_frozen_abi(sensor_profile: SensorProfile) -> ContractResult<N512FrozenAbiRecipe> {
     let capacity = BrainCapacityClass::n512();
     let foundation = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)?;
     let coordinate_genome = BrainGenome::scaffold(N512_COORDINATE_RECIPE_SEED, capacity.id());
@@ -494,7 +426,7 @@ fn projection_material(
     capacity: &BrainCapacityClass,
     sensor_profile: SensorProfile,
     foundation_abi: &FoundationAbiSelection,
-) -> Result<ProjectionMaterial, ScaffoldContractError> {
+) -> ContractResult<ProjectionMaterial> {
     let source_inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
         source_brain_genome.clone(),
         capacity,
@@ -515,28 +447,18 @@ fn projection_material(
     };
     let mut digest = CanonicalDigestBuilder::new(OVERLAY_DOMAIN);
     digest.write_u16(N512_PROJECTION_SCHEMA_VERSION);
-    write_digest4(&mut digest, source_inputs.canonical_digest());
-    digest.write_u64(source_genome_id.0);
-    digest.write_u64(lineage_id.0);
-    digest.write_u64(foundation.foundation_id);
+    digest.write_u64s(&source_inputs.canonical_digest());
+    digest.write_u64s(&[source_genome_id.0, lineage_id.0, foundation.foundation_id]);
     digest.write_u16(foundation.version);
     digest.write_u64(foundation.compatibility_family_id);
     digest.write_u16(foundation.brain_class_id.raw());
-    write_digest4(&mut digest, overlay_provenance_digest);
-    write_digest4(&mut digest, runtime_development_digest);
+    digest.write_u64s(&overlay_provenance_digest);
+    digest.write_u64s(&runtime_development_digest);
     digest.write_u16(sensor_profile.raw());
-    write_digest4(&mut digest, foundation_abi.selector_digest());
-    write_blake3(
-        &mut digest,
-        foundation_abi.foundation_payload_digest().ok_or(ScaffoldContractError::PhenotypeCompile)?,
-    );
-    let projection_digest = digest.finish256();
-    let overlay_seed = nonzero_seed(
-        projection_digest[0]
-            ^ projection_digest[1].rotate_left(17)
-            ^ projection_digest[2].rotate_right(11)
-            ^ projection_digest[3],
-    );
+    digest.write_u64s(&foundation_abi.selector_digest());
+    digest.write_bytes(foundation_abi.foundation_payload_digest().ok_or(PhenotypeCompile)?.bytes());
+    let pd = digest.finish256();
+    let overlay_seed = (pd[0] ^ pd[1].rotate_left(17) ^ pd[2].rotate_right(11) ^ pd[3]).max(1);
     Ok(ProjectionMaterial {
         source_inputs_digest: source_inputs.canonical_digest(),
         runtime_development_digest,
@@ -545,20 +467,19 @@ fn projection_material(
     })
 }
 
-fn validate_source(phenotype: &CreaturePhenotype, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+fn validate_source(phenotype: &CreaturePhenotype, capacity: &BrainCapacityClass) -> ContractResult<()> {
     let expected = expected_foundation();
     phenotype.brain_genome.validate_contract()?;
     phenotype.foundation.validate_contract()?;
-    if phenotype.source_genome_id.0 == 0
-        || phenotype.lineage_id.0 == 0
-        || phenotype.source_genome_id != phenotype.brain_genome.id
-        || phenotype.brain_genome.brain_class_id != capacity.id()
-        || phenotype.brain_genome.lineage_id != Some(phenotype.lineage_id)
-        || phenotype.foundation != expected
-    {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    Ok(())
+    crate::reject_if(
+        phenotype.source_genome_id.0 == 0
+            || phenotype.lineage_id.0 == 0
+            || phenotype.source_genome_id != phenotype.brain_genome.id
+            || phenotype.brain_genome.brain_class_id != capacity.id()
+            || phenotype.brain_genome.lineage_id != Some(phenotype.lineage_id)
+            || phenotype.foundation != expected,
+        PhenotypeCompile,
+    )
 }
 
 fn expected_foundation() -> FoundationGeneticIdentity {
@@ -597,97 +518,54 @@ fn kin_scent_records_change_the_receipt_without_reseeding_the_nano512_brain() {
     assert_eq!(after.genetic_provenance(), &child.provenance);
 }
 
-fn digest_development(state: &DevelopmentState) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut digest = CanonicalDigestBuilder::new(RUNTIME_DEVELOPMENT_DOMAIN);
-    digest.write_u64(state.genome_id.0);
-    digest.write_u64(state.age_ticks.0);
-    digest.write_f32(state.maturation.raw())?;
-    digest.write_sequence_len(state.enabled_lobes.len());
-    for lobe in &state.enabled_lobes {
-        digest.write_u16(lobe.raw());
+fn digest_development(state: &DevelopmentState) -> ContractResult<[u64; 4]> {
+    let mut d = CanonicalDigestBuilder::new(RUNTIME_DEVELOPMENT_DOMAIN);
+    super::inputs::encode_development(&mut d, state)?;
+    Ok(d.finish256())
+}
+
+fn write_locus_index(d: &mut CanonicalDigestBuilder, locus_index: u16) {
+    if locus_index < 255 {
+        d.write_u8(locus_index as u8);
+    } else {
+        d.write_u8(255);
+        d.write_u16(locus_index);
     }
-    digest.write_sequence_len(state.active_sensor_channels.len());
-    for sensor in &state.active_sensor_channels {
-        digest.write_u8(sensor.raw());
-    }
-    digest.write_sequence_len(state.active_motor_affordances.len());
-    for affordance in &state.active_motor_affordances {
-        digest.write_u8(affordance.raw());
-    }
-    digest.write_sequence_len(state.open_critical_periods.len());
-    for period in &state.open_critical_periods {
-        digest.write_u16(period.lobe.raw());
-        digest.write_u64(period.opens_at.0);
-        digest.write_u64(period.closes_at.0);
-        digest.write_f32(period.plasticity_bias.raw())?;
-    }
-    digest.write_u32(state.sleep_cycle_count);
-    digest.write_u32(state.consolidation_cycle_count);
-    match state.last_sleep_tick {
-        Some(tick) => {
-            digest.write_some();
-            digest.write_u64(tick.0);
-        }
-        None => digest.write_none(),
-    }
-    Ok(digest.finish256())
 }
 
 fn digest_provenance<'a>(
     provenance: &GeneticLineageProvenance,
     mutations: impl Iterator<Item = &'a MutationRecord> + Clone,
-) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut digest = CanonicalDigestBuilder::new(PROVENANCE_DOMAIN);
-    digest.write_u64(provenance.conception_seed);
-    digest.write_bool(provenance.ordinary_birth);
-    digest.write_sequence_len(provenance.recombination.len());
-    for record in &provenance.recombination {
-        digest.write_u8(chromosome_kind_raw(record.chromosome));
-        digest.write_u8(record.maternal_segments);
-        digest.write_u8(record.paternal_segments);
-    }
-    digest.write_sequence_len(mutations.clone().count());
+) -> ContractResult<[u64; 4]> {
+    let mut d = CanonicalDigestBuilder::new(PROVENANCE_DOMAIN);
+    d.write_u64(provenance.conception_seed);
+    d.write_bool(provenance.ordinary_birth);
+    d.write_seq(&provenance.recombination, |d, r| {
+        d.write_u8s(&[chromosome_kind_raw(r.chromosome), r.maternal_segments, r.paternal_segments]);
+    });
+    d.write_sequence_len(mutations.clone().count());
     for mutation in mutations {
-        match mutation {
+        match *mutation {
             MutationRecord::Continuous { chromosome, locus_index, allele, before, after, lower, upper } => {
-                digest.write_u8(1);
-                digest.write_u8(chromosome_kind_raw(*chromosome));
-                if *locus_index < 255 {
-                    digest.write_u8(*locus_index as u8);
-                } else {
-                    // Extended construction-gene address; legacy loci keep exact bytes.
-                    digest.write_u8(255);
-                    digest.write_u16(*locus_index);
-                }
-                digest.write_u8(allele_side_raw(*allele));
-                digest.write_f32(*before)?;
-                digest.write_f32(*after)?;
-                digest.write_f32(*lower)?;
-                digest.write_f32(*upper)?;
+                d.write_u8s(&[1, chromosome_kind_raw(chromosome)]);
+                write_locus_index(&mut d, locus_index);
+                d.write_u8(allele_side_raw(allele));
+                d.write_f32s(&[before, after, lower, upper])?;
             }
             MutationRecord::Discrete { chromosome, locus_index, allele, before, after } => {
-                digest.write_u8(2);
-                digest.write_u8(chromosome_kind_raw(*chromosome));
-                if *locus_index < 255 {
-                    digest.write_u8(*locus_index as u8);
-                } else {
-                    // Extended construction-gene address; legacy loci keep exact bytes.
-                    digest.write_u8(255);
-                    digest.write_u16(*locus_index);
-                }
-                digest.write_u8(allele_side_raw(*allele));
-                digest.write_u16(*before);
-                digest.write_u16(*after);
+                d.write_u8s(&[2, chromosome_kind_raw(chromosome)]);
+                write_locus_index(&mut d, locus_index);
+                d.write_u8(allele_side_raw(allele));
+                d.write_u16s(&[before, after]);
             }
             MutationRecord::GeneticWeight { index, before, after } => {
-                digest.write_u8(3);
-                digest.write_u16(*index);
-                digest.write_f32(*before)?;
-                digest.write_f32(*after)?;
+                d.write_u8(3);
+                d.write_u16(index);
+                d.write_f32s(&[before, after])?;
             }
         }
     }
-    Ok(digest.finish256())
+    Ok(d.finish256())
 }
 
 fn chromosome_kind_raw(value: ChromosomeKind) -> u8 {
@@ -706,23 +584,5 @@ fn allele_side_raw(value: AlleleSide) -> u8 {
     match value {
         AlleleSide::Maternal => 1,
         AlleleSide::Paternal => 2,
-    }
-}
-
-fn write_digest4(digest: &mut CanonicalDigestBuilder, value: [u64; 4]) {
-    for word in value {
-        digest.write_u64(word);
-    }
-}
-
-fn write_blake3(digest: &mut CanonicalDigestBuilder, value: Blake3Digest) {
-    digest.write_bytes(value.bytes());
-}
-
-fn nonzero_seed(value: u64) -> u64 {
-    if value == 0 {
-        1
-    } else {
-        value
     }
 }

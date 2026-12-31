@@ -10,6 +10,13 @@ fn creature_english_exact_roots_and_phrasal_verbs_keep_their_codes() {
     use alife_core::{creature_english_vocabulary_bindings, BASIC_VOCABULARY_V1, CREATURE_ENGLISH_VOCABULARY_V2};
 
     let bindings = creature_english_vocabulary_bindings();
+    let basic = [
+        "food", "toy", "creature", "obstacle", "look", "approach", "retreat", "eat", "get", "rest", "hungry", "tired",
+        "play", "ball", "root", "fruit", "seed", "activity",
+    ];
+    for (i, word) in basic.iter().enumerate() {
+        assert_eq!(BASIC_VOCABULARY_V1[i], (*word, i as u16 + 1));
+    }
     assert_eq!(&CREATURE_ENGLISH_VOCABULARY_V2[..18], BASIC_VOCABULARY_V1);
     let translator = BoundedSpeechTranslator::new("test", TranslationAssistance::Disabled).unwrap();
     let codes = |text: &str| {

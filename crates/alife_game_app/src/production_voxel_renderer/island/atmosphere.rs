@@ -120,17 +120,11 @@ pub(in crate::production_voxel_renderer) fn smooth(low: f32, high: f32, value: f
 }
 
 pub(in crate::production_voxel_renderer) fn world_climate(world: &World) -> Option<IslandClimate> {
-    #[cfg(feature = "gpu-runtime")]
     {
-        match world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
+        match world.get_non_send::<BrainRuntime>() {
             Some(rt) => rt.runtime.world().island_climate(),
             None => world.get_resource::<crate::bevy_shell::LastCommittedIslandClimate>().and_then(|c| c.0),
         }
-    }
-    #[cfg(not(feature = "gpu-runtime"))]
-    {
-        let _ = world;
-        None
     }
 }
 
@@ -203,17 +197,17 @@ pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainS
                     Visibility::Hidden,
                     NotShadowCaster,
                     bevy::picking::Pickable::IGNORE,
-                    Fvr04ProductionRuntimeSceneRoot,
+                    RuntimeSceneRoot,
                 ));
             }
         }
     }
 }
 
-pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
+pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflies_active: Local<bool>) {
     let Some(climate) = world_climate(world) else { return };
     let Some((surface, follow_focus)) =
-        world.get_resource::<IslandAssets>().filter(|a| a.v2).map(|a| (a.surface.clone(), a.follow_focus))
+        world.get_resource::<IslandAssets>().map(|a| (a.surface.clone(), a.follow_focus))
     else {
         return;
     };
@@ -232,8 +226,12 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         light.position,
     );
     let raining = climate.weather == IslandWeather::Rain;
-    let cam = world.query_filtered::<(Entity, &Camera, &AmbientLight, &DistanceFog), (With<Fvr03ProductionVoxelCamera>, Without<CameraBaseline>)>()
-        .iter(world).next().map(|(e, c, a, f)| (e, CameraBaseline(c.clear_color, a.clone(), f.clone())));
+    let cam = world
+        .query_filtered::<(Entity, &Camera, &AmbientLight, &DistanceFog), (With<VoxelCamera>, Without<CameraBaseline>)>(
+        )
+        .iter(world)
+        .next()
+        .map(|(e, c, a, f)| (e, CameraBaseline(c.clear_color, a.clone(), f.clone())));
     if let Some((e, base)) = cam {
         let mut em = world.entity_mut(e);
         em.insert(base);
@@ -258,7 +256,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         Q::High => 1.30,
     };
     let (mut focus, mut span, mut near_shadows, mut view) = (Vec3::ZERO, 38., false, None);
-    for (pose, proj, mut cam, mut amb, mut fog) in world.query_filtered::<(&Transform, &Projection, &mut Camera, &mut AmbientLight, &mut DistanceFog), With<Fvr03ProductionVoxelCamera>>().iter_mut(world) {
+    for (pose, proj, mut cam, mut amb, mut fog) in world.query_filtered::<(&Transform, &Projection, &mut Camera, &mut AmbientLight, &mut DistanceFog), With<VoxelCamera>>().iter_mut(world) {
         focus = follow_focus.unwrap_or_else(|| island_detail_focus(pose, proj, &surface));
         let h = view_height(proj);
         near_shadows = h < 240.;
@@ -304,27 +302,31 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     let evening = matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
     sanctuary_render::animate_hearth(world, climate, focus, elapsed, effects_tier);
     rain::sync(world, focus, span, raining, effects_tier);
-    for (&Firefly { index: i, center, halo }, mut pose, mut vis) in
-        world.query::<(&Firefly, &mut Transform, &mut Visibility)>().iter_mut(world)
-    {
-        let allowed = match effects_tier {
-            Q::Off => false,
-            Q::Low => i % 4 == 0,
-            Q::Medium => i % 2 == 0,
-            Q::High => true,
-        };
-        let active = evening && allowed && center.distance(focus) < 95.;
-        if active {
-            let ph = elapsed * (0.66 + unit(i, 12) * 0.55) + i as f32 * 2.4;
-            pose.translation = center
-                + Vec3::new(ph.sin(), (ph * 0.51).sin() * 0.58, ph.cos()) * 1.1
-                + if halo { cam_rot * Vec3::Z * 0.043 } else { Vec3::ZERO };
-            if halo {
-                pose.rotation = cam_rot;
+    if evening || *fireflies_active {
+        let mut any_visible = false;
+        for (&Firefly { index: i, center, halo }, mut pose, mut vis) in
+            world.query::<(&Firefly, &mut Transform, &mut Visibility)>().iter_mut(world)
+        {
+            let allowed = match effects_tier {
+                Q::Off => false,
+                Q::Low => i % 4 == 0,
+                Q::Medium => i % 2 == 0,
+                Q::High => true,
+            };
+            let active = evening && allowed && center.distance_squared(focus) < 95. * 95.;
+            if active {
+                any_visible = true;
+                let ph = elapsed * (0.66 + unit(i, 12) * 0.55) + i as f32 * 2.4;
+                pose.translation = center
+                    + Vec3::new(ph.sin(), (ph * 0.51).sin() * 0.58, ph.cos()) * 1.1
+                    + if halo { cam_rot * Vec3::Z * 0.043 } else { Vec3::ZERO };
+                if halo {
+                    pose.rotation = cam_rot;
+                }
+                pose.scale = Vec3::splat(0.52 + 0.53 * (ph.cos() * 0.5 + 0.5));
             }
-            pose.scale = Vec3::splat(0.52 + 0.53 * (ph.cos() * 0.5 + 0.5));
+            vis.set_if_neq(if active { Visibility::Inherited } else { Visibility::Hidden });
         }
-        vis.set_if_neq(if active { Visibility::Inherited } else { Visibility::Hidden });
+        *fireflies_active = any_visible;
     }
 }
-

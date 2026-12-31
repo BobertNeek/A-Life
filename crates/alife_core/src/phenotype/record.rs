@@ -5,8 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     genome::CognitiveArchitectureGenomeParameters, Blake3Digest, BrainCapacityClass, BrainClassId,
-    CanonicalDigestBuilder, FoundationAbiSelection, LanguageCodebookV1, LegacyNano512CompatibilityAbiDescriptor,
-    LobeLayout, PhenotypeHash, ScaffoldContractError, SensorProfile,
+    CanonicalDigestBuilder, ContractError, ContractResult, FoundationAbiSelection, LanguageCodebookV1,
+    LegacyNano512CompatibilityAbiDescriptor, LobeLayout, PhenotypeHash, SensorProfile,
 };
 
 use super::abi_validation::{
@@ -31,10 +31,7 @@ pub struct CognitiveArchitecturePlan {
 }
 
 impl CognitiveArchitecturePlan {
-    pub(super) fn compile(
-        genome: &crate::BrainGenome,
-        capacity: &BrainCapacityClass,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub(super) fn compile(genome: &crate::BrainGenome, capacity: &BrainCapacityClass) -> ContractResult<Self> {
         let plan = Self {
             parameters: *genome.cognitive_architecture(),
             allocation: genome.neural_allocation,
@@ -46,74 +43,15 @@ impl CognitiveArchitecturePlan {
     pub fn inherited_wiring(&self) -> Option<&crate::dendritic::InheritedNeuralWiring> {
         self.inherited_wiring.as_deref()
     }
-    pub const fn allocation(&self) -> crate::NeuralAllocationV1 {
-        self.allocation
-    }
-    pub const fn schema_version(&self) -> u16 {
-        self.parameters.schema_version()
-    }
-    pub const fn motor_layout_schema_version(&self) -> u16 {
-        self.parameters.motor_layout_schema_version()
-    }
-    pub const fn grip_proprioception(&self) -> bool {
-        self.parameters.grip_proprioception()
-    }
-    pub const fn memory_candidate_bound(&self) -> f32 {
-        self.parameters.memory_candidate_bound()
-    }
-    pub const fn grounded_orientation_repertoire(&self) -> bool {
-        self.parameters.grounded_orientation_repertoire()
-    }
-    pub const fn attention_capacity(&self) -> u8 {
-        self.parameters.attention_capacity()
-    }
-    pub const fn active_concept_limit(&self) -> u16 {
-        self.parameters.active_concept_limit()
-    }
-    pub const fn active_gap_limit(&self) -> u8 {
-        self.parameters.active_gap_limit()
-    }
-    pub const fn predictor_capacity(&self) -> u16 {
-        self.parameters.predictor_capacity()
-    }
-    pub const fn predictor_learning_rate(&self) -> f32 {
-        self.parameters.predictor_learning_rate()
-    }
-    pub const fn motor_head_count(&self) -> u8 {
-        self.parameters.motor_head_count()
-    }
-    pub const fn motor_head_width(&self) -> u16 {
-        self.parameters.motor_head_width()
-    }
-    pub const fn dendritic_branch_capacity(&self) -> u16 {
-        self.parameters.dendritic_branch_capacity()
-    }
-    pub const fn structural_candidate_budget(&self) -> u16 {
-        self.parameters.structural_candidate_budget()
-    }
-    pub const fn structural_edit_budget(&self) -> u8 {
-        self.parameters.structural_edit_budget()
-    }
-    pub const fn sleep_trigger_threshold(&self) -> f32 {
-        self.parameters.sleep_trigger_threshold()
-    }
-    pub const fn sleep_replay_rate(&self) -> f32 {
-        self.parameters.sleep_replay_rate()
-    }
-    pub const fn sleep_consolidation_rate(&self) -> f32 {
-        self.parameters.sleep_consolidation_rate()
-    }
-    pub const fn attention_learning_rate(&self) -> f32 {
-        self.parameters.attention_learning_rate()
-    }
-    pub const fn concept_learning_rate(&self) -> f32 {
-        self.parameters.concept_learning_rate()
-    }
-    pub const fn motor_learning_rate(&self) -> f32 {
-        self.parameters.motor_learning_rate()
-    }
-    pub const fn structural_learning_rate(&self) -> f32 {
-        self.parameters.structural_learning_rate()
+    copy_getters! { allocation: crate::NeuralAllocationV1 }
+    delegate_getters! {
+        parameters =>
+        schema_version: u16, motor_layout_schema_version: u16, grip_proprioception: bool,
+        memory_candidate_bound: f32, grounded_orientation_repertoire: bool, attention_capacity: u8,
+        active_concept_limit: u16, active_gap_limit: u8, predictor_capacity: u16, predictor_learning_rate: f32,
+        motor_head_count: u8, motor_head_width: u16, dendritic_branch_capacity: u16, structural_candidate_budget: u16,
+        structural_edit_budget: u8, sleep_trigger_threshold: f32, sleep_replay_rate: f32, sleep_consolidation_rate: f32,
+        attention_learning_rate: f32, concept_learning_rate: f32, motor_learning_rate: f32, structural_learning_rate: f32,
     }
 
     /// Architecture rates are relative to the ancestral setting. Apply them
@@ -150,14 +88,14 @@ impl CognitiveArchitecturePlan {
         self.structural_learning_rate()
             / CognitiveArchitectureGenomeParameters::canonical_default().structural_learning_rate()
     }
-    pub(crate) fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_against(&self, capacity: &BrainCapacityClass) -> ContractResult<()> {
         self.allocation.validate_for_class(capacity.id())?;
         if let Some(wiring) = self.inherited_wiring() {
             wiring.validate(capacity.id(), self.dendritic_branch_capacity())?;
         }
         self.parameters.validate_for_brain_class(capacity.id())
     }
-    fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) -> Result<(), ScaffoldContractError> {
+    fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) -> ContractResult<()> {
         self.allocation.write_canonical(digest);
         if let Some(wiring) = self.inherited_wiring() {
             wiring.write_canonical(digest)?;
@@ -203,20 +141,28 @@ validated_record! {
 }
 
 impl BrainPhenotype {
-    fn validate_decoded(&self) -> Result<(), ScaffoldContractError> {
-        self.validate_against(&BrainCapacityClass::supported_for_id(self.brain_class_id)?)
+    fn validate_decoded(&self) -> ContractResult<()> {
+        self.validate_against(&BrainCapacityClass::production_for_id(self.brain_class_id)?)
     }
     copy_getters! {
-        schema_version: u16,
-        brain_class_id: BrainClassId,
-        neuron_count: u32,
-        microstep_count: u8,
-        sensor_profile: SensorProfile,
-        compiler_inputs_digest: [u64; 4],
-        phenotype_hash: PhenotypeHash,
+        schema_version: u16, brain_class_id: BrainClassId, neuron_count: u32, microstep_count: u8,
+        sensor_profile: SensorProfile, compiler_inputs_digest: [u64; 4], phenotype_hash: PhenotypeHash,
+        plasticity_plan_digest: [u64; 4], route_abi_digest: Blake3Digest, plasticity_abi_digest: Blake3Digest,
     }
-    pub const fn lobe_layout(&self) -> &LobeLayout {
-        &self.lobe_layout
+    ref_getters! {
+        lobe_layout: &LobeLayout, foundation_abi_selection: &FoundationAbiSelection,
+        language_codebook: &LanguageCodebookV1, cognitive_architecture: &CognitiveArchitecturePlan,
+        sensor_encoder: &SensorEncoderPlan, replay_capture_plan: &ReplayCapturePlan,
+        sleep_consolidation_plan: &SleepConsolidationPlan, persistent_address_map: &PersistentAddressMap,
+        budgets: &CompiledBudgets,
+    }
+    slice_getters! {
+        projections: &[CompiledProjection], synapses: &[CompiledSynapse],
+        neuron_dynamics: &[NeuronDynamics], plasticity_receptors: &[PlasticityReceptorPlan],
+    }
+    opt_ref_getters! {
+        speech_decoder: &AuxiliaryDecoderPlan, memory_decoder: &AuxiliaryDecoderPlan,
+        cognitive_decoder: &AuxiliaryDecoderPlan, cognitive_channel_plan: &crate::CognitiveChannelPlanV1,
     }
 
     /// Effective neural resources after reserve transfers. Projection indices
@@ -233,9 +179,6 @@ impl BrainPhenotype {
         };
         self.lobe_layout.region(kind).map_or(0, |region| region.len.saturating_add_signed(i32::from(delta)))
     }
-    pub const fn foundation_abi_selection(&self) -> &FoundationAbiSelection {
-        &self.foundation_abi_selection
-    }
     pub const fn foundation_abi(&self) -> &FoundationAbiSelection {
         &self.foundation_abi_selection
     }
@@ -245,70 +188,15 @@ impl BrainPhenotype {
     pub const fn migrated_n2048_foundation_v1(&self) -> Option<&crate::MigratedN2048FoundationV1Descriptor> {
         self.foundation_abi_selection.migrated_n2048_foundation_v1()
     }
-    pub const fn language_codebook(&self) -> &LanguageCodebookV1 {
-        &self.language_codebook
-    }
-    pub const fn cognitive_architecture(&self) -> &CognitiveArchitecturePlan {
-        &self.cognitive_architecture
-    }
     pub const fn cognitive_architecture_plan(&self) -> &CognitiveArchitecturePlan {
         self.cognitive_architecture()
     }
-    pub fn projections(&self) -> &[CompiledProjection] {
-        &self.projections
-    }
-    pub fn synapses(&self) -> &[CompiledSynapse] {
-        &self.synapses
-    }
-    pub fn neuron_dynamics(&self) -> &[NeuronDynamics] {
-        &self.neuron_dynamics
-    }
-    pub fn sensor_encoder(&self) -> &SensorEncoderPlan {
-        &self.sensor_encoder
-    }
-    pub fn candidate_decoder(&self) -> &CandidateDecoderPlan {
+    pub const fn candidate_decoder(&self) -> &CandidateDecoderPlan {
         &self.decoder
-    }
-    pub fn speech_decoder(&self) -> Option<&AuxiliaryDecoderPlan> {
-        self.speech_decoder.as_ref()
-    }
-    pub fn memory_decoder(&self) -> Option<&AuxiliaryDecoderPlan> {
-        self.memory_decoder.as_ref()
-    }
-    pub fn cognitive_decoder(&self) -> Option<&AuxiliaryDecoderPlan> {
-        self.cognitive_decoder.as_ref()
-    }
-    pub fn cognitive_channel_plan(&self) -> Option<&crate::CognitiveChannelPlanV1> {
-        self.cognitive_channel_plan.as_ref()
-    }
-    pub fn plasticity_receptors(&self) -> &[PlasticityReceptorPlan] {
-        &self.plasticity_receptors
-    }
-    pub const fn replay_capture_plan(&self) -> &ReplayCapturePlan {
-        &self.replay_capture_plan
     }
     pub fn effective_sleep_staging_rate(&self) -> f32 {
         (self.sleep_consolidation_plan().staging_rate() * self.cognitive_architecture().consolidation_gain()).min(1.0)
     }
-    pub const fn sleep_consolidation_plan(&self) -> &SleepConsolidationPlan {
-        &self.sleep_consolidation_plan
-    }
-    pub const fn plasticity_plan_digest(&self) -> [u64; 4] {
-        self.plasticity_plan_digest
-    }
-    pub const fn persistent_address_map(&self) -> &PersistentAddressMap {
-        &self.persistent_address_map
-    }
-    pub const fn route_abi_digest(&self) -> Blake3Digest {
-        self.route_abi_digest
-    }
-    pub const fn plasticity_abi_digest(&self) -> Blake3Digest {
-        self.plasticity_abi_digest
-    }
-    pub const fn budgets(&self) -> &CompiledBudgets {
-        &self.budgets
-    }
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_assembled(
         inputs: &PhenotypeCompilerInputs,
@@ -328,7 +216,7 @@ impl BrainPhenotype {
         sleep_consolidation_plan: SleepConsolidationPlan,
         plasticity_plan_digest: [u64; 4],
         budgets: CompiledBudgets,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         inputs.validate_against(capacity)?;
         let persistent_address_map = PersistentAddressMap::compile(&lobe_layout, &projections, &synapses)?;
         let (route_abi_digest, plasticity_abi_digest) =
@@ -342,9 +230,9 @@ impl BrainPhenotype {
                         synapses
                             .len()
                             .checked_sub(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize)
-                            .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+                            .ok_or(ContractError::PhenotypeCompile)?,
                     )
-                    .map_err(|_| ScaffoldContractError::PhenotypeCompile)?,
+                    .map_err(|_| ContractError::PhenotypeCompile)?,
                 )
             })
             .transpose()?;
@@ -395,7 +283,7 @@ impl BrainPhenotype {
         value.sensor_encoder.validate_against_inputs(&value, inputs)?;
         Ok(value)
     }
-    pub(super) fn finalize_and_validate(&mut self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+    pub(super) fn finalize_and_validate(&mut self, capacity: &BrainCapacityClass) -> ContractResult<()> {
         self.phenotype_hash = self.recompute_phenotype_hash()?;
         self.validate_against(capacity)
     }
@@ -407,7 +295,7 @@ impl BrainPhenotype {
         capacity: &BrainCapacityClass,
         asset: &crate::FoundationWeightAsset,
         overlay_seed: Option<u64>,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         super::construction::compose_weights(inputs, asset, overlay_seed, &self.projections, &mut self.synapses)?;
         self.sensor_encoder.validate_against_inputs(&self, inputs)?;
         self.phenotype_hash = self.recompute_phenotype_hash()?;
@@ -415,12 +303,10 @@ impl BrainPhenotype {
         Ok(self)
     }
 
-    pub fn recompute_phenotype_hash(&self) -> Result<PhenotypeHash, ScaffoldContractError> {
+    pub fn recompute_phenotype_hash(&self) -> ContractResult<PhenotypeHash> {
         let mut d = CanonicalDigestBuilder::new(PHENOTYPE_DOMAIN);
         d.write_u16(self.schema_version);
-        for word in self.compiler_inputs_digest {
-            d.write_u64(word);
-        }
+        d.write_u64s(&self.compiler_inputs_digest);
         self.cognitive_architecture.write_canonical(&mut d)?;
         d.write_u16(self.brain_class_id.raw());
         d.write_u32(self.neuron_count);
@@ -428,163 +314,112 @@ impl BrainPhenotype {
         d.write_u16(self.sensor_profile.raw());
         self.foundation_abi_selection.write_canonical(&mut d);
         d.write_u32(self.language_codebook.id().0);
-        write_blake3(&mut d, self.language_codebook.canonical_digest());
-        d.write_sequence_len(self.lobe_layout.regions.len());
-        for region in &self.lobe_layout.regions {
-            d.write_u16(region.id.0);
-            d.write_u16(region.kind.raw());
-            d.write_u32(region.start);
-            d.write_u32(region.len);
-            d.write_bool(region.enabled);
-            d.write_u8(region.update_cadence.raw());
-            d.write_u8(region.plasticity_policy as u8);
-            d.write_u8(region.activation_policy as u8);
-            d.write_u8(region.essentiality as u8);
-            d.write_u8(region.throttle_priority as u8);
-        }
-        d.write_sequence_len(self.projections.len());
-        for row in &self.projections {
-            d.write_u16(row.route_index());
-            d.write_u16(row.source_lobe().raw());
-            d.write_u16(row.target_lobe().raw());
-            d.write_u8(row.projection_type().raw());
-            d.write_u8(row.active_tile_policy().raw());
-            d.write_u8(row.update_cadence().raw());
-            d.write_u8(row.priority().raw());
-            d.write_u8(row.delay_microsteps());
-            let (start, len) = row.synapse_range();
-            d.write_u32(start);
-            d.write_u32(len);
-            d.write_u32(row.active_tile_count());
-        }
-        d.write_sequence_len(self.synapses.len());
-        for row in &self.synapses {
-            d.write_u32(row.source());
-            d.write_u32(row.target());
-            d.write_f32(row.genetic_weight())?;
-            d.write_f32(row.alpha())?;
-            d.write_u16(row.route_index());
-            d.write_u16(row.receptor_index());
-            match row.kind() {
+        d.write_blake3_u8s(self.language_codebook.canonical_digest());
+        d.write_seq(&self.lobe_layout.regions, |d, r| {
+            d.write_u16s(&[r.id.0, r.kind.raw()]);
+            d.write_u32s(&[r.start, r.len]);
+            d.write_bool(r.enabled);
+            d.write_u8s(&[
+                r.update_cadence.raw(),
+                r.plasticity_policy as u8,
+                r.activation_policy as u8,
+                r.essentiality as u8,
+                r.throttle_priority as u8,
+            ]);
+        });
+        d.write_seq(&self.projections, |d, r| {
+            d.write_u16s(&[r.route_index(), r.source_lobe().raw(), r.target_lobe().raw()]);
+            d.write_u8s(&[
+                r.projection_type().raw(),
+                r.active_tile_policy().raw(),
+                r.update_cadence().raw(),
+                r.priority().raw(),
+                r.delay_microsteps(),
+            ]);
+            let (start, len) = r.synapse_range();
+            d.write_u32s(&[start, len, r.active_tile_count()]);
+        });
+        d.try_write_seq(&self.synapses, |d, r| {
+            d.write_u32s(&[r.source(), r.target()]);
+            d.write_f32s(&[r.genetic_weight(), r.alpha()])?;
+            d.write_u16s(&[r.route_index(), r.receptor_index()]);
+            match r.kind() {
                 CompiledSynapseKind::Recurrent => d.write_u8(0),
                 CompiledSynapseKind::Decoder(c) => {
                     d.write_u8(1);
                     d.write_u32(c.head().raw());
                     d.write_u8(c.family().raw());
-                    d.write_u16(c.input_lane());
-                    d.write_u16(c.motor_index());
+                    d.write_u16s(&[c.input_lane(), c.motor_index()]);
                 }
             }
-        }
-        d.write_sequence_len(self.neuron_dynamics.len());
-        for row in &self.neuron_dynamics {
-            d.write_f32(row.bias())?;
-            d.write_f32(row.leak())?;
-            d.write_u8(row.activation().raw());
-            d.write_f32(row.activity_ema_decay())?;
-            d.write_f32(row.metabolic_decay())?;
-            d.write_f32(row.homeostatic_gain())?;
-        }
-        for word in self.sensor_encoder.canonical_digest() {
-            d.write_u64(word);
-        }
-        for word in self.decoder.canonical_digest() {
-            d.write_u64(word);
-        }
-        match &self.speech_decoder {
-            Some(plan) => {
-                d.write_some();
-                for word in plan.canonical_digest() {
-                    d.write_u64(word);
-                }
-            }
-            None => d.write_none(),
-        }
-        match &self.memory_decoder {
-            Some(plan) => {
-                d.write_some();
-                for word in plan.canonical_digest() {
-                    d.write_u64(word);
-                }
-            }
-            None => d.write_none(),
-        }
+            Ok(())
+        })?;
+        d.try_write_seq(&self.neuron_dynamics, |d, r| {
+            d.write_f32s(&[r.bias(), r.leak()])?;
+            d.write_u8(r.activation().raw());
+            d.write_f32s(&[r.activity_ema_decay(), r.metabolic_decay(), r.homeostatic_gain()])
+        })?;
+        d.write_u64s(&self.sensor_encoder.canonical_digest());
+        d.write_u64s(&self.decoder.canonical_digest());
+        d.write_opt_with(self.speech_decoder.as_ref(), |d, p| d.write_u64s(&p.canonical_digest()));
+        d.write_opt_with(self.memory_decoder.as_ref(), |d, p| d.write_u64s(&p.canonical_digest()));
         if let Some(plan) = &self.cognitive_channel_plan {
             d.write_some();
-            for word in plan.canonical_digest() {
-                d.write_u64(word);
-            }
+            d.write_u64s(&plan.canonical_digest());
         }
-        for word in self.plasticity_plan_digest {
-            d.write_u64(word);
+        d.write_u64s(&self.plasticity_plan_digest);
+        for digest in [self.persistent_address_map.digest(), self.route_abi_digest, self.plasticity_abi_digest] {
+            d.write_blake3_u8s(digest);
         }
-        write_blake3(&mut d, self.persistent_address_map.digest());
-        write_blake3(&mut d, self.route_abi_digest);
-        write_blake3(&mut d, self.plasticity_abi_digest);
         encode_budgets(&mut d, &self.budgets);
         Ok(PhenotypeHash(d.finish256()))
     }
-    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> ContractResult<()> {
+        let err = ContractError::PhenotypeCompile;
         capacity.validate_contract()?;
         self.foundation_abi_selection.validate_against(capacity, self.sensor_profile)?;
         self.language_codebook.validate_contract()?;
         let execution = capacity.execution();
-        if self.schema_version != PHENOTYPE_SCHEMA_VERSION
-            || self.brain_class_id != capacity.id()
-            || self.neuron_count == 0
-            || self.neuron_count > execution.max_neurons()
-            || !self.neuron_count.is_multiple_of(16)
-            || !(execution.microstep_range().0..=execution.microstep_range().1).contains(&self.microstep_count)
-            || self.projections.is_empty()
-            || self.synapses.is_empty()
-            || self.plasticity_receptors.is_empty()
-            || self.neuron_dynamics.len() != self.neuron_count as usize
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        if self.language_codebook != self.foundation_abi_selection.language_codebook() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            self.schema_version != PHENOTYPE_SCHEMA_VERSION
+                || self.brain_class_id != capacity.id()
+                || self.neuron_count == 0
+                || self.neuron_count > execution.max_neurons()
+                || !self.neuron_count.is_multiple_of(16)
+                || !(execution.microstep_range().0..=execution.microstep_range().1).contains(&self.microstep_count)
+                || self.projections.is_empty()
+                || self.synapses.is_empty()
+                || self.plasticity_receptors.is_empty()
+                || self.neuron_dynamics.len() != self.neuron_count as usize
+                || self.language_codebook != self.foundation_abi_selection.language_codebook(),
+            err
+        );
         self.cognitive_architecture.validate_against(capacity)?;
         self.lobe_layout.validate_for_neuron_count(self.neuron_count)?;
         self.budgets.validate_against(capacity)?;
-        if self.budgets.global.neuron_count != self.neuron_count
-            || self.budgets.global.total_synapses as usize != self.synapses.len()
-            || self.projections.len() != self.budgets.routes.len()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        let mut cursor = 0_u32;
-        let mut recurrent_total = 0_u32;
-        let mut action_decoder_total = 0_u32;
-        let mut memory_decoder_total = 0_u32;
-        let mut previous_recurrent_coordinate = None;
-        let mut previous_decoder_coordinate = None;
+        bail_if!(
+            self.budgets.global.neuron_count != self.neuron_count
+                || self.budgets.global.total_synapses as usize != self.synapses.len()
+                || self.projections.len() != self.budgets.routes.len(),
+            err
+        );
+        let (mut cursor, mut recurrent_total, mut action_decoder_total, mut memory_decoder_total) =
+            (0_u32, 0_u32, 0_u32, 0_u32);
+        let (mut previous_recurrent_coordinate, mut previous_decoder_coordinate) = (None, None);
         let mut recurrent_route_keys = std::collections::BTreeSet::new();
         for (index, (projection, receipt)) in self.projections.iter().zip(&self.budgets.routes).enumerate() {
             projection.validate_local()?;
-            let route = u16::try_from(index).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+            let route = u16::try_from(index).map_err(|_| err)?;
             let (start, len) = projection.synapse_range();
-            if projection.route_index() != route || receipt.route_index != route || start != cursor {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            cursor = start.checked_add(len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if cursor as usize > self.synapses.len() || receipt.active_tiles != projection.active_tile_count() {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            let mut recurrent = 0_u32;
-            let mut action_decoder = 0_u32;
-            let mut memory_decoder = 0_u32;
-            let source_region = self
-                .lobe_layout
-                .region(projection.source_lobe())
-                .filter(|region| region.enabled)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let target_region = self
-                .lobe_layout
-                .region(projection.target_lobe())
-                .filter(|region| region.enabled)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            bail_if!(projection.route_index() != route || receipt.route_index != route || start != cursor, err);
+            cursor = start.checked_add(len).ok_or(err)?;
+            bail_if!(
+                cursor as usize > self.synapses.len() || receipt.active_tiles != projection.active_tile_count(),
+                err
+            );
+            let (mut recurrent, mut action_decoder, mut memory_decoder) = (0_u32, 0_u32, 0_u32);
+            let source_region = self.lobe_layout.region(projection.source_lobe()).filter(|r| r.enabled).ok_or(err)?;
+            let target_region = self.lobe_layout.region(projection.target_lobe()).filter(|r| r.enabled).ok_or(err)?;
             let projection_kind = classify_projection(&self.synapses[start as usize..cursor as usize])?;
             match projection_kind {
                 ProjectionKind::Recurrent
@@ -592,66 +427,53 @@ impl BrainPhenotype {
                         || !recurrent_route_keys
                             .insert((projection.source_lobe().raw(), projection.target_lobe().raw())) =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
+                    return Err(err);
                 }
                 ProjectionKind::ActionAndSpeechDecoder
                     if projection.source_lobe() != crate::LobeKind::ActionPlanning
                         || projection.target_lobe() != crate::LobeKind::ActionPlanning
                         || projection.projection_type() != crate::ProjectionType::MotorProposal =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
+                    return Err(err);
                 }
-                ProjectionKind::MemoryDecoder
+                ProjectionKind::MemoryDecoder | ProjectionKind::CognitiveDecoder
                     if projection.source_lobe() != crate::LobeKind::MemoryInterface
                         || projection.target_lobe() != crate::LobeKind::TemporalPredictive
                         || projection.projection_type() != crate::ProjectionType::Feedback =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                ProjectionKind::CognitiveDecoder
-                    if projection.source_lobe() != crate::LobeKind::MemoryInterface
-                        || projection.target_lobe() != crate::LobeKind::TemporalPredictive
-                        || projection.projection_type() != crate::ProjectionType::Feedback =>
-                {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
+                    return Err(err);
                 }
                 _ => {}
             }
             let mut touched_tiles = std::collections::BTreeSet::new();
             for synapse in &self.synapses[start as usize..cursor as usize] {
                 synapse.validate_local()?;
-                if synapse.route_index() != route
-                    || usize::from(synapse.receptor_index()) >= self.plasticity_receptors.len()
-                    || synapse.source() >= self.neuron_count
-                    || synapse.target() >= self.neuron_count
-                    || !source_region.contains_neuron(synapse.source())
-                    || !target_region.contains_neuron(synapse.target())
-                {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                if !self
-                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                    .accepts(synapse.genetic_weight())
-                {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
+                bail_if!(
+                    synapse.route_index() != route
+                        || usize::from(synapse.receptor_index()) >= self.plasticity_receptors.len()
+                        || synapse.source() >= self.neuron_count
+                        || synapse.target() >= self.neuron_count
+                        || !source_region.contains_neuron(synapse.source())
+                        || !target_region.contains_neuron(synapse.target())
+                        || !self
+                            .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                            .accepts(synapse.genetic_weight()),
+                    err
+                );
                 match synapse.kind() {
                     CompiledSynapseKind::Recurrent => {
-                        if projection_kind != ProjectionKind::Recurrent {
-                            return Err(ScaffoldContractError::PhenotypeCompile);
-                        }
                         let coordinate = (route, synapse.source(), synapse.target());
-                        if previous_recurrent_coordinate.is_some_and(|prior| prior >= coordinate) {
-                            return Err(ScaffoldContractError::PhenotypeCompile);
-                        }
+                        bail_if!(
+                            projection_kind != ProjectionKind::Recurrent
+                                || previous_recurrent_coordinate.is_some_and(|prior| prior >= coordinate),
+                            err
+                        );
                         previous_recurrent_coordinate = Some(coordinate);
                         touched_tiles.insert((synapse.source() / 16, synapse.target() / 16));
-                        recurrent = recurrent.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?
+                        recurrent = recurrent.checked_add(1).ok_or(err)?;
                     }
                     CompiledSynapseKind::Decoder(coordinate) => {
-                        if projection_kind == ProjectionKind::Recurrent {
-                            return Err(ScaffoldContractError::PhenotypeCompile);
-                        }
+                        bail_if!(projection_kind == ProjectionKind::Recurrent, err);
                         validate_decoder_synapse(self, projection_kind, synapse, coordinate)?;
                         let identity = (
                             route,
@@ -662,59 +484,39 @@ impl BrainPhenotype {
                             synapse.source(),
                             synapse.target(),
                         );
-                        if previous_decoder_coordinate.is_some_and(|prior| prior >= identity) {
-                            return Err(ScaffoldContractError::PhenotypeCompile);
-                        }
+                        bail_if!(previous_decoder_coordinate.is_some_and(|prior| prior >= identity), err);
                         previous_decoder_coordinate = Some(identity);
-                        match coordinate.head() {
-                            DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload => {
-                                action_decoder =
-                                    action_decoder.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?
-                            }
-                            DecoderHeadKind::CognitiveContext => {
-                                memory_decoder =
-                                    memory_decoder.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?
-                            }
-                            DecoderHeadKind::MemoryContext => {
-                                memory_decoder =
-                                    memory_decoder.checked_add(1).ok_or(ScaffoldContractError::PhenotypeCompile)?
-                            }
-                        }
+                        let counter = match coordinate.head() {
+                            DecoderHeadKind::ActionCandidate | DecoderHeadKind::SpeechPayload => &mut action_decoder,
+                            DecoderHeadKind::CognitiveContext | DecoderHeadKind::MemoryContext => &mut memory_decoder,
+                        };
+                        *counter = counter.checked_add(1).ok_or(err)?;
                     }
                 }
             }
-            if (receipt.recurrent_synapses, receipt.action_decoder_synapses, receipt.memory_decoder_synapses)
-                != (recurrent, action_decoder, memory_decoder)
-                || receipt.immutable_payload_words != len
-                || u32::try_from(touched_tiles.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
-                    != projection.active_tile_count()
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            recurrent_total = recurrent_total.checked_add(recurrent).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            action_decoder_total =
-                action_decoder_total.checked_add(action_decoder).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            memory_decoder_total =
-                memory_decoder_total.checked_add(memory_decoder).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            bail_if!(
+                (receipt.recurrent_synapses, receipt.action_decoder_synapses, receipt.memory_decoder_synapses)
+                    != (recurrent, action_decoder, memory_decoder)
+                    || receipt.immutable_payload_words != len
+                    || u32::try_from(touched_tiles.len()).map_err(|_| err)? != projection.active_tile_count(),
+                err
+            );
+            recurrent_total = recurrent_total.checked_add(recurrent).ok_or(err)?;
+            action_decoder_total = action_decoder_total.checked_add(action_decoder).ok_or(err)?;
+            memory_decoder_total = memory_decoder_total.checked_add(memory_decoder).ok_or(err)?;
         }
-        if cursor as usize != self.synapses.len() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        if (
-            self.budgets.global.recurrent_synapses,
-            self.budgets.global.action_decoder_synapses,
-            self.budgets.global.memory_decoder_synapses,
-        ) != (recurrent_total, action_decoder_total, memory_decoder_total)
-            || self.budgets.global.immutable_payload_words != self.budgets.global.total_synapses
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        for dynamics in &self.neuron_dynamics {
-            dynamics.validate()?;
-        }
-        for receptor in &self.plasticity_receptors {
-            receptor.validate_contract()?;
-        }
+        bail_if!(
+            cursor as usize != self.synapses.len()
+                || (
+                    self.budgets.global.recurrent_synapses,
+                    self.budgets.global.action_decoder_synapses,
+                    self.budgets.global.memory_decoder_synapses,
+                ) != (recurrent_total, action_decoder_total, memory_decoder_total)
+                || self.budgets.global.immutable_payload_words != self.budgets.global.total_synapses,
+            err
+        );
+        self.neuron_dynamics.iter().try_for_each(NeuronDynamics::validate)?;
+        self.plasticity_receptors.iter().try_for_each(PlasticityReceptorPlan::validate_contract)?;
         self.sensor_encoder.validate_against(self)?;
         self.decoder.validate_against(self)?;
         if let Some(plan) = &self.speech_decoder {
@@ -746,26 +548,26 @@ impl BrainPhenotype {
         )?;
         let n2048 = capacity.id() == BrainCapacityClass::N2048_ID;
         let cognitive_count = self.cognitive_decoder.as_ref().map_or(0, AuxiliaryDecoderPlan::decoder_synapse_count);
-        if candidate_count.checked_add(speech_count) != Some(self.budgets.global.action_decoder_synapses)
-            || memory_count.checked_add(cognitive_count) != Some(self.budgets.global.memory_decoder_synapses)
-            || !memory_channel_valid
-            || (n2048
-                && (candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT
-                    || speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
-                    || memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
-            || (!n2048 && self.speech_decoder.is_some())
-            || (self.cognitive_decoder.is_some() != self.cognitive_channel_plan.is_some())
-            || self.cognitive_decoder.as_ref().is_some_and(|plan| plan.validate_against(self).is_err())
-            || self.route_abi_digest != route_abi_digest
-            || self.plasticity_abi_digest != plasticity_abi_digest
-            || self.plasticity_plan_digest != plasticity_plan_digest
-            || self.replay_capture_plan.validate_against(self, capacity).is_err()
-            || self.sleep_consolidation_plan.validate_contract().is_err()
-            || self.persistent_address_map.validate_against(self).is_err()
-            || self.recompute_phenotype_hash()? != self.phenotype_hash
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            candidate_count.checked_add(speech_count) != Some(self.budgets.global.action_decoder_synapses)
+                || memory_count.checked_add(cognitive_count) != Some(self.budgets.global.memory_decoder_synapses)
+                || !memory_channel_valid
+                || (n2048
+                    && (candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT
+                        || speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
+                        || memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
+                || (!n2048 && self.speech_decoder.is_some())
+                || (self.cognitive_decoder.is_some() != self.cognitive_channel_plan.is_some())
+                || self.cognitive_decoder.as_ref().is_some_and(|plan| plan.validate_against(self).is_err())
+                || self.route_abi_digest != route_abi_digest
+                || self.plasticity_abi_digest != plasticity_abi_digest
+                || self.plasticity_plan_digest != plasticity_plan_digest
+                || self.replay_capture_plan.validate_against(self, capacity).is_err()
+                || self.sleep_consolidation_plan.validate_contract().is_err()
+                || self.persistent_address_map.validate_against(self).is_err()
+                || self.recompute_phenotype_hash()? != self.phenotype_hash,
+            err
+        );
         if let Some(descriptor) = self.foundation_abi_selection.legacy_nano512_compatibility_v1() {
             descriptor.validate_for_phenotype(self)?;
         }
@@ -776,20 +578,11 @@ impl BrainPhenotype {
     }
 }
 
-fn write_blake3(d: &mut CanonicalDigestBuilder, digest: Blake3Digest) {
-    for byte in digest.bytes() {
-        d.write_u8(*byte);
-    }
-}
-
 fn encode_budgets(d: &mut CanonicalDigestBuilder, budgets: &CompiledBudgets) {
     d.write_u16(budgets.capacity_class_id.raw());
-    for word in budgets.execution_abi_digest {
-        d.write_u64(word);
-    }
-    d.write_sequence_len(budgets.routes.len());
-    for r in &budgets.routes {
-        for value in [
+    d.write_u64s(&budgets.execution_abi_digest);
+    d.write_seq(&budgets.routes, |d, r| {
+        d.write_u32s(&[
             u32::from(r.route_index),
             r.active_tiles,
             r.recurrent_synapses,
@@ -799,12 +592,10 @@ fn encode_budgets(d: &mut CanonicalDigestBuilder, budgets: &CompiledBudgets) {
             r.tile_ceiling,
             r.synapse_ceiling,
             r.payload_word_ceiling,
-        ] {
-            d.write_u32(value);
-        }
-    }
+        ]);
+    });
     let g = &budgets.global;
-    for value in [
+    d.write_u32s(&[
         g.neuron_count,
         g.active_tiles,
         g.recurrent_synapses,
@@ -819,8 +610,5 @@ fn encode_budgets(d: &mut CanonicalDigestBuilder, budgets: &CompiledBudgets) {
         g.replay_event_capacity,
         g.replay_eligibility_sample_capacity,
         g.replay_capture_synapse_count,
-    ] {
-        d.write_u32(value);
-    }
+    ]);
 }
-

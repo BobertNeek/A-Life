@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alife_core::{ScaffoldContractError, WorldEntityId};
+use alife_core::WorldEntityId;
 use bevy::prelude::{Entity, Resource};
 
 #[derive(Debug, Default, Resource)]
@@ -16,7 +16,7 @@ impl BevyEntityMap {
         self.by_world_id.get(&world_id).copied()
     }
 
-    pub fn bind(&mut self, entity: Entity, world_id: WorldEntityId) -> Result<(), ScaffoldContractError> {
+    pub fn bind(&mut self, entity: Entity, world_id: WorldEntityId) -> alife_core::ContractResult<()> {
         world_id.validate()?;
         if self.by_entity.get(&entity) == Some(&world_id) && self.by_world_id.get(&world_id) == Some(&entity) {
             return Ok(());
@@ -44,4 +44,3 @@ impl BevyEntityMap {
         Some(entity)
     }
 }
-

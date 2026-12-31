@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::canonical_digest::splitmix64;
 use crate::{
-    ActiveTilePolicy, BiologicalPriority, BrainGenome, CandidateActionFamily, DevelopmentState, LobeKind, LobeLayout,
-    MotorAffordanceKind, ProjectionType, ScaffoldContractError, SensorChannelKind, SensorProfile, UpdateCadence,
+    ActiveTilePolicy, BiologicalPriority, BrainGenome, CandidateActionFamily, ContractError, DevelopmentState,
+    LobeKind, LobeLayout, MotorAffordanceKind, ProjectionType, SensorChannelKind, SensorProfile, UpdateCadence,
     CANDIDATE_FEATURE_COUNT,
 };
 
@@ -28,7 +29,7 @@ pub(super) fn compile_encoder(
     development: &DevelopmentState,
     layout: &LobeLayout,
     profile: SensorProfile,
-) -> Result<SensorEncoderPlan, ScaffoldContractError> {
+) -> crate::ContractResult<SensorEncoderPlan> {
     let mut assignments = Vec::new();
     let mut gene_keys = BTreeSet::new();
     let mut active_genes = genome
@@ -54,16 +55,12 @@ pub(super) fn compile_encoder(
     });
     let mut occupied = BTreeSet::new();
     for gene in active_genes {
-        if !gene_keys.insert((gene.kind.raw(), gene.target_lobe.raw())) {
-            return Err(compile_error());
-        }
+        bail_if!(!gene_keys.insert((gene.kind.raw(), gene.target_lobe.raw())), compile_error());
         let region = layout.region(gene.target_lobe).filter(|region| region.enabled).ok_or_else(compile_error)?;
         let (group, lane_start, lane_end) = sensor_lanes(gene.kind);
         let lane_width = lane_end - lane_start;
         let available = region.len * u32::from(lane_width);
-        if u32::from(gene.receptor_count) > available {
-            return Err(compile_error());
-        }
+        bail_if!(u32::from(gene.receptor_count) > available, compile_error());
         let seed =
             genome.seeds.sensor_layout_seed ^ u64::from(gene.kind.raw()) ^ (u64::from(gene.target_lobe.raw()) << 16);
         let mut cursor = (splitmix64(seed) % u64::from(available)) as u32;
@@ -190,7 +187,7 @@ pub(super) fn compile_decoders(
     capacity: &BrainCapacityClass,
     route_index: u16,
     start: u32,
-) -> Result<CompiledDecoderSet, ScaffoldContractError> {
+) -> crate::ContractResult<CompiledDecoderSet> {
     if capacity.id() == BrainCapacityClass::N2048_ID {
         return compile_n2048_decoders(genome, layout, route_index, start);
     }
@@ -216,9 +213,7 @@ pub(super) fn compile_decoders(
         {
             continue;
         }
-        if !seen_genes.insert(gene.kind.raw()) {
-            return Err(compile_error());
-        }
+        bail_if!(!seen_genes.insert(gene.kind.raw()), compile_error());
         let families: &[CandidateActionFamily] = match gene.kind {
             MotorAffordanceKind::Move | MotorAffordanceKind::Turn => {
                 &[CandidateActionFamily::Approach, CandidateActionFamily::Avoid]
@@ -232,9 +227,7 @@ pub(super) fn compile_decoders(
             | MotorAffordanceKind::Reproduce => &[CandidateActionFamily::Other],
         };
         for unit in 0..gene.motor_lobe_units {
-            if cursor >= motor_width {
-                return Err(compile_error());
-            }
+            bail_if!(cursor >= motor_width, compile_error());
             let family = families[usize::from(unit) % families.len()];
             family_units.get_mut(&family.raw()).expect("all action families initialized").push(cursor);
             cursor += 1;
@@ -276,9 +269,7 @@ pub(super) fn compile_decoders(
         );
     }
     let len = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
-    if len == 0 || len > capacity.execution().max_action_decoder_synapses() {
-        return Err(compile_error());
-    }
+    bail_if!(len == 0 || len > capacity.execution().max_action_decoder_synapses(), compile_error());
     let memory_channel = memory_channel_for_genome(genome, super::MemoryChannelPlan::MINIMUM_SYNAPSE_COUNT)?;
     let decoder = CandidateDecoderPlan::try_new(
         motor.start,
@@ -301,17 +292,7 @@ pub(super) fn compile_decoders(
         len,
         0,
     );
-    let receipt = RouteBudgetReceipt {
-        route_index,
-        active_tiles: 0,
-        recurrent_synapses: 0,
-        action_decoder_synapses: len,
-        memory_decoder_synapses: 0,
-        immutable_payload_words: len,
-        tile_ceiling: 0,
-        synapse_ceiling: len,
-        payload_word_ceiling: len,
-    };
+    let receipt = RouteBudgetReceipt::exact(route_index, 0, 0, len, 0);
     let memory_route_index = route_index.checked_add(1).ok_or_else(compile_error)?;
     let memory_start = start.checked_add(len).ok_or_else(compile_error)?;
     for raw in 0_u8..8 {
@@ -336,11 +317,11 @@ pub(super) fn compile_decoders(
     }
     let memory_count =
         u32::try_from(synapses.len()).map_err(|_| compile_error())?.checked_sub(len).ok_or_else(compile_error)?;
-    if memory_count != memory_channel.memory_decoder_synapse_count()
-        || memory_count > capacity.execution().max_memory_decoder_synapses()
-    {
-        return Err(compile_error());
-    }
+    bail_if!(
+        memory_count != memory_channel.memory_decoder_synapse_count()
+            || memory_count > capacity.execution().max_memory_decoder_synapses(),
+        compile_error()
+    );
     let memory = AuxiliaryDecoderPlan::try_new(DecoderHeadKind::MemoryContext, 12, 8, memory_start, memory_count)?;
     let memory_projection = CompiledProjection::new(
         memory_route_index,
@@ -355,17 +336,7 @@ pub(super) fn compile_decoders(
         memory_count,
         0,
     );
-    let memory_receipt = RouteBudgetReceipt {
-        route_index: memory_route_index,
-        active_tiles: 0,
-        recurrent_synapses: 0,
-        action_decoder_synapses: 0,
-        memory_decoder_synapses: memory_count,
-        immutable_payload_words: memory_count,
-        tile_ceiling: 0,
-        synapse_ceiling: memory_count,
-        payload_word_ceiling: memory_count,
-    };
+    let memory_receipt = RouteBudgetReceipt::exact(memory_route_index, 0, 0, 0, memory_count);
     Ok(CompiledDecoderSet {
         candidate: decoder,
         speech: None,
@@ -381,7 +352,7 @@ fn compile_n2048_decoders(
     layout: &LobeLayout,
     action_route_index: u16,
     start: u32,
-) -> Result<CompiledDecoderSet, ScaffoldContractError> {
+) -> crate::ContractResult<CompiledDecoderSet> {
     let motor = layout
         .region(LobeKind::ActionPlanning)
         .filter(|region| region.enabled && region.len == 224)
@@ -431,9 +402,7 @@ fn compile_n2048_decoders(
         );
     }
     let candidate_count = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
-    if candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT {
-        return Err(compile_error());
-    }
+    bail_if!(candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT, compile_error());
     let memory_channel =
         memory_channel_for_genome(genome, crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT)?;
     let candidate = CandidateDecoderPlan::try_new(
@@ -470,9 +439,7 @@ fn compile_n2048_decoders(
         }
     }
     let speech_count = start + u32::try_from(synapses.len()).map_err(|_| compile_error())? - speech_start;
-    if speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT {
-        return Err(compile_error());
-    }
+    bail_if!(speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT, compile_error());
     let speech = AuxiliaryDecoderPlan::try_new(
         DecoderHeadKind::SpeechPayload,
         crate::SpeechDecoderLayoutV1::INPUT_WIDTH,
@@ -494,17 +461,7 @@ fn compile_n2048_decoders(
         action_len,
         0,
     );
-    let action_receipt = RouteBudgetReceipt {
-        route_index: action_route_index,
-        active_tiles: 0,
-        recurrent_synapses: 0,
-        action_decoder_synapses: action_len,
-        memory_decoder_synapses: 0,
-        immutable_payload_words: action_len,
-        tile_ceiling: 0,
-        synapse_ceiling: action_len,
-        payload_word_ceiling: action_len,
-    };
+    let action_receipt = RouteBudgetReceipt::exact(action_route_index, 0, 0, action_len, 0);
     let memory_route_index = action_route_index.checked_add(1).ok_or_else(compile_error)?;
     let memory_start = start + action_len;
     for raw in 0_u8..8 {
@@ -534,11 +491,11 @@ fn compile_n2048_decoders(
         }
     }
     let memory_count = start + u32::try_from(synapses.len()).map_err(|_| compile_error())? - memory_start;
-    if memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT
-        || memory_count != memory_channel.memory_decoder_synapse_count()
-    {
-        return Err(compile_error());
-    }
+    bail_if!(
+        memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT
+            || memory_count != memory_channel.memory_decoder_synapse_count(),
+        compile_error()
+    );
     let memory = AuxiliaryDecoderPlan::try_new(
         DecoderHeadKind::MemoryContext,
         crate::N2048FoundationLayoutV1::MEMORY_DECODER_INPUT_WIDTH,
@@ -559,17 +516,7 @@ fn compile_n2048_decoders(
         memory_count,
         0,
     );
-    let memory_receipt = RouteBudgetReceipt {
-        route_index: memory_route_index,
-        active_tiles: 0,
-        recurrent_synapses: 0,
-        action_decoder_synapses: 0,
-        memory_decoder_synapses: memory_count,
-        immutable_payload_words: memory_count,
-        tile_ceiling: 0,
-        synapse_ceiling: memory_count,
-        payload_word_ceiling: memory_count,
-    };
+    let memory_receipt = RouteBudgetReceipt::exact(memory_route_index, 0, 0, 0, memory_count);
     Ok(CompiledDecoderSet {
         candidate,
         speech: Some(speech),
@@ -678,13 +625,6 @@ const fn n2048_memory_channel_synapse_count(channel: u16) -> u16 {
     8 * input_copies
 }
 
-fn splitmix64(mut value: u64) -> u64 {
-    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^ (value >> 31)
-}
-
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let remainder = a % b;
@@ -694,14 +634,14 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-const fn compile_error() -> ScaffoldContractError {
-    ScaffoldContractError::PhenotypeCompile
+const fn compile_error() -> ContractError {
+    ContractError::PhenotypeCompile
 }
 
 pub(super) fn memory_channel_for_genome(
     genome: &crate::BrainGenome,
     count: u32,
-) -> Result<super::MemoryChannelPlan, ScaffoldContractError> {
+) -> crate::ContractResult<super::MemoryChannelPlan> {
     let architecture = genome.cognitive_architecture();
     if matches!(architecture.schema_version(), 4 | 5) {
         super::MemoryChannelPlan::try_new_v2(count, architecture.memory_candidate_bound())
@@ -709,4 +649,3 @@ pub(super) fn memory_channel_for_genome(
         super::MemoryChannelPlan::try_new_v1(count)
     }
 }
-

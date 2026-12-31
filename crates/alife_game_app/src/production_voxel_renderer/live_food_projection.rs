@@ -24,19 +24,10 @@ pub(super) struct FoodArt {
     pub(super) id: WorldEntityId,
     pub(super) local: Transform,
 }
-#[cfg_attr(
-    not(feature = "gpu-runtime"),
-    expect(
-        dead_code,
-        reason = "Lighting always identifies lanterns by this component. Only live animation reads the phase."
-    )
-)]
 #[derive(Component)]
 pub(super) struct LanternLight(f32);
-#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct EggLight(WorldEntityId);
-#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct LanternPearLight(f32);
 
@@ -103,12 +94,12 @@ fn care_point_light(intensity: f32, range: f32, color: Color, radius: f32) -> Po
 pub(super) fn sync_care_objects(
     mut commands: Commands,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     server: Option<Res<AssetServer>>,
     harvest: Option<botany::HarvestAssets>,
     #[cfg(feature = "production-voxel-frontend")] clay: Option<Res<hearthling::ferracotta::birth::Clay>>,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
     mut art_entities: Query<
         (&mut CareArt, &mut WorldAssetRoot, &mut Transform, Option<&mut FoodArt>),
@@ -122,10 +113,8 @@ pub(super) fn sync_care_objects(
     if !frame.is_changed() {
         return;
     }
-    #[cfg(feature = "gpu-runtime")]
     let live = runtime.as_ref().map(|r| r.runtime.world());
-    #[cfg(not(feature = "gpu-runtime"))]
-    let live: Option<&alife_world::HeadlessWorld> = None;
+
     let (tick, climate, dressing) = (
         frame.current.authoritative_world_tick.raw(),
         live.and_then(alife_world::HeadlessWorld::island_climate),
@@ -253,7 +242,7 @@ pub(super) fn sync_care_objects(
                 Name::new(o.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
                 groundlight::ContactArea::new(radius),
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
                 root,
                 Visibility::default(),
             ))
@@ -292,7 +281,6 @@ pub(super) fn sync_care_objects(
                 } else if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Egg) {
                     parent.commands().spawn((
                         ChildOf(art),
-                        #[cfg(feature = "gpu-runtime")]
                         EggLight(WorldEntityId(id)),
                         care_point_light(0., 3.4, Color::srgb(1.0, 0.80, 0.44), 0.12),
                         Transform::from_xyz(0., 0.32, 0.),
@@ -300,7 +288,6 @@ pub(super) fn sync_care_objects(
                 } else if a == "lantern_pear" {
                     parent.commands().spawn((
                         ChildOf(art),
-                        #[cfg(feature = "gpu-runtime")]
                         LanternPearLight((id % 1024) as f32 * std::f32::consts::GOLDEN_RATIO),
                         care_point_light(if evening { 280. } else { 0. }, 2.2, Color::srgb(1.0, 0.74, 0.34), 0.08),
                         Transform::from_xyz(0., 0.18, 0.),
@@ -310,46 +297,63 @@ pub(super) fn sync_care_objects(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[allow(clippy::type_complexity, reason = "Bevy injects independent system parameters and query filters.")]
 pub(super) fn animate_lanterns(
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     time: Res<Time>,
-    mut lights: Query<(&LanternLight, &mut PointLight), (Without<EggLight>, Without<LanternPearLight>)>,
-    mut egg_lights: Query<(&EggLight, &mut PointLight), (Without<LanternLight>, Without<LanternPearLight>)>,
-    mut pear_lights: Query<(&LanternPearLight, &mut PointLight), (Without<LanternLight>, Without<EggLight>)>,
+    mut lights: Query<
+        (&LanternLight, &mut PointLight, &mut Visibility),
+        (Without<EggLight>, Without<LanternPearLight>),
+    >,
+    mut egg_lights: Query<
+        (&EggLight, &mut PointLight, &mut Visibility),
+        (Without<LanternLight>, Without<LanternPearLight>),
+    >,
+    mut pear_lights: Query<
+        (&LanternPearLight, &mut PointLight, &mut Visibility),
+        (Without<LanternLight>, Without<EggLight>),
+    >,
 ) {
     let world = runtime.as_ref().map(|r| r.runtime.world());
     let evening = world
         .and_then(|w| w.island_climate())
         .is_some_and(|c| matches!(c.phase(), alife_world::DayPhase::Dusk | alife_world::DayPhase::Night));
     let t = time.elapsed_secs();
-    for (p, mut l) in &mut lights {
-        l.intensity =
+    for (p, mut l, mut vis) in &mut lights {
+        let intensity =
             if evening { 3450. * (1. + 0.07 * (t * 10. + p.0).sin() + 0.03 * (t * 21. - p.0).sin()) } else { 0. };
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
     let (tick, dressing) = (world.map_or(0, |w| w.tick().raw()), world.and_then(|w| w.island_dressing_state()));
-    for (el, mut l) in &mut egg_lights {
-        l.intensity = dressing
+    for (el, mut l, mut vis) in &mut egg_lights {
+        let intensity = dressing
             .and_then(|s| s.eggs.get(&el.0.raw()))
             .filter(|e| e.hatch_at.raw().saturating_sub(tick) < 180)
             .map_or(0., |e| {
                 let u = 1.0 - (e.hatch_at.raw().saturating_sub(tick) as f32 / 180.0).clamp(0.0, 1.0);
                 (850. + 1650. * u) * (0.65 + 0.35 * (t * (4.0 + 6.0 * u)).sin())
             });
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
-    for (p, mut l) in &mut pear_lights {
-        l.intensity = if evening { 280. * (0.85 + 0.15 * (t * 2.4 + p.0).sin()) } else { 0. };
+    for (p, mut l, mut vis) in &mut pear_lights {
+        let intensity = if evening { 280. * (0.85 + 0.15 * (t * 2.4 + p.0).sin()) } else { 0. };
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
 }
 
 pub(super) fn align_carried_care_objects(
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    roots: Query<
-        (&ProductionCreatureAssemblyRoot, &Transform, Has<hearthling::HearthlingVisual>),
-        Without<LiveCareObject>,
-    >,
-    mut objects: Query<(&LiveCareObject, &mut Transform), Without<ProductionCreatureAssemblyRoot>>,
+    frame: Option<Res<PresentationFrames>>,
+    roots: Query<(&CreatureAssemblyRoot, &Transform, Has<hearthling::HearthlingVisual>), Without<LiveCareObject>>,
+    mut objects: Query<(&LiveCareObject, &mut Transform), Without<CreatureAssemblyRoot>>,
 ) {
     let Some(frame) = frame else { return };
     let mut carrier_poses: Option<BTreeMap<_, _>> = None;
@@ -388,4 +392,3 @@ pub(super) fn align_carried_care_objects(
         }
     }
 }
-

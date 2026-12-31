@@ -1,9 +1,9 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use alife_core::{
-    ArchiveCheckpointDisposition, BrainCapacityClass, BrainGenome, CreatureArchiveManifest,
-    FoundationWeightAsset, FounderCohortManifest, FounderIdentityRemap, FounderMode, FounderProvenance,
-    FounderSelection, GenomeId, LineageId, OrganismId, Validate, FOUNDER_COHORT_SCHEMA_VERSION,
+    ArchiveCheckpointDisposition, BrainCapacityClass, BrainGenome, CreatureArchiveManifest, FoundationWeightAsset,
+    FounderCohortManifest, FounderIdentityRemap, FounderMode, FounderProvenance, FounderSelection, GenomeId, LineageId,
+    OrganismId, Validate, FOUNDER_COHORT_SCHEMA_VERSION,
 };
 use alife_world::persistence::{AssetManifestEntry, GpuBrainSaveState, PortableAssetDigest};
 use serde::Deserialize;
@@ -45,23 +45,23 @@ pub struct ResolvedFounderCohort {
 }
 
 fn validate_entry_path(path: &str) -> Result<(), ArchiveError> {
-    if path.is_empty()
-        || path.contains(['\\', ':'])
-        || !Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(integrity("invalid archive relative path"));
-    }
+    alife_core::bail_if!(
+        path.is_empty()
+            || path.contains(['\\', ':'])
+            || !Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_))),
+        integrity("invalid archive relative path")
+    );
     Ok(())
 }
 
 fn read_verified_gpu_asset(root: &Path, entry: &AssetManifestEntry) -> Result<Vec<u8>, ArchiveError> {
     validate_entry_path(&entry.relative_path)?;
     let bytes = fs::read(root.join(&entry.relative_path))?;
-    if entry.size_bytes.is_some_and(|s| s != bytes.len() as u64)
-        || PortableAssetDigest::for_bytes(&bytes) != entry.digest
-    {
-        return Err(integrity("GPU checkpoint asset digest mismatch"));
-    }
+    alife_core::bail_if!(
+        entry.size_bytes.is_some_and(|s| s != bytes.len() as u64)
+            || PortableAssetDigest::for_bytes(&bytes) != entry.digest,
+        integrity("GPU checkpoint asset digest mismatch")
+    );
     Ok(bytes)
 }
 
@@ -120,11 +120,11 @@ impl LineageLibrary {
             let foundation_bytes =
                 manifest.genetic.foundation_asset.as_ref().map(|a| self.read_archive_asset(a)).transpose()?;
             if let Some(bytes) = &foundation_bytes {
-                if Some(FoundationWeightAsset::decode_canonical(bytes)?.digest())
-                    != manifest.genetic.foundation_payload_digest
-                {
-                    return Err(integrity("foundation digest does not match archive manifest"));
-                }
+                alife_core::bail_if!(
+                    Some(FoundationWeightAsset::decode_canonical(bytes)?.digest())
+                        != manifest.genetic.foundation_payload_digest,
+                    integrity("foundation digest does not match archive manifest")
+                );
             }
             let learned_checkpoint_bytes = match selection.mode {
                 FounderMode::MindStateClone { checkpoint_digest } => {

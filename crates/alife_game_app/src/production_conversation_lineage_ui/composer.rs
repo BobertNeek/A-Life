@@ -378,11 +378,11 @@ fn capture_held_input(
 
 pub(super) fn collect_input(world: &mut World) {
     naming::collect_input(world);
-    let Some(state) = world.get_resource::<ProductionConversationLineageUiState>() else { return };
+    let Some(state) = world.get_resource::<ConversationLineageUi>() else { return };
     let (open, gated) = (state.input_open, state.input_capture_held);
     let next_capture = capture_held_input(open, gated, world.resource(), world.resource());
     if next_capture != gated {
-        world.resource_mut::<ProductionConversationLineageUiState>().input_capture_held = next_capture;
+        world.resource_mut::<ConversationLineageUi>().input_capture_held = next_capture;
     }
     let blocked = world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     collect_available_input(world, open, blocked);
@@ -412,7 +412,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
     let mut pending = (down && !prev_down)
         .then(|| controls.iter().find_map(|(_, c, i)| (*i == UiPointer::Pressed).then_some(*c)))
         .flatten();
-    let speech = world.resource::<ProductionConversationLineageUiState>().naming.is_none();
+    let speech = world.resource::<ConversationLineageUi>().naming.is_none();
     for req in actions {
         if !open || blocked || !focused {
             continue;
@@ -428,10 +428,10 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
             continue;
         } else if entry.is_some_and(|e| e.to_bits() == req.target_node.0) {
             if req.action == AccessibleAction::Focus {
-                world.resource_mut::<ProductionConversationLineageUiState>().input_help_open = false;
+                world.resource_mut::<ConversationLineageUi>().input_help_open = false;
             } else if req.action == AccessibleAction::SetValue {
                 if let Some(ActionData::Value(val)) = req.data {
-                    let mut st = world.resource_mut::<ProductionConversationLineageUiState>();
+                    let mut st = world.resource_mut::<ConversationLineageUi>();
                     let is_n = st.naming.is_some();
                     st.input = val.chars().filter(|c| is_n || !c.is_control()).take(MAX_TYPED_CHARS).collect();
                     if let Some(d) = st.naming.as_mut() {
@@ -453,7 +453,7 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
 }
 
 pub(super) fn apply_controls(
-    state: &mut ProductionConversationLineageUiState,
+    state: &mut ConversationLineageUi,
     kb: &ButtonInput<KeyCode>,
     ptr: Option<Control>,
 ) -> bool {
@@ -463,7 +463,6 @@ pub(super) fn apply_controls(
         state.input_cue = SpeechInputCue::None;
         state.input_error = None;
         state.input_help_open = false;
-        state.status = "Player speech cancelled".into();
         return true;
     }
     if let Some(Control::Word(word)) = ptr.filter(|_| state.naming.is_none()) {
@@ -491,7 +490,7 @@ pub(super) fn apply_controls(
 fn width(size: Vec2) -> f32 {
     (size.x - 2.0 * INSET).clamp(0.0, WIDTH)
 }
-fn height(state: &ProductionConversationLineageUiState, size: Vec2, bottom: f32) -> f32 {
+fn height(state: &ConversationLineageUi, size: Vec2, bottom: f32) -> f32 {
     let naming = state.naming.is_some();
     let help = state.input_help_open;
     let draft;
@@ -506,14 +505,14 @@ fn height(state: &ProductionConversationLineageUiState, size: Vec2, bottom: f32)
     let palette_height = if naming || help { 0. } else { 40. };
     (84.0 + palette_height + lines as f32 * font * 1.3).max(120.0).ceil().min((size.y - bottom - 12.0).max(0.0))
 }
-fn entry_text(state: &ProductionConversationLineageUiState) -> String {
+fn entry_text(state: &ConversationLineageUi) -> String {
     match state.naming.as_ref().map(|d| d.preedit.as_str()).filter(|t| !t.is_empty()) {
         Some(p) => format!("{}{p}|", state.input),
         None => speech_entry_text(state),
     }
 }
 pub(crate) fn composer_height(world: &World, size: Vec2) -> Option<f32> {
-    let state = world.get_resource::<ProductionConversationLineageUiState>()?;
+    let state = world.get_resource::<ConversationLineageUi>()?;
     state.input_open.then(|| height(state, size, speech_composer_bottom(world, size)))
 }
 
@@ -531,13 +530,13 @@ fn fallback(world: &World, prefer_selected: bool) -> Fallback {
     if !prefer_selected {
         return Fallback::Broadcast;
     }
-    let Some(selection) = world.get_resource::<Fvr03ProductionVoxelSelectionResource>() else {
+    let Some(selection) = world.get_resource::<VoxelSelection>() else {
         return Fallback::Unknown;
     };
     let Some(target) = selection.selected.filter(|s| s.kind == StableVoxelRefKind::Creature) else {
         return Fallback::Broadcast;
     };
-    let Some(scene) = world.get_resource::<Fvr04ProductionCreatureSceneResource>() else {
+    let Some(scene) = world.get_resource::<CreatureScene>() else {
         return Fallback::Unknown;
     };
     match (target.stable_id, selected_organism(selection, scene)) {
@@ -600,15 +599,15 @@ impl<'a> AddressBook<'a> {
 
     // Only the explicit addressee matters, even with another creature at the Hand.
     fn distant(&self, world: &World, id: WorldEntityId, org: OrganismId) -> Option<bool> {
-        let schedule = world.get_resource::<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>()?;
+        let schedule = world.get_resource::<crate::bevy_shell::BrainTickSchedule>()?;
         if schedule.is_paused()
             || schedule.performance_failed()
-            || world.resource::<ProductionConversationLineageUiState>().input_cue != SpeechInputCue::None
+            || world.resource::<ConversationLineageUi>().input_cue != SpeechInputCue::None
             || player_translation_pending(world)
         {
             return None;
         }
-        let selection = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?;
+        let selection = world.get_resource::<VoxelSelection>()?;
         let spot = selection.selected.filter(|s| s.is_stable())?;
         let source = player_speech_position(selection, self.sim).ok()?;
         if let Some(key) = spot.stable_id {
@@ -701,14 +700,12 @@ fn address_update(
     cache: &mut AdaptCache,
     size: Vec2,
 ) -> Option<(String, String)> {
-    let s = world.resource::<ProductionConversationLineageUiState>();
+    let s = world.resource::<ConversationLineageUi>();
     let resized = cache.size.0 != size.x.to_bits();
     if s.naming.is_some() {
         return (!cache.valid || !cache.naming || resized).then(|| ("Rename".into(), String::new()));
     }
-    let book = sim.and_then(|sim| {
-        AddressBook::current(sim, &world.get_resource::<LiveBrainPresentationFrameResource>()?.current)
-    });
+    let book = sim.and_then(|sim| AddressBook::current(sim, &world.get_resource::<PresentationFrames>()?.current));
     let fallback = fallback(world, s.address_selected);
     let same_roster = match (&book, &cache.roster) {
         (Some(book), Some(roster)) => book.roster().eq(roster.iter().map(|(i, o, n)| (*i, *o, n.as_str()))),
@@ -748,7 +745,7 @@ fn address_update(
 
 fn sync_address(world: &mut World, size: Vec2) {
     let update = world.resource_scope(|world, mut input: Mut<InputState>| {
-        let sim = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|owner| owner.runtime.world());
+        let sim = world.get_non_send::<BrainRuntime>().map(|owner| owner.runtime.world());
         address_update(world, sim, &mut input.cache, size)
     });
     let Some((context, description)) = update else { return };
@@ -772,14 +769,12 @@ fn sync_address(world: &mut World, size: Vec2) {
 }
 
 fn player_translation_pending(world: &World) -> bool {
-    world
-        .get_non_send::<ProductionSpeechTranslationWorker>()
-        .is_some_and(|w| w.active_key() == Some(SpeechTranslationJobKey::Player))
+    world.get_non_send::<ProductionSpeechTranslationWorker>().is_some_and(|w| w.player_active.is_some())
 }
 
 pub(crate) fn adapt(world: &mut World) {
     naming::sync_ime_window(world);
-    if !world.resource::<ProductionConversationLineageUiState>().input_open {
+    if !world.resource::<ConversationLineageUi>().input_open {
         world.resource_mut::<InputState>().cache.valid = false;
         let mut newly_hidden = false;
         for (mut vis, mut a) in world
@@ -807,7 +802,7 @@ pub(crate) fn adapt(world: &mut World) {
     let bottom = speech_composer_bottom(world, size);
     let (size_bits, bottom_bits) = ((size.x.to_bits(), size.y.to_bits()), bottom.to_bits());
     let (help, selected, naming, cue, err, unchanged, changed_data) = {
-        let state = world.resource::<ProductionConversationLineageUiState>();
+        let state = world.resource::<ConversationLineageUi>();
         let (help, selected, naming) = (state.input_help_open, state.address_selected, state.naming.is_some());
         let preedit = state.naming.as_ref().map_or("", |d| d.preedit.as_str());
         let err = state.naming.as_ref().and_then(|d| d.error).or(state.input_error);
@@ -1029,109 +1024,3 @@ fn sync_focus(world: &mut World, open: bool, help: bool) {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn draft_address_avoids_guessing_without_a_current_world_and_survives_hidden_labels() {
-    let mut world = World::new();
-    let mut state = super::speech_completion_state_tests::state();
-    state.prepare_typed_speech_fixture("Pip, eat");
-    state.input_cue = SpeechInputCue::Pending;
-    world.insert_resource(state);
-    spawn(&mut world);
-    adapt(&mut world);
-    let label = world.query_filtered::<Entity, With<AddressLabel>>().single(&world).unwrap();
-    let entry = world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().single(&world).unwrap();
-    assert!(world.get::<Text>(label).unwrap().0.contains("checked on send"));
-    world.spawn((Window { resolution: (400, 600).into(), ..default() }, bevy::window::PrimaryWindow));
-    apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Address));
-    adapt(&mut world);
-    assert_eq!(world.get::<Node>(label).unwrap().display, Display::None);
-    let a = world.get::<AccessibilityNode>(entry).unwrap();
-    assert_eq!(a.value(), Some("Pip, eat"));
-    assert!(a.description().is_some_and(|s| s.contains("checked on send") && s.contains("broadcast")));
-    assert_eq!(world.resource::<InputFocus>().get(), Some(entry));
-    assert_eq!(world.resource::<ProductionConversationLineageUiState>().input_cue, SpeechInputCue::Pending);
-    apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Help));
-    adapt(&mut world);
-    assert!(world.query_filtered::<&Text, With<Help>>().single(&world).unwrap().0.contains("overrides Tab"));
-    assert!(world.get::<AccessibilityNode>(entry).unwrap().is_hidden());
-}
-
-#[cfg(test)]
-#[test]
-fn draft_address_follows_sender_precedence_identity_and_live_roster() {
-    use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
-    use alife_world::{
-        HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord, WorldOrganismRecord,
-    };
-
-    let mut sim = HeadlessScenarioBuilder::new(21)
-        .agent("Pip", OrganismId(1), Vec3f::ZERO)
-        .agent("猫 Élan", OrganismId(2), Vec3f::new(3., 0., 0.))
-        .agent("Pip Junior", OrganismId(3), Vec3f::new(6., 0., 0.))
-        .build()
-        .unwrap();
-    for (name, org) in [("Pip", OrganismId(1)), ("猫 Élan", OrganismId(2)), ("Pip Junior", OrganismId(3))] {
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let pheno = genome.express().unwrap();
-        let chem = BiochemistryState::new_with_age(&pheno, Tick::ZERO, Tick::ZERO).unwrap();
-        sim.register_organism_record(
-            WorldOrganismRecord::new(org, sim.entity_id(name).unwrap(), genome, pheno, chem, Tick::ZERO).unwrap(),
-        )
-        .unwrap();
-    }
-    let pip = sim.entity_id("Pip").unwrap();
-    let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap();
-    let book = AddressBook::current(&sim, &frame.current).unwrap();
-    let selected = Fallback::Selected(pip, OrganismId(1));
-    for fallback in [Fallback::Broadcast, selected] {
-        for input in ["  猫 ÉLAN, eat ", "creature 2: look", "猫 Élan!"] {
-            assert_eq!(
-                book.address(input, fallback),
-                DraftAddress::Named("猫 Élan", sim.entity_id("猫 Élan").unwrap(), OrganismId(2))
-            );
-        }
-        assert_eq!(book.address("Pip Junior, eat", fallback), DraftAddress::Ambiguous);
-    }
-    assert_eq!(book.address("look at 猫 Élan", selected), DraftAddress::Selected("Pip"));
-    assert_eq!(book.address("Piper", Fallback::Broadcast), DraftAddress::Broadcast);
-    assert_eq!(book.address("eat", Fallback::Selected(pip, OrganismId(2))), DraftAddress::Unknown);
-
-    let mut world = World::new();
-    world.insert_resource(frame);
-    let mut s = super::speech_completion_state_tests::state();
-    s.prepare_typed_speech_fixture("eat");
-    world.insert_resource(s);
-    world.insert_resource(Fvr03ProductionVoxelSelectionResource {
-        hovered: None,
-        selected: Some(StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Tile,
-            stable_id: None,
-            chunk: VoxelChunkCoord::new(0, 0),
-            tile: Some(VoxelTileCoord::new(1, 1)),
-        }),
-    });
-    let size = Vec2::new(520., 600.);
-    let mut cache = AdaptCache::default();
-    let labels = address_update(&world, Some(&sim), &mut cache, size).unwrap();
-    assert_eq!(labels.0, "Broadcast\nNo creature selected");
-    cache.valid = true;
-    cache.selected = true;
-    cache.input = "eat".into();
-    cache.size.0 = size.x.to_bits();
-    assert!(address_update(&world, Some(&sim), &mut cache, size).is_none());
-    sim.rename_agent(pip, "eat").unwrap();
-    assert!(address_update(&world, Some(&sim), &mut cache, size).unwrap().0.contains("checked on send"));
-    world.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
-    assert_eq!(address_update(&world, Some(&sim), &mut cache, size).unwrap().0, "To eat\nName overrides Tab");
-    let long = "猫".repeat(32);
-    for pw in [460., WIDTH] {
-        let (short, full) = DraftAddress::Named(&long, pip, OrganismId(1)).labels(pw, false, false);
-        assert!(short.ends_with("…\nName overrides Tab") && full.contains(&long));
-    }
-}

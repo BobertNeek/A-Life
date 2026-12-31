@@ -177,21 +177,19 @@ pub(super) fn recipe(item: &ferracotta_core::PartBlueprint, size: usize) -> Vec<
 }
 
 fn draw_part(desc: &PartDescriptor, custom: Option<&ModularAttachment>, size: usize) -> Vec<u8> {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI};
+    let rot = |x, y, z| Quat::from_euler(EulerRot::XYZ, x, y, z);
     let base = COAT_THEMES[0].coat;
     let coat = custom.map_or(base, |part| part.coat(&base));
     let mut preview = Preview::default();
     let (mut m, view) = if custom.is_none() && desc.id == "arm-fivefinger" {
         // Show the individual fingers at tray size. Placement still uses the full arm chain.
-        (
-            bake_procedural_part_mesh(&desc.id, desc.default_role, &coat),
-            Quat::from_euler(EulerRot::XYZ, 0.17, -0.89, 0.08),
-        )
+        (bake_procedural_part_mesh(&desc.id, desc.default_role, &coat), rot(0.17, -0.89, 0.08))
     } else if let Some(chain) = &desc.default_limb_chain {
         let mut at = Vec3::new(0.16, 0., 0.);
         let mut joints = vec![at.to_array()];
         for (i, seg) in chain.segments.iter().enumerate() {
-            // A three-quarter bend shows the hand in front of the shaft.
-            // Keep saved poses intact, including the elbow and wrist angles.
+            // A three-quarter bend shows the hand in front of the shaft; keep saved poses intact.
             let angle = [-0.12_f32, 0.65, -0.56, 0.28][i % 4];
             let posed = match desc.default_role {
                 PartRole::Tail => {
@@ -204,25 +202,21 @@ fn draw_part(desc: &PartDescriptor, custom: Option<&ModularAttachment>, size: us
                 PartRole::ManipulatorLimb => Vec3::new(-0.12, -0.51, -0.86).normalize(),
                 _ => Vec3::new(angle.sin(), -angle.cos(), 0.),
             };
-            let direction = custom
-                .and_then(|part| part.design.joint_directions.get(i).copied())
-                .map(Vec3::from_array)
-                .unwrap_or(posed);
-            at += direction * seg.length;
+            let dir =
+                custom.and_then(|p| p.design.joint_directions.get(i).copied()).map(Vec3::from_array).unwrap_or(posed);
+            at += dir * seg.length;
             joints.push(at.to_array());
         }
         let view = match desc.default_role {
             PartRole::Tail if desc.id == "tail-scroll" => Quat::from_rotation_z(1.45),
-            PartRole::Tail if desc.id == "tail-fin" => Quat::from_euler(EulerRot::XYZ, 0.45, -0.85, 2.2),
-            PartRole::Tail if desc.id == "tail-club" => Quat::from_euler(EulerRot::XYZ, 0.25, -0.65, 2.30),
+            PartRole::Tail if desc.id == "tail-fin" => rot(0.45, -0.85, 2.2),
+            PartRole::Tail if desc.id == "tail-club" => rot(0.25, -0.65, 2.30),
             PartRole::Tail => Quat::from_rotation_z(2.38),
             // A flipper is almost edge-on at the angle that separates the fingers.
-            PartRole::ManipulatorLimb if chain.end_effector == EndEffectorKind::Flipper => {
-                Quat::from_euler(EulerRot::XYZ, 0.65, 2.7, 0.12)
-            }
-            PartRole::ManipulatorLimb if desc.id == "arm-relaxed" => Quat::from_euler(EulerRot::XYZ, 0.30, 3.62, 0.33),
-            PartRole::ManipulatorLimb => Quat::from_euler(EulerRot::XYZ, -0.32, 3.89, -0.16),
-            _ => Quat::from_euler(EulerRot::XYZ, -0.3, 2.37, 0.38),
+            PartRole::ManipulatorLimb if chain.end_effector == EndEffectorKind::Flipper => rot(0.65, 2.7, 0.12),
+            PartRole::ManipulatorLimb if desc.id == "arm-relaxed" => rot(0.30, 3.62, 0.33),
+            PartRole::ManipulatorLimb => rot(-0.32, 3.89, -0.16),
+            _ => rot(-0.3, 2.37, 0.38),
         };
         let limb = match custom {
             Some(a) => ferracotta_core::mesher::bake_attached_limb(a, chain, &joints, false, 1., &coat).0,
@@ -230,91 +224,68 @@ fn draw_part(desc: &PartDescriptor, custom: Option<&ModularAttachment>, size: us
         };
         (limb, view)
     } else {
+        let id = desc.id.as_str();
         let view = match desc.default_role {
-            _ if matches!(desc.id.as_str(), "foot-flipper" | "foot-talon" | "foot-pad" | "foot-webbed") => {
-                Quat::from_euler(EulerRot::XYZ, -0.45, -0.44, -0.6)
+            _ if matches!(id, "foot-flipper" | "foot-talon" | "foot-pad" | "foot-webbed") => rot(-0.45, -0.44, -0.6),
+            _ if id == "foot-hoof" => rot(0.36, -0.42, 0.) * Quat::from_rotation_x(FRAC_PI_2),
+            _ if id.starts_with("foot-") => rot(0.74, -0.57, -0.09) * Quat::from_rotation_x(FRAC_PI_2),
+            _ if matches!(id, "brow-arch" | "lash-fan" | "mouth-lips" | "tooth-incisor" | "tooth-fang") => {
+                rot(0.12, -0.29, 0.)
             }
-            _ if desc.id == "foot-hoof" => {
-                Quat::from_euler(EulerRot::XYZ, 0.36, -0.42, 0.) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            _ if id.starts_with("tongue-") => rot(0.54, -0.85, 0.),
+            _ if id == "gill-external" => Quat::from_rotation_x(-1.38),
+            _ if id == "head-long" => rot(0.31, -1.29, 0.),
+            _ if id.starts_with("head-") => rot(0.14, -0.52, 0.),
+            PartRole::ArmorOrOrnament if matches!(id, "shell-plate" | "shell-spiked" | "armor-shoulder") => {
+                rot(-0.34, -0.54, -0.22)
             }
-            _ if desc.id.starts_with("foot-") => {
-                Quat::from_euler(EulerRot::XYZ, 0.74, -0.57, -0.09) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            PartRole::ArmorOrOrnament if id == "shell-kiln" => Quat::from_rotation_y(-0.2),
+            PartRole::ArmorOrOrnament if id == "shell-spiral" => rot(0.45, -0.65, 0.),
+            PartRole::ArmorOrOrnament if id == "slime-mantle" => rot(0.58, -0.48, 0.),
+            PartRole::ArmorOrOrnament if id == "tuft-forelock" => {
+                rot(0.22, PI - 0.42, 0.) * Quat::from_rotation_x(-FRAC_PI_2)
             }
-            _ if matches!(
-                desc.id.as_str(),
-                "brow-arch" | "lash-fan" | "mouth-lips" | "tooth-incisor" | "tooth-fang"
-            ) =>
-            {
-                Quat::from_euler(EulerRot::XYZ, 0.12, -0.29, 0.)
-            }
-            _ if desc.id.starts_with("tongue-") => Quat::from_euler(EulerRot::XYZ, 0.54, -0.85, 0.),
-            _ if desc.id == "gill-external" => Quat::from_rotation_x(-1.38),
-            _ if desc.id == "head-long" => Quat::from_euler(EulerRot::XYZ, 0.31, -1.29, 0.),
-            _ if desc.id.starts_with("head-") => Quat::from_euler(EulerRot::XYZ, 0.14, -0.52, 0.),
-            PartRole::ArmorOrOrnament
-                if matches!(desc.id.as_str(), "shell-plate" | "shell-spiked" | "armor-shoulder") =>
-            {
-                Quat::from_euler(EulerRot::XYZ, -0.34, -0.54, -0.22)
-            }
-            PartRole::ArmorOrOrnament if desc.id == "shell-kiln" => Quat::from_rotation_y(-0.2),
-            PartRole::ArmorOrOrnament if desc.id == "shell-spiral" => Quat::from_euler(EulerRot::XYZ, 0.45, -0.65, 0.),
-            PartRole::ArmorOrOrnament if desc.id == "slime-mantle" => Quat::from_euler(EulerRot::XYZ, 0.58, -0.48, 0.),
-            PartRole::ArmorOrOrnament if desc.id == "tuft-forelock" => {
-                Quat::from_euler(EulerRot::XYZ, 0.22, std::f32::consts::PI - 0.42, 0.)
-                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-            }
-            PartRole::ArmorOrOrnament if desc.id == "horn-straight" => {
-                Quat::from_rotation_z(-0.55) * Quat::from_euler(EulerRot::XYZ, 0.22, -1.12, 0.12)
-            }
-            PartRole::ArmorOrOrnament if desc.id == "horn-antler" => {
+            PartRole::ArmorOrOrnament if id == "horn-straight" => Quat::from_rotation_z(-0.55) * rot(0.22, -1.12, 0.12),
+            PartRole::ArmorOrOrnament if id == "horn-antler" => {
                 Quat::from_rotation_z(-0.31) * Quat::from_rotation_x(-1.73)
             }
-            PartRole::ArmorOrOrnament if desc.id.starts_with("horn-") && desc.id != "horn-crown" => {
-                Quat::from_euler(EulerRot::XYZ, 0.22, -1.12, 0.12)
-            }
-            PartRole::WingOrFin if matches!(desc.id.as_str(), "fin-sunset" | "fin-dorsal") => {
-                Quat::from_euler(EulerRot::XYZ, 0.14, -1.28, 0.) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+            PartRole::ArmorOrOrnament if id.starts_with("horn-") && id != "horn-crown" => rot(0.22, -1.12, 0.12),
+            PartRole::WingOrFin if matches!(id, "fin-sunset" | "fin-dorsal") => {
+                rot(0.14, -1.28, 0.) * Quat::from_rotation_x(-FRAC_PI_2)
             }
             PartRole::WingOrFin
-                if matches!(desc.id.as_str(), "wing-bat" | "wing-feathered" | "wing-dragonfly" | "wing-butterfly") =>
+                if matches!(id, "wing-bat" | "wing-feathered" | "wing-dragonfly" | "wing-butterfly") =>
             {
-                Quat::from_euler(EulerRot::XYZ, 0.25, -0.35, 0.15) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                rot(0.25, -0.35, 0.15) * Quat::from_rotation_x(-FRAC_PI_2)
             }
-            PartRole::VisionOrgan if desc.id == "eye-stalk" => Quat::from_euler(EulerRot::XYZ, -0.55, -0.56, 0.),
-            PartRole::HearingOrgan if desc.id == "ear-brush" => {
-                Quat::from_rotation_y(-1.37) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_3)
+            PartRole::VisionOrgan if id == "eye-stalk" => rot(-0.55, -0.56, 0.),
+            PartRole::HearingOrgan if id == "ear-brush" => {
+                Quat::from_rotation_y(-1.37) * Quat::from_rotation_x(-FRAC_PI_3)
             }
-            PartRole::HearingOrgan if desc.id == "ear-fan" => Quat::from_rotation_y(-1.37),
-            PartRole::HearingOrgan if desc.id == "ear-frill" => {
-                Quat::from_rotation_z(1.17) * Quat::from_rotation_y(1.42)
-            }
-            PartRole::HearingOrgan if desc.id == "ear-floppy" => Quat::from_euler(EulerRot::XYZ, -0.24, -0.52, -0.22),
-            PartRole::HearingOrgan => {
-                Quat::from_euler(EulerRot::XYZ, -0.22, -1.85, 0.) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-            }
+            PartRole::HearingOrgan if id == "ear-fan" => Quat::from_rotation_y(-1.37),
+            PartRole::HearingOrgan if id == "ear-frill" => Quat::from_rotation_z(1.17) * Quat::from_rotation_y(1.42),
+            PartRole::HearingOrgan if id == "ear-floppy" => rot(-0.24, -0.52, -0.22),
+            PartRole::HearingOrgan => rot(-0.22, -1.85, 0.) * Quat::from_rotation_x(-FRAC_PI_2),
             PartRole::VisionOrgan => Quat::from_rotation_y(-0.16),
-            PartRole::Mouth if desc.id == "mouth-underbite" => Quat::from_euler(EulerRot::XYZ, 0.34, -0.45, 0.),
-            PartRole::ChemicalSensor if desc.id == "whisker-tuft" => {
-                Quat::from_rotation_z(-0.35) * Quat::from_euler(EulerRot::XYZ, 0.22, -0.59, 0.)
-            }
-            PartRole::Mouth | PartRole::ChemicalSensor => Quat::from_euler(EulerRot::XYZ, 0.22, -0.59, 0.),
-            _ => Quat::from_euler(EulerRot::XYZ, -0.94, 0.54, 0.09),
+            PartRole::Mouth if id == "mouth-underbite" => rot(0.34, -0.45, 0.),
+            PartRole::ChemicalSensor if id == "whisker-tuft" => Quat::from_rotation_z(-0.35) * rot(0.22, -0.59, 0.),
+            PartRole::Mouth | PartRole::ChemicalSensor => rot(0.22, -0.59, 0.),
+            _ => rot(-0.94, 0.54, 0.09),
         };
         if let Some(part) = custom.filter(|p| p.design.source.is_some()) {
             let mesh = part.design.source.as_ref().unwrap();
             let src_view = if part.design.frame == ferracotta_core::AttachmentFrame::Dorsal {
-                Quat::from_euler(EulerRot::XYZ, 0.22, std::f32::consts::PI - 0.42, 0.)
-                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                rot(0.22, PI - 0.42, 0.) * Quat::from_rotation_x(-FRAC_PI_2)
             } else if part.role == PartRole::HearingOrgan {
                 Quat::from_rotation_z(-2.27) * Quat::from_rotation_y(-1.54)
             } else if part.role == PartRole::WingOrFin {
-                Quat::from_euler(EulerRot::XYZ, 0.18, -0.32, 0.15) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                rot(0.18, -0.32, 0.15) * Quat::from_rotation_x(-FRAC_PI_2)
             } else if part.role == PartRole::Tail {
-                Quat::from_euler(EulerRot::XYZ, 0.14, -1.20, 0.)
+                rot(0.14, -1.20, 0.)
             } else if part.design.tag.as_ref().is_some_and(|t| t.kind == "Ruff") {
-                Quat::from_euler(EulerRot::XYZ, -0.04, -0.28, 0.)
+                rot(-0.04, -0.28, 0.)
             } else {
-                Quat::from_euler(EulerRot::XYZ, 0.16, -0.36, 0.)
+                rot(0.16, -0.36, 0.)
             };
             (part.design.bake_sculpt(mesh, &coat, &Default::default()), src_view)
         } else {
@@ -358,22 +329,18 @@ fn portrait_at(bp: &CreatureBlueprint, size: usize, backdrop: Option<&StudioThem
             }
             continue;
         }
-        let anchors: Vec<_> = resolve_attachment_points(bp, &sdf, &pose, a)
-            .into_iter()
-            .map(|p| (p.position, p.normal, p.mirrored))
-            .collect();
         let mut m = match &a.design.source {
             Some(src) => a.design.bake_sculpt(src, &coat, &bp.design.style),
             None => bake_procedural_part_mesh(&a.part_id, a.role, &coat),
         };
         a.design.deform(&mut m);
-        for (p, n, mirror) in anchors {
-            let tf = crate::runtime::attachment_transform(a, p, n, mirror);
+        for pt in resolve_attachment_points(bp, &sdf, &pose, a) {
+            let tf = crate::runtime::attachment_transform(a, pt.position, pt.normal, pt.mirrored);
             if a.design.source.is_some() && bp.design.stamp_count() > 0 {
-                let mut painted = if mirror { mirror_baked_mesh_x(&m) } else { m.clone() };
-                bp.design.paint_target(&mut painted, Some((a.id, mirror)));
+                let mut painted = if pt.mirrored { mirror_baked_mesh_x(&m) } else { m.clone() };
+                bp.design.paint_target(&mut painted, Some((a.id, pt.mirrored)));
                 preview.add(&painted, tf, view)
-            } else if mirror {
+            } else if pt.mirrored {
                 preview.add(&mirror_baked_mesh_x(&m), tf, view)
             } else {
                 preview.add(&m, tf, view)

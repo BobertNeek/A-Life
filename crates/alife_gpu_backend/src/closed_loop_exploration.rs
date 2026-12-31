@@ -1,12 +1,12 @@
 //! Unscored logical candidate identity for the GPU exploration counter.
 
-use alife_core::{ActionCandidate, CanonicalDigestBuilder, ScaffoldContractError};
+use alife_core::{ActionCandidate, CanonicalDigestBuilder};
 
 pub(crate) const GAME_EXPLORATION_IDENTITY_WORDS: usize = 4;
 
 pub(crate) fn game_candidate_exploration_identity(
     candidate: &ActionCandidate,
-) -> Result<[u32; GAME_EXPLORATION_IDENTITY_WORDS], ScaffoldContractError> {
+) -> alife_core::ContractResult<[u32; GAME_EXPLORATION_IDENTITY_WORDS]> {
     candidate.validate()?;
     let mut digest = CanonicalDigestBuilder::new(b"alife.game.exploration-candidate.v1");
     digest.write_u32(candidate.action_id.raw());

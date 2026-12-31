@@ -52,8 +52,8 @@ pub(super) fn drive(
     hand_ground: Option<Vec3>,
     shortcut: bool,
     pointer_tool: bool,
-    selection: &mut Fvr03ProductionVoxelSelectionResource,
-    follow: &mut Fvr04ProductionCreatureFollowResource,
+    selection: &mut VoxelSelection,
+    follow: &mut CreatureFollow,
     dock: &mut care_dock::State,
     runtime: Option<&mut crate::GpuLiveBrainRuntime>,
 ) -> bool {
@@ -247,7 +247,7 @@ pub(in crate::production_voxel_renderer) fn sync(
             Mesh3d(mesh.clone()),
             MeshMaterial3d(skin[usize::from(kind == Kind::Offered)].clone()),
             pose,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
             bevy::picking::Pickable::IGNORE,
         ));
         if kind == Kind::Offered {

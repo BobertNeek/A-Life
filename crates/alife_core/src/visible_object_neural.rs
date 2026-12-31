@@ -2,7 +2,7 @@
 //!
 //! This does not supply a target, hidden position, learned label or world ID.
 //! Slot availability is supplied by the world's line-of-sight observation.
-use crate::{GroundedObjectSlotV1, ScaffoldContractError, SensorProfile, Validate};
+use crate::{ContractError, GroundedObjectSlotV1, SensorProfile, Validate};
 
 pub const NEURAL_VISIBLE_OBJECT_COUNT: usize = 4;
 pub const NEURAL_VISIBLE_OBJECT_WIDTH: usize = 12;
@@ -15,10 +15,8 @@ pub const NEURAL_VISIBLE_OBJECT_LANES: usize = NEURAL_VISIBLE_OBJECT_COUNT * NEU
 pub fn visible_object_neural_lanes(
     profile: SensorProfile,
     slots: &[GroundedObjectSlotV1],
-) -> Result<[f32; NEURAL_VISIBLE_OBJECT_LANES], ScaffoldContractError> {
-    if !profile.has_terrain_vision() {
-        return Err(ScaffoldContractError::SensorProfileMismatch);
-    }
+) -> crate::ContractResult<[f32; NEURAL_VISIBLE_OBJECT_LANES]> {
+    bail_if!(!profile.has_terrain_vision(), ContractError::SensorProfileMismatch);
     let mut ordered = slots.iter().collect::<Vec<_>>();
     for slot in &ordered {
         slot.validate_contract()?;
@@ -45,4 +43,3 @@ pub fn visible_object_neural_lanes(
     }
     Ok(lanes)
 }
-

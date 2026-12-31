@@ -1,7 +1,7 @@
 //! Physical examples within shared categories. These recipes are construction
 //! data, never semantic labels or desirability scores supplied to the brain.
 use crate::{GroundedPhysicalProperties, HeadlessWorld, WorldEditorSpawnSpec, WorldObject, WorldObjectKind};
-use alife_core::{OrganismId, ScaffoldContractError, Vec3f, WorldEntityId};
+use alife_core::{ContractError, ContractResult, OrganismId, Vec3f, WorldEntityId};
 use serde::{Deserialize, Serialize};
 
 /// Bounded pool of persistent, reusable physical playthings offered by the Hand.
@@ -173,11 +173,7 @@ enum PlaythingOffer<'a> {
 
 impl HeadlessWorld {
     /// A planted harvest and a direct offering use the same existing physical food recipes.
-    pub fn spawn_player_food(
-        &mut self,
-        position: Vec3f,
-        variety: FoodVariety,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    pub fn spawn_player_food(&mut self, position: Vec3f, variety: FoodVariety) -> ContractResult<WorldEntityId> {
         let id = self.spawn_food_variety(position, variety)?;
         self.record_last_player_gift(id);
         Ok(id)
@@ -188,12 +184,12 @@ impl HeadlessWorld {
         &mut self,
         position: Vec3f,
         variety: FoodVariety,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    ) -> ContractResult<WorldEntityId> {
         let variety = if self.island_climate().is_some() { variety.island_recipe() } else { variety };
         let label = (0..=self.object_count())
             .map(|suffix| format!("player-food-t{}-{suffix}", self.tick().raw()))
             .find(|label| self.entity_id(label).is_none())
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .ok_or(ContractError::InvalidId)?;
         let id = self.editor_spawn_object(WorldEditorSpawnSpec {
             label,
             kind: WorldObjectKind::Food,
@@ -209,10 +205,10 @@ impl HeadlessWorld {
     }
 
     /// Saved objects keep the resulting values; loading never reruns recipes.
-    pub fn set_food_variety(&mut self, id: WorldEntityId, variety: FoodVariety) -> Result<(), ScaffoldContractError> {
-        let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
+    pub fn set_food_variety(&mut self, id: WorldEntityId, variety: FoodVariety) -> ContractResult<()> {
+        let object = self.entity(id).ok_or(ContractError::InvalidId)?;
         if object.kind != WorldObjectKind::Food || object.consumed || object.carried_by.is_some() {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         let physical = variety.physical(object.grounded_physical);
         self.set_grounded_physical_properties(id, physical)?;
@@ -221,12 +217,7 @@ impl HeadlessWorld {
         self.record_island_food(id, variety);
         Ok(())
     }
-    pub fn spawn_toy(
-        &mut self,
-        label: &str,
-        position: Vec3f,
-        movable: bool,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    pub fn spawn_toy(&mut self, label: &str, position: Vec3f, movable: bool) -> ContractResult<WorldEntityId> {
         self.editor_spawn_object(WorldEditorSpawnSpec {
             label: label.into(),
             kind: if movable { WorldObjectKind::Ball } else { WorldObjectKind::ActivityToy },
@@ -305,9 +296,9 @@ impl HeadlessWorld {
     /// without stealing any toy carried, held, or actively near another living
     /// creature. This supplies physical inspection/contact only; it never sets
     /// intent, chemical reward, or social relationship.
-    pub fn offer_player_play(&mut self, organism: OrganismId) -> Result<WorldEntityId, ScaffoldContractError> {
-        let actor = self.play_recipient(organism).ok_or(ScaffoldContractError::InvalidId)?;
-        let offer = self.plaything_offer(Some(actor)).ok_or(ScaffoldContractError::InvalidActionDecision)?;
+    pub fn offer_player_play(&mut self, organism: OrganismId) -> ContractResult<WorldEntityId> {
+        let actor = self.play_recipient(organism).ok_or(ContractError::InvalidId)?;
+        let offer = self.plaything_offer(Some(actor)).ok_or(ContractError::InvalidActionDecision)?;
         let moving = match offer {
             PlaythingOffer::Reuse(toy) => Some(toy.id),
             PlaythingOffer::Spawn(_) => None,
@@ -319,7 +310,7 @@ impl HeadlessWorld {
                 BALL_RADIUS,
                 moving,
             )
-            .ok_or(ScaffoldContractError::InvalidActionDecision)?;
+            .ok_or(ContractError::InvalidActionDecision)?;
         let mut staged = self.clone();
         let toy = match offer {
             PlaythingOffer::Reuse(toy) if toy.kind == WorldObjectKind::Token => {
@@ -338,7 +329,7 @@ impl HeadlessWorld {
         if staged.entity_id("player-activity-toy").is_none() {
             let station_position = staged
                 .plaything_site(position, [1.5, 1.5], TABLE_RADIUS, None)
-                .ok_or(ScaffoldContractError::InvalidActionDecision)?;
+                .ok_or(ContractError::InvalidActionDecision)?;
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
         staged.record_last_player_gift(toy);
@@ -346,4 +337,3 @@ impl HeadlessWorld {
         Ok(toy)
     }
 }
-

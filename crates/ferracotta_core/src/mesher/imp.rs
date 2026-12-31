@@ -84,12 +84,10 @@ fn line(x: f32) -> f32 {
     0.014 * x * x + 0.032 * dimple
 }
 
-// The corner of the grin disappears into the cheek, well before the
-// outer silhouette. The jaw can open under the same overhang.
 fn lip_point(x: f32, s: f32, c: f32, lower: bool) -> V {
     let r = (1. - x * x).max(0.).powf(0.40);
     let cheek = ease((x.abs() - 0.55) * 3.46);
-    let z = 0.036 - 0.138 * x * x + if lower { 0.032 * cheek } else { -0.012 * cheek };
+    let z = 0.036 - 0.138 * x * x + if lower { 0.032 } else { -0.012 } * cheek;
     let (height, cy, depth, width) = if lower {
         (
             (0.081 + 0.021 * cheek) * r,
@@ -98,14 +96,18 @@ fn lip_point(x: f32, s: f32, c: f32, lower: bool) -> V {
             0.347,
         )
     } else {
-        let height = (0.046 + 0.047 * cheek) * r;
-        (height, lerp(line(x) + 0.046 * r + 0.003, 0.044, cheek), (0.137 + 0.046 * cheek) * r, 0.358)
+        (
+            (0.046 + 0.047 * cheek) * r,
+            lerp(line(x) + 0.046 * r + 0.003, 0.044, cheek),
+            (0.137 + 0.046 * cheek) * r,
+            0.358,
+        )
     };
-    // Advance the lip margin monotonically towards the front.
-    // Reversing its tangent creates a bright, inside-out sliver.
-    let edge = if lower { c > 0. } else { c < 0. };
-    let roll = if lower { 0.765 } else { 0.676 };
-    let k = if edge { roll * (1. - cheek * 0.88) } else { 0. };
+    let k = if if lower { c > 0. } else { c < 0. } {
+        (if lower { 0.765 } else { 0.676 }) * (1. - cheek * 0.88)
+    } else {
+        0.
+    };
     let front = s + k * (1. - s - 2. * s.min(0.).powi(2));
     [x * width, cy + c * height, z + depth * front]
 }
@@ -166,20 +168,14 @@ pub(super) fn smile(clay: V, shade: V, slip: V) -> BakedMesh {
     });
     close_tip(&mut seam, 24);
     m.append(&seam);
-    // Rounded clay bridge and two rolled, deeply shaded nostril rims.
     m.append(&oval([0., 0.071, 0.115], [0.103, 0.058, 0.077], clay, [0.; 3]));
+    const NR: [f32; 7] = [1.7, 1.44, 1.14, 1., 0.84, 0.61, 0.03];
+    const NZ: [f32; 7] = [-0.022, -0.004, 0.005, 0.005, 0.005, 0.002, 0.];
+    const ND: [f32; 7] = [0., 0., 0., 0.25, 0.72, 0.94, 1.];
     for side in [-1., 1.] {
         let mut nostril = rings(22, 7, |a, i| {
             let (s, c) = a.sin_cos();
-            let (r, z, d) = [
-                (1.7, -0.022, 0.),
-                (1.44, -0.004, 0.),
-                (1.14, 0.005, 0.),
-                (1., 0.005, 0.25),
-                (0.84, 0.005, 0.72),
-                (0.61, 0.002, 0.94),
-                (0.03, 0., 1.),
-            ][i];
+            let (r, z, d) = (NR[i], NZ[i], ND[i]);
             let x = r * c * 0.021;
             (
                 [side * 0.047 + x, 0.070 + 0.012 * s * r - side * x * 0.39, 0.184 + z - side * x * 0.4],
@@ -292,14 +288,8 @@ pub(super) fn claws(tip: V, dir: V, r: f32, clay: V, shade: V) -> BakedMesh {
         let axis = normalize_or(local(0.18 * s, 0.41, 1.), dir);
         m.append(&nail(point(s * 0.84, 0.15, 1.55 - s * s * 0.143), r * 0.408, axis, palm, dark));
     }
-    m.append(&nail(
-        point(1.585, 0.67, 0.82),
-        0.376 * r,
-        normalize_or(local(0.21, 0.815, 0.67), palm),
-        scale(thumb, -1.),
-        dark,
-    ));
+    let thumb_axis = normalize_or(local(0.21, 0.815, 0.67), palm);
+    m.append(&nail(point(1.585, 0.67, 0.82), 0.376 * r, thumb_axis, scale(thumb, -1.), dark));
     m.recompute_bounds();
     m
 }
-

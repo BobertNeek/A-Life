@@ -3,7 +3,6 @@ use super::super::live_food_projection::LanternLight;
 use super::water_surface::BakedWater;
 use bevy::{
     core_pipeline::{schedule::Core3d, Core3dSystems, FullscreenShader},
-    ecs::query::QueryState,
     prelude::*,
     render::{
         extract_component::{
@@ -102,35 +101,63 @@ fn night_weight(tick: u32) -> f32 {
     1. - super::atmosphere::smooth(-0.15, 0.38, (orbit * std::f32::consts::TAU).sin())
 }
 
-type NurseryLights =
-    QueryState<(Entity, Option<&'static Name>, Has<LanternLight>, &'static mut PointLight, &'static mut Transform)>;
-type PavilionFill =
-    QueryState<(&'static mut SpotLight, &'static mut Visibility), With<super::sanctuary_render::PavilionBounce>>;
+fn read_climate(
+    runtime: Option<&super::super::BrainRuntime>,
+    cached: Option<&crate::bevy_shell::LastCommittedIslandClimate>,
+) -> Option<alife_world::IslandClimate> {
+    match runtime {
+        Some(rt) => rt.runtime.world().island_climate(),
+        None => cached.and_then(|c| c.0),
+    }
+}
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn nursery_lights(
-    world: &mut World,
-    lights: &mut NurseryLights,
-    fill: &mut PavilionFill,
+    runtime: Option<NonSend<super::super::BrainRuntime>>,
+    cached_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
+    time: Res<Time>,
+    dressing: Option<Res<super::sanctuary_render::Dressing>>,
+    cameras: Query<
+        &Transform,
+        (With<super::super::VoxelCamera>, Without<PointLight>, Without<super::sanctuary_render::PavilionBounce>),
+    >,
+    mut lights: Query<
+        (Entity, Option<&Name>, Has<LanternLight>, &mut PointLight, &mut Transform, &mut Visibility),
+        Without<super::sanctuary_render::PavilionBounce>,
+    >,
+    mut fill: Query<(&mut SpotLight, &mut Visibility), With<super::sanctuary_render::PavilionBounce>>,
     mut hearth: Local<Option<(Entity, Vec3)>>,
 ) {
-    let Some(climate) = super::atmosphere::world_climate(world) else { return };
+    let climate = read_climate(runtime.as_deref(), cached_climate.as_deref());
+
+    let Some(climate) = climate else { return };
+    let has_hearth = dressing
+        .as_deref()
+        .and_then(|d| d.village.as_ref())
+        .is_none_or(|v| v.pieces.iter().any(|(id, p)| p.kind == "hearth_pavilion" && !v.forming.contains_key(id)));
     let night = night_weight(climate.tick_of_day);
-    let power = 19_000. * super::atmosphere::smooth(0.82, 1., night);
-    for (mut light, mut vis) in fill.iter_mut(world) {
+    let power = if has_hearth { 19_000. * super::atmosphere::smooth(0.82, 1., night) } else { 0. };
+    for (mut light, mut vis) in &mut fill {
         if light.intensity != power {
             light.intensity = power;
         }
         vis.set_if_neq(if power > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
-    let t = world.resource::<Time>().elapsed_secs();
-    for (id, name, lantern, mut light, mut pose) in lights.iter_mut(world) {
+    let camera_pos = cameras.iter().next().map(|t| t.translation);
+    let t = time.elapsed_secs();
+    for (id, name, lantern, mut light, mut pose, mut vis) in &mut lights {
         if lantern {
-            if night == 0. && light.intensity == 0. {
+            if night == 0. {
+                if light.intensity != 0. {
+                    light.intensity = 0.;
+                }
+                vis.set_if_neq(Visibility::Hidden);
                 continue;
             }
             let wick = 0.036 * (3.1 * t + 0.6 * (1.7 * t).sin()).sin() + 0.019 * (10.7 * t).sin();
             (light.intensity, light.color, light.radius, light.range) =
                 (4_600. * night * (1. + wick), Color::srgb(1., 0.67 + 0.24 * wick, 0.33), 0.16, 7.5);
+            vis.set_if_neq(Visibility::Inherited);
         } else if name.is_some_and(|n| n.as_str() == "Pavilion firelight") {
             let origin = match *hearth {
                 Some((o, p)) if o == id => p,
@@ -139,6 +166,16 @@ fn nursery_lights(
                     pose.translation
                 }
             };
+            if !has_hearth {
+                if light.intensity != 0. {
+                    light.intensity = 0.;
+                }
+                if light.shadow_maps_enabled {
+                    light.shadow_maps_enabled = false;
+                }
+                vis.set_if_neq(Visibility::Hidden);
+                continue;
+            }
             let src = origin + Vec3::new(0., -0.055, -0.08) * night;
             if pose.translation != src {
                 pose.translation = src;
@@ -148,6 +185,11 @@ fn nursery_lights(
             light.intensity = (day + (12_400. - day) * night) * (1. + pulse);
             light.color = Color::srgb(1., 0.54 + night * (0.055 + 0.18 * pulse), 0.18 + 0.05 * night);
             light.radius = 0.20 + 0.065 * night;
+            let cast_shadows = camera_pos.is_none_or(|cam| cam.distance_squared(src) < 32.0 * 32.0);
+            if light.shadow_maps_enabled != cast_shadows {
+                light.shadow_maps_enabled = cast_shadows;
+            }
+            vis.set_if_neq(Visibility::Inherited);
         }
     }
 }
@@ -254,4 +296,3 @@ fn island_light_pass(
     pass.set_bind_group(0, &bindings, &[offset.offset, index.index()]);
     pass.draw(0..3, 0..1);
 }
-

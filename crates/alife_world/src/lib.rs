@@ -1,5 +1,8 @@
 //! Engine-independent world state, perception, action execution, and persistence.
 
+#[macro_use(copy_getters, ref_getters, slice_getters, opt_ref_getters, bail_if)]
+extern crate alife_core;
+
 use alife_core::ActionCommand;
 
 pub mod appearance;

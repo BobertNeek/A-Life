@@ -207,13 +207,13 @@ fn body(
 
 pub(super) fn install(app: &mut App) {
     if app.world().contains_resource::<AssetServer>() {
-        app.add_systems(Update, project.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
+        app.add_systems(Update, project.in_set(PresentationSet::AuthoritativeProjection));
     }
 }
 
 fn project(
     mut commands: Commands,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut models: Models,
@@ -256,8 +256,7 @@ fn project(
             b.pose,
             Visibility::default(),
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
     }
 }
-

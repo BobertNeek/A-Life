@@ -5,7 +5,7 @@ use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{
     menu, parchment as paper, sanctuary_ink as ink, spatial_audio,
     status_hud::{Control as HudControl, HudInput},
-    ProductionVoxelPresentationSet,
+    PresentationSet,
 };
 use accesskit::{Action as A11yAction, Role};
 use bevy::{
@@ -81,16 +81,16 @@ pub(super) fn install(app: &mut App) {
         input
             .after(crate::production_voxel_renderer::status_hud::collect_input)
             .before(care_dock::collect_input)
-            .in_set(ProductionVoxelPresentationSet::Input),
+            .in_set(PresentationSet::Input),
     )
-    .add_systems(Update, (draw, focus_appearance).chain().in_set(ProductionVoxelPresentationSet::RootReaders));
+    .add_systems(Update, (draw, focus_appearance).chain().in_set(PresentationSet::RootReaders));
 }
 
 fn input(world: &mut World) {
     #[cfg(debug_assertions)]
     if world.resource::<State>().review_scene {
         if world.resource::<State>().album.is_none() {
-            let adult = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|rt| {
+            let adult = world.get_non_send::<BrainRuntime>().and_then(|rt| {
                 rt.runtime
                     .world()
                     .organism_registry()
@@ -247,11 +247,11 @@ fn input(world: &mut World) {
         choice
     });
     let blocked = world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
-        || world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.debug_mode);
+        || world.get_resource::<PlayState>().is_some_and(|u| u.debug_mode);
     if world.resource::<State>().held {
         if !any_down {
             world.resource_mut::<State>().held = false;
-            world.resource_mut::<ProductionConversationLineageUiState>().family_capture = false;
+            world.resource_mut::<ConversationLineageUi>().family_capture = false;
         }
         return;
     }
@@ -270,7 +270,7 @@ fn input(world: &mut World) {
         s.archived.clear();
         s.dirty = true;
         s.held = any_down;
-        let mut ui = world.resource_mut::<ProductionConversationLineageUiState>();
+        let mut ui = world.resource_mut::<ConversationLineageUi>();
         ui.family_open = false;
         ui.family_capture = any_down;
     } else if was_open {
@@ -340,10 +340,10 @@ fn input(world: &mut World) {
     } else if !blocked
         && !crate::production_voxel_renderer::station_or_shaper_open(world)
         && action == Some(Control::Open)
-        && !world.resource::<ProductionConversationLineageUiState>().blocks_world_shortcuts()
+        && !world.resource::<ConversationLineageUi>().blocks_world_shortcuts()
     {
         let selected = world
-            .get_resource::<Fvr03ProductionVoxelSelectionResource>()
+            .get_resource::<VoxelSelection>()
             .and_then(|s| s.selected)
             .and_then(|s| s.stable_id)
             .map(WorldEntityId::raw);
@@ -354,7 +354,7 @@ fn input(world: &mut World) {
 }
 
 fn open_album(world: &mut World, selected: Option<u64>) -> bool {
-    let snapshot = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
+    let snapshot = world.get_non_send::<BrainRuntime>().and_then(|r| {
         let mut members = Album::living_members(&r.runtime);
         let mut archived = std::collections::BTreeMap::new();
         if r.runtime.world().island_dressing_state().is_some() {
@@ -394,7 +394,7 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
         s.tab = AlbumTab::Tree;
         s.archived = archived;
         s.dirty = true;
-        world.resource_mut::<ProductionConversationLineageUiState>().family_open = true;
+        world.resource_mut::<ConversationLineageUi>().family_open = true;
         rustle(world);
         true
     } else {

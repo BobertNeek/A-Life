@@ -45,7 +45,7 @@ impl PrenatalCircuit {
     /// Check the actual diploid expression, including the selected motor layout
     /// and limits imposed by the inherited wiring. A quiet allele can be masked
     /// by the other copy. Neither the journal nor one allele alone proves loss.
-    pub fn check(self, child: &CreatureGenome) -> Result<PrenatalCheck, ScaffoldContractError> {
+    pub fn check(self, child: &CreatureGenome) -> crate::ContractResult<PrenatalCheck> {
         if !self.changed(child) {
             return Ok(PrenatalCheck::Unchanged);
         }
@@ -114,7 +114,7 @@ impl PrenatalCircuit {
         Ok(PrenatalCheck::Restored(Box::new(repaired)))
     }
 
-    fn inactive(self, brain: &BrainChromosome, seed: u64) -> Result<Vec<u16>, ScaffoldContractError> {
+    fn inactive(self, brain: &BrainChromosome, seed: u64) -> crate::ContractResult<Vec<u16>> {
         let mut lost = Vec::new();
         let mut check = |index, disabled| {
             if disabled {
@@ -172,10 +172,7 @@ fn brain_index(record: &MutationRecord) -> Option<u16> {
     }
 }
 
-fn restore_loci(
-    original: &BrainChromosome,
-    mutations: &[&MutationRecord],
-) -> Result<BrainChromosome, ScaffoldContractError> {
+fn restore_loci(original: &BrainChromosome, mutations: &[&MutationRecord]) -> crate::ContractResult<BrainChromosome> {
     let mut brain = original.clone();
     for &record in mutations {
         let MutationRecord::Continuous {
@@ -190,12 +187,12 @@ fn restore_loci(
             if index != locus_index {
                 return Ok(value);
             }
-            if value.to_bits() != after.to_bits()
-                || !(lo..=hi).contains(&before)
-                || (index == BRAIN_MOTOR_HEAD_WIDTH_LOCUS && before.fract() != 0.)
-            {
-                return Err(ScaffoldContractError::InvalidGeneticBounds);
-            }
+            bail_if!(
+                value.to_bits() != after.to_bits()
+                    || !(lo..=hi).contains(&before)
+                    || (index == BRAIN_MOTOR_HEAD_WIDTH_LOCUS && before.fract() != 0.),
+                ContractError::InvalidGeneticBounds
+            );
             Ok(before)
         };
         let construction = &mut brain.construction;
@@ -229,11 +226,11 @@ fn restore_loci(
                 // must never reorder or widen an unrelated surviving allele.
                 let (min, max) = learning.fast_bounds();
                 if (locus_index == 85 && before >= max) || (locus_index == 86 && before <= min) {
-                    return Err(ScaffoldContractError::InvalidGeneticBounds);
+                    return Err(ContractError::InvalidGeneticBounds);
                 }
                 *learning = learning.map_inherited_parameters(learning, replace)?;
             }
-            _ => return Err(ScaffoldContractError::InvalidGeneticBounds),
+            _ => return Err(ContractError::InvalidGeneticBounds),
         }
     }
     Ok(brain)

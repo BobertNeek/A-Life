@@ -77,12 +77,10 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
 
 fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
     let awaiting_publication =
-        world.get_resource::<LiveBrainPresentationFrameResource>().is_some_and(|frame| match firing {
+        world.get_resource::<PresentationFrames>().is_some_and(|frame| match firing {
             Firing::Waiting => true,
             Firing::Watching(id) => !frame.current.organisms().any(|row| row.organism_id == id),
-        }) && world
-            .get_resource::<ProductionGpuBrainAuthorityResource>()
-            .is_none_or(|a| a.telemetry.unavailable_reason.is_none());
+        }) && world.get_resource::<BrainAuthority>().is_none_or(|a| a.telemetry.unavailable_reason.is_none());
     if awaiting_publication {
         30.
     } else {
@@ -99,7 +97,7 @@ pub(super) fn welcome(world: &mut World) {
     }
     let Some(Arrival { child, body: id, selected }) = kiln.arrival.take() else { return };
     let Some(row) = world
-        .get_resource::<LiveBrainPresentationFrameResource>()
+        .get_resource::<PresentationFrames>()
         .and_then(|f| f.current.organism(id))
         .filter(|row| status_hud::valid_row(id, child, row))
     else {
@@ -107,7 +105,7 @@ pub(super) fn welcome(world: &mut World) {
     };
     let p = row.object.position;
     let tile = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
-    let Some(mut selection) = world.get_resource_mut::<Fvr03ProductionVoxelSelectionResource>() else { return };
+    let Some(mut selection) = world.get_resource_mut::<VoxelSelection>() else { return };
     if selection.selected.is_some() && selection.selected != selected {
         return;
     }
@@ -117,7 +115,7 @@ pub(super) fn welcome(world: &mut World) {
         tile: Some(tile),
         chunk: VoxelChunkCoord::for_tile(16, tile),
     });
-    if let Some(mut follow) = world.get_resource_mut::<Fvr04ProductionCreatureFollowResource>() {
+    if let Some(mut follow) = world.get_resource_mut::<CreatureFollow>() {
         follow.target_stable_id = Some(id);
     }
     if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
@@ -142,7 +140,7 @@ impl View {
     pub(super) fn watch(&mut self, world: &mut World, firing: Firing) -> bool {
         if let (None, Firing::Watching(id)) = (self.shot.subject, firing) {
             self.shot.subject = world
-                .query_filtered::<(Entity, &Fvr04ProductionCreatureVisualMarker), With<birth::Birth>>()
+                .query_filtered::<(Entity, &CreatureVisualMarker), With<birth::Birth>>()
                 .iter(world)
                 .find_map(|(entity, marker)| (marker.organism_id == id).then_some((entity, id)));
         }
@@ -183,4 +181,3 @@ impl View {
         true
     }
 }
-

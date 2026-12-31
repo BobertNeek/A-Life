@@ -142,7 +142,7 @@ pub(super) fn draw(world: &mut World) {
     let can_promote = st.album.as_ref().is_some_and(|a| {
         st.archived.contains_key(&a.focus)
             || world
-                .get_non_send::<ProductionGpuBrainRuntimeResource>()
+                .get_non_send::<BrainRuntime>()
                 .is_some_and(|rt| menu::breed_eligible(&rt.runtime, a.focus).is_some())
     });
     let root = world

@@ -61,13 +61,6 @@ impl StudioSamples {
         Self { cards, pack: None, curated_only: false, recipes: default() }
     }
 
-    /// Append loose parts without inventing a starter creature. The JSON
-    /// object maps stable IDs to the contents of validated .fpart files.
-    /// The tray and programmatic edits address each one as `sample-<id>`.
-    pub fn with_part_pack(self, pack: &'static [u8]) -> Self {
-        Self { pack: Some(pack), recipes: default(), ..self }
-    }
-
     /// Use only the curated JSON part pack for the tray instead of extracting
     /// every raw attachment and torso from the starter cards.
     pub fn with_curated_part_pack(self, pack: &'static [u8]) -> Self {

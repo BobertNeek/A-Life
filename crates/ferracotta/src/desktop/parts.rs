@@ -17,23 +17,17 @@ pub(super) struct Placement {
 }
 
 impl Placement {
-    pub fn new(id: String) -> Self {
-        Self { id, socket: None, symmetry: None }
-    }
-
     pub fn at(&mut self, raw: &str) -> Result<(), String> {
-        if self.socket.is_some() {
-            return Err("Use --at once per --attach".into());
-        }
+        reject(self.socket.is_some(), "Use --at once per --attach")?;
         let values = raw.split(',').collect::<Vec<_>>();
         let fail = "--at expects SEGMENT,T,X,Y,Z, for example 3,1,0.6,1,-0.2";
         let [index, t, x, y, z] = values[..] else { return Err(fail.into()) };
-        let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or(fail);
-        let t = number(t)?;
-        let dir = [number(x)?, number(y)?, number(z)?];
-        if !(0.0..=1.).contains(&t) || dir.iter().all(|&c| c.abs() < 1e-5) {
-            return Err("Use a segment fraction between 0 and 1 and a nonzero direction".into());
-        }
+        let num = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or(fail);
+        let (t, dir) = (num(t)?, [num(x)?, num(y)?, num(z)?]);
+        reject(
+            !(0.0..=1.).contains(&t) || dir.iter().all(|&c| c.abs() < 1e-5),
+            "Use a segment fraction between 0 and 1 and a nonzero direction",
+        )?;
         self.socket = Some((index.parse().map_err(|_| fail)?, t, dir));
         Ok(())
     }
@@ -45,36 +39,43 @@ impl Placement {
     }
 }
 
+pub(super) fn read_limited(path: &Path, limit: u64, too_large: &str, check_file: bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if check_file {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        reject(!meta.is_file(), &format!("{} is not a file", path.display()))?;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reject(bytes.len() as u64 > limit, too_large)?;
+    Ok(bytes)
+}
+
 pub(super) fn apply(
     bp: &CreatureBlueprint,
-    options: &Options,
+    o: &Options,
     lib: &PartLibrary,
 ) -> Result<ferracotta_core::edit::Edited, String> {
     use std::io::Read;
     const MAX: u64 = ferracotta_core::edit::MAX_PROGRAM_BYTES as u64;
-    let mut data = vec![];
-    if let Some(path) = &options.apply {
-        let reader: Box<dyn Read> = if path.as_os_str() == "-" {
-            Box::new(std::io::stdin())
-        } else {
-            let meta = std::fs::metadata(path).map_err(|e| format!("{} • {e}", path.display()))?;
-            if !meta.is_file() {
-                return Err(format!("{} is not a file", path.display()));
-            }
-            Box::new(std::fs::File::open(path).map_err(|e| format!("{} • {e}", path.display()))?)
-        };
-        reader.take(MAX + 1).read_to_end(&mut data).map_err(|e| format!("{} • {e}", path.display()))?;
-        if data.len() as u64 > MAX {
-            return Err("Edit program exceeds 2 MiB".into());
+    let data = match &o.apply {
+        Some(p) if p.as_os_str() == "-" => {
+            let mut buf = vec![];
+            std::io::stdin().take(MAX + 1).read_to_end(&mut buf).map_err(|e| format!("{} • {e}", p.display()))?;
+            reject(buf.len() as u64 > MAX, "Edit program exceeds 2 MiB")?;
+            buf
         }
-    } else {
-        let ops: Vec<_> = options.add.iter().map(|p| p.operation(bp)).collect();
-        data = serde_json::to_vec(&json!({"version":1,"form":options.form,"operations":ops}))
-            .map_err(|e| e.to_string())?;
-    }
+        Some(p) => read_limited(p, MAX, "Edit program exceeds 2 MiB", true)?,
+        None => {
+            let ops: Vec<_> = o.add.iter().map(|p| p.operation(bp)).collect();
+            serde_json::to_vec(&json!({"version":1,"form":o.form,"operations":ops})).map_err(|e| e.to_string())?
+        }
+    };
     let examples = samples();
     ferracotta_core::edit::apply(bp, &data, |id| {
-        if options.apply.is_none() && suffix(Path::new(id)) == "fpart" {
+        if o.apply.is_none() && suffix(Path::new(id)) == "fpart" {
             bevy_ferracotta::open_part(Path::new(id))
         } else {
             examples.resolve(id, lib).map_err(|e| format!("Unknown part '{id}' • {e} • use --list-parts"))
@@ -83,6 +84,21 @@ pub(super) fn apply(
     .map_err(|e| e.message)
 }
 
+pub(super) fn read_json_limited<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+    msg: &str,
+    file: bool,
+) -> Result<T, String> {
+    let bytes = read_limited(path, limit, msg, file)?;
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(super) fn create_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::File::create_new(path).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+}
 pub(super) fn suffix(path: &Path) -> String {
     path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
 }
@@ -93,40 +109,34 @@ pub(super) fn is_model(path: &Path) -> bool {
 
 pub(super) fn strip_trailing_seps(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed.ends_with(':') || trimmed.len() == raw.len() {
+    let t = raw.trim_end_matches(['/', '\\']);
+    if t.is_empty() || t.ends_with(':') || t.len() == raw.len() {
         path.to_path_buf()
     } else {
-        PathBuf::from(trimmed)
+        t.into()
     }
 }
 
-pub(super) fn validate_output_name(path: &Path, is_dir_target: bool) -> Result<(), String> {
+pub(super) fn validate_output_name(path: &Path, is_dir_target: bool) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
-    if raw.is_empty() {
-        return Err("Output path must not be empty".into());
-    }
-    if !is_dir_target && (raw.ends_with('/') || raw.ends_with('\\')) {
-        return Err(format!("Output path {} must name a file, not a directory", path.display()));
-    }
+    reject(raw.is_empty(), "Output path must not be empty")?;
+    reject(
+        !is_dir_target && (raw.ends_with('/') || raw.ends_with('\\')),
+        &format!("Output path {} must name a file, not a directory", path.display()),
+    )?;
     let clean = if is_dir_target { strip_trailing_seps(path) } else { path.to_path_buf() };
-    let Some(name_os) = clean.file_name() else {
-        return Err(format!("Invalid output path {}", path.display()));
-    };
-    let name = name_os.to_string_lossy();
-    if name.ends_with('.') || name.ends_with(' ') {
-        return Err(format!("Output name {} must not end with a dot or space", path.display()));
-    }
-    let stem = name.split('.').next().unwrap_or(&name);
-    let upper = stem.to_ascii_uppercase();
+    let name = clean.file_name().ok_or_else(|| format!("Invalid output path {}", path.display()))?.to_string_lossy();
+    reject(
+        name.ends_with('.') || name.ends_with(' '),
+        &format!("Output name {} must not end with a dot or space", path.display()),
+    )?;
+    let upper = name.split('.').next().unwrap_or(&name).to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((upper.starts_with("COM") || upper.starts_with("LPT"))
             && upper.len() == 4
             && matches!(upper.as_bytes()[3], b'1'..=b'9'));
-    if reserved {
-        return Err(format!("Output name {} uses a reserved Windows device name", path.display()));
-    }
-    Ok(())
+    reject(reserved, &format!("Output name {} uses a reserved Windows device name", path.display()))?;
+    Ok(clean)
 }
 
 pub(super) fn path_exists_any(path: &Path) -> Result<bool, String> {
@@ -137,387 +147,304 @@ pub(super) fn path_exists_any(path: &Path) -> Result<bool, String> {
     }
 }
 
-pub(super) fn check_output_preflight(path: &Path, is_dir_target: bool) -> Result<(), String> {
-    validate_output_name(path, is_dir_target)?;
-    let clean = if is_dir_target { strip_trailing_seps(path) } else { path.to_path_buf() };
-    if let Some(parent) = clean.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if !parent.is_dir() {
-            return Err(format!("Parent directory {} does not exist", parent.display()));
-        }
-    }
-    if path_exists_any(&clean)? {
-        return Err(format!("Choose a new destination. {} already exists", clean.display()));
+fn check_parent(clean: &Path) -> Result<(), String> {
+    if let Some(p) = clean.parent().filter(|p| !p.as_os_str().is_empty()) {
+        reject(!p.is_dir(), &format!("Parent directory {} does not exist", p.display()))?;
     }
     Ok(())
+}
+
+pub(super) fn check_output_preflight(path: &Path, is_dir_target: bool) -> Result<PathBuf, String> {
+    let clean = validate_output_name(path, is_dir_target)?;
+    check_parent(&clean)?;
+    reject(path_exists_any(&clean)?, &format!("Choose a new destination. {} already exists", clean.display()))?;
+    Ok(clean)
 }
 
 pub(super) fn check_showcase_preflight(path: &Path) -> Result<(), String> {
-    validate_output_name(path, true)?;
-    let clean = strip_trailing_seps(path);
+    let clean = validate_output_name(path, true)?;
     match std::fs::symlink_metadata(&clean) {
         Ok(meta) => {
-            if !meta.is_dir() {
-                return Err("Choose an empty showcase folder".into());
-            }
-            if std::fs::read_dir(&clean).map_err(|e| format!("{}: {e}", clean.display()))?.next().is_some() {
-                return Err("Choose an empty showcase folder".into());
-            }
+            let nonempty = !meta.is_dir()
+                || std::fs::read_dir(&clean).map_err(|e| format!("{}: {e}", clean.display()))?.next().is_some();
+            reject(nonempty, "Choose an empty showcase folder")
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = clean.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if !parent.is_dir() {
-                    return Err(format!("Parent directory {} does not exist", parent.display()));
-                }
-            }
-        }
-        Err(e) => return Err(format!("{}: {e}", clean.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => check_parent(&clean),
+        Err(e) => Err(format!("{}: {e}", clean.display())),
     }
-    Ok(())
+}
+
+fn temp_sibling(path: &Path, tag: &str) -> Result<PathBuf, String> {
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    Ok(path.with_file_name(format!(".{tag}-{}-{nanos}", std::process::id())))
+}
+
+pub(super) fn write_dir_atomic(
+    dest: &Path,
+    tag: &str,
+    exists_msg: &str,
+    fill: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let dest = check_output_preflight(dest, true)?;
+    let tmp = temp_sibling(&dest, tag)?;
+    std::fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let res = (|| {
+        fill(&tmp)?;
+        reject(path_exists_any(&dest)?, exists_msg)?;
+        std::fs::rename(&tmp, &dest).map_err(|e| format!("{}: {e}", dest.display()))
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    Ok(dest)
 }
 
 pub(super) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     check_output_preflight(path, false)?;
-    let tmp = path.with_file_name(format!(
-        ".ferracotta-tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
+    let tmp = temp_sibling(path, "ferracotta-tmp")?;
+    let exists_err = || format!("Choose a new destination. {} already exists", path.display());
+    let res = (|| {
+        create_synced(&tmp, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(exists_err()),
+            Err(_) => {
+                reject(path_exists_any(path)?, &exists_err())?;
+                std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+            }
+        }
     })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    match std::fs::hard_link(&tmp, path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("Choose a new destination. {} already exists", path.display()))
-        }
-        Err(_) => {
-            if path_exists_any(path)? {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("Choose a new destination. {} already exists", path.display()));
-            }
-            if let Err(e) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("{}: {e}", path.display()));
-            }
-            Ok(())
-        }
-    }
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 pub(super) fn validated_root(custom: Option<PathBuf>, desktop: bool) -> Result<PathBuf, String> {
-    let dir = root(custom, desktop);
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if !meta.is_dir() {
-            return Err(format!("Library path {} is not a directory", dir.display()));
-        }
-    }
+    let dir = custom
+        .or_else(|| std::env::var_os("FERRACOTTA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            desktop
+                .then(|| std::env::var_os(home).filter(|v| !v.is_empty()).map(|p| PathBuf::from(p).join("Ferracotta")))
+                .flatten()
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    reject(
+        std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()),
+        &format!("Library path {} is not a directory", dir.display()),
+    )?;
     Ok(dir)
 }
 
-pub(super) fn root(custom: Option<PathBuf>, desktop: bool) -> PathBuf {
-    custom
-        .or_else(|| std::env::var_os("FERRACOTTA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
-        .or_else(|| {
-            if !desktop {
-                return None;
-            }
-            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            std::env::var_os(home).filter(|v| !v.is_empty()).map(|p| PathBuf::from(p).join("Ferracotta"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub(super) fn list(lib: &PartLibrary, query: &str) -> Result<Value, String> {
-    let mut rows = vec![];
-    let mut warnings = vec![];
-    let query = query.to_lowercase();
-    let mut add = |d: &PartDescriptor, source: &str, kind: &str| {
+    let (mut rows, mut warnings, q) = (vec![], vec![], query.to_lowercase());
+    let mut add = |d: &PartDescriptor, src: &str, kind: &str| {
         if [d.id.as_str(), d.display_name.as_str(), d.category.as_str(), kind]
             .iter()
-            .any(|s| s.to_lowercase().contains(&query))
+            .any(|s| s.to_lowercase().contains(&q))
         {
-            rows.push(json!({"id":d.id,"name":d.display_name,"category":d.category,"source":source,
-                "role":d.default_role,"symmetry":d.default_symmetry,"type":kind}));
+            rows.push(json!({"id":d.id,"name":d.display_name,"category":d.category,"source":src,"role":d.default_role,"symmetry":d.default_symmetry,"type":kind}));
         }
     };
+    fn tag_kind<'a>(item: &'a PartBlueprint, fallback: &'a str) -> &'a str {
+        item.part.design.tag.as_ref().map_or(fallback, |t| t.kind.as_str())
+    }
     for d in PartCatalog::starter_library().iter() {
         add(d, "catalog", &d.display_name);
     }
     for (id, item) in samples().parts()? {
-        add(&item.descriptor(id), "sample", item.part.design.tag.as_ref().map_or("Sample", |t| t.kind.as_str()));
+        add(&item.descriptor(id), "sample", tag_kind(item, "Sample"));
     }
-    lib.visit(|result| match result {
-        Ok(item) => add(
-            &item.descriptor(&item.key()),
-            "library",
-            item.part.design.tag.as_ref().map_or("Saved", |t| t.kind.as_str()),
-        ),
+    lib.visit(|r| match r {
+        Ok(item) => add(&item.descriptor(&item.key()), "library", tag_kind(&item, "Saved")),
         Err(e) => warnings.push(e),
     })?;
     rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(json!({"parts":rows,"warnings":warnings}))
 }
 
-fn active(family: &CreatureBlueprint, form: CreatureFormId) -> &CreatureBlueprint {
-    let Some(forms) = &family.variants else { return family };
+fn active(f: &CreatureBlueprint, form: CreatureFormId) -> &CreatureBlueprint {
+    let Some(v) = &f.variants else { return f };
     match form {
-        CreatureFormId::AdultFemale => family,
-        CreatureFormId::Baby => &forms.baby,
-        CreatureFormId::Pregnant => &forms.pregnant,
-        CreatureFormId::AdultMale => &forms.male,
-        CreatureFormId::Elder => &forms.elder,
+        CreatureFormId::AdultFemale => f,
+        CreatureFormId::Baby => &v.baby,
+        CreatureFormId::Pregnant => &v.pregnant,
+        CreatureFormId::AdultMale => &v.male,
+        CreatureFormId::Elder => &v.elder,
     }
 }
 
-pub(super) fn rig_summary(bp: &CreatureBlueprint) -> Value {
-    bp.design.rig.as_ref().map_or(Value::Null, |r|json!({"bones":r.bones,"vertices":r.skin.len(),
-"faces":bp.design.source.as_ref().map(|s|s.triangles.len()),"clips":r.animations.iter().map(|c|json!({"name":c.name,"keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()})).collect::<Vec<_>>() }))
-}
 pub(super) fn inspect(family: &CreatureBlueprint, form: CreatureFormId) -> Value {
     let bp = active(family, form);
-    let parts: Vec<_> = bp
-        .attachments
-        .iter()
-        .map(|a| {
-            json!({
-                "id":a.id, "part":a.part_id, "role":a.role,"anchor":a.anchor, "symmetry":a.symmetry,
-                "scale":a.scale, "rotation_xyz":a.rotation_xyz,
-                "tag":a.design.tag,"region":bp.design.region(a),"morph":a.design.morph,"pigment":a.design.pigment,
-                "surface":a.design.surface,"frame":a.design.frame,"flipped":a.design.flipped,"limb":a.limb_chain,
-                "joint_directions":a.design.joint_directions,
-                "tip_profile":a.design.tip_profile,
-                "vertices":a.design.source.as_ref().map(|s|s.vertices.len()),
-                "segments":a.limb_chain.as_ref().map(|c|c.segments.len())
-            })
-        })
-        .collect();
-    json!({"ok":true,"schema":bp.schema_version,"name":bp.name,"digest":family.digest_hex(),"form":form,"coat":bp.coat,
-        "rig":rig_summary(bp),
-        "forms":if family.variants.is_some(){5}else{1},"core":bp.core,
-        "body_vertices":bp.design.source.as_ref().map(|s|s.vertices.len()),"attachments":parts})
+    let rig = bp.design.rig.as_ref().map_or(Value::Null, |r| {
+        let clips: Vec<_> = r.animations.iter().map(|c| json!({"name":c.name,"keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()})).collect();
+        json!({"bones":r.bones,"vertices":r.skin.len(),"faces":bp.design.source.as_ref().map(|s|s.triangles.len()),"clips":clips})
+    });
+    let parts: Vec<_> = bp.attachments.iter().map(|a| json!({"id":a.id,"part":a.part_id,"role":a.role,"anchor":a.anchor,"symmetry":a.symmetry,"scale":a.scale,"rotation_xyz":a.rotation_xyz,"tag":a.design.tag,"region":bp.design.region(a),"morph":a.design.morph,"pigment":a.design.pigment,"surface":a.design.surface,"frame":a.design.frame,"flipped":a.design.flipped,"limb":a.limb_chain,"joint_directions":a.design.joint_directions,"tip_profile":a.design.tip_profile,"vertices":a.design.source.as_ref().map(|s|s.vertices.len()),"segments":a.limb_chain.as_ref().map(|c|c.segments.len())})).collect();
+    json!({"ok":true,"schema":bp.schema_version,"name":bp.name,"digest":family.digest_hex(),"form":form,"coat":bp.coat,"rig":rig,"forms":if family.variants.is_some(){5}else{1},"core":bp.core,"body_vertices":bp.design.source.as_ref().map(|s|s.vertices.len()),"attachments":parts})
 }
 
 pub(super) fn selected(bp: &CreatureBlueprint, id: Option<u32>) -> Result<PartBlueprint, String> {
-    if let Some(id) = id {
-        let a = bp.attachments.iter().find(|a| a.id == id).ok_or("Unknown attachment ID • use --inspect")?;
-        PartBlueprint::selected(&format!("{} • {}", bp.name, a.part_id), bp, a)
-    } else {
-        PartBlueprint::from_body(bp)
+    match id {
+        Some(id) => {
+            let a = bp.attachments.iter().find(|a| a.id == id).ok_or("Unknown attachment ID • use --inspect")?;
+            PartBlueprint::selected(&format!("{} • {}", bp.name, a.part_id), bp, a)
+        }
+        None => PartBlueprint::from_body(bp),
     }
     .map_err(|e| e.to_string())
 }
 
-/// Gather the editable sources and previews under one new directory.
-/// Publish only complete bundles, and never replace an earlier bundle.
 pub(super) fn bundle(
     bp: &CreatureBlueprint,
     form: CreatureFormId,
     dest: &Path,
     style: &StudioTheme,
 ) -> Result<(), String> {
-    use std::fs;
-    let dest = strip_trailing_seps(dest);
-    check_output_preflight(&dest, true)?;
-    let tmp = dest.with_file_name(format!(
-        ".ferracotta-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()
-    ));
-    fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let names = ["creature.json", "card.png", "rig.glb", "views.png", "manifest.json"];
-    let result = (|| {
-        for name in &names[..2] {
+    write_dir_atomic(dest, "ferracotta", "Choose an unused output directory", |tmp| {
+        for name in ["creature.json", "card.png"] {
             save_blueprint_with_theme(bp, &tmp.join(name), style)?;
         }
-        let selected = active(bp, form);
-        bevy_ferracotta::save_blueprint(selected, &tmp.join(names[2]))?;
-        fs::write(tmp.join(names[3]), view_sheet_with_theme(selected, 384, style)?).map_err(|e| e.to_string())?;
-        fs::write(tmp.join(names[4]), inspect(bp, form).to_string()).map_err(|e| e.to_string())?;
-        if path_exists_any(&dest)? {
-            return Err("Choose an unused output directory".into());
-        }
-        fs::rename(&tmp, &dest).map_err(|e| format!("{}: {e}", dest.display()))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&tmp);
-    }
-    result
+        let sel = active(bp, form);
+        bevy_ferracotta::save_blueprint(sel, &tmp.join("rig.glb"))?;
+        std::fs::write(tmp.join("views.png"), view_sheet_with_theme(sel, 384, style)?).map_err(|e| e.to_string())?;
+        std::fs::write(tmp.join("manifest.json"), inspect(bp, form).to_string()).map_err(|e| e.to_string())
+    })
+    .map(|_| ())
 }
 
-pub(super) enum Launch {
-    Done,
-    Start {
-        family: Box<CreatureBlueprint>,
-        save: PathBuf,
-        queued: Option<PathBuf>,
-        form: CreatureFormId,
-        receipt: Option<Value>,
-    },
-    Review(PathBuf, Box<import::Proposal>),
+pub(super) struct StartLaunch {
+    pub family: Box<CreatureBlueprint>,
+    pub save: PathBuf,
+    pub queued: Option<PathBuf>,
+    pub form: CreatureFormId,
+    pub receipt: Option<Value>,
+    pub proposal: Option<Box<import::Proposal>>,
 }
 
-pub(super) fn prepare(options: &Options, desktop: bool, style: &StudioTheme) -> Result<Launch, String> {
-    use bevy_ferracotta::{open_blueprint, save_part};
-    let dir = validated_root(options.library.clone(), desktop)?;
+pub(super) fn prepare(o: &Options, desktop: bool, style: &StudioTheme) -> Result<Option<StartLaunch>, String> {
+    use bevy_ferracotta::{editor::blender::Imported, open_blueprint, save_part};
+    let dir = validated_root(o.library.clone(), desktop)?;
     let lib = PartLibrary::new(&dir).with_theme(*style);
-    if options.list {
-        println!("{}", list(&lib, options.query.as_deref().unwrap_or(""))?);
-        return Ok(Launch::Done);
+    if o.list {
+        println!("{}", list(&lib, o.query.as_deref().unwrap_or(""))?);
+        return Ok(None);
     }
-    if options.schema {
+    if o.schema {
         let mut guide = ferracotta_core::edit::guide();
-        guide["starters"] = json!(starter_ids());
-        guide["commands"] = json!(HELP);
-        guide["model_import"] = import::guide();
+        (guide["starters"], guide["commands"], guide["model_import"]) =
+            (json!(starter_ids()), json!(HELP), import::guide());
         println!("{guide}");
-        return Ok(Launch::Done);
+        return Ok(None);
     }
-    let file_outputs = [options.export.as_ref(), options.sheet.as_ref(), options.capture.as_ref()];
-    for p in file_outputs.into_iter().flatten() {
-        check_output_preflight(p, false)?;
+    for (opt, is_dir) in
+        [(&o.export, false), (&o.sheet, false), (&o.capture, false), (&o.plan_out, false), (&o.bundle, true)]
+    {
+        if let Some(p) = opt {
+            check_output_preflight(p, is_dir)?;
+        }
     }
-    if let Some(p) = &options.bundle {
-        check_output_preflight(p, true)?;
-    }
-    if let Some(p) = &options.plan_out {
-        check_output_preflight(p, false)?;
-    }
-    if let Some(p) = &options.showcase {
+    if let Some(p) = &o.showcase {
         check_showcase_preflight(p)?;
     }
-    let outputs = [
-        options.export.as_ref(),
-        options.sheet.as_ref(),
-        options.capture.as_ref(),
-        options.bundle.as_ref(),
-        options.showcase.as_ref(),
-    ];
-    if let Some(p) = options.input.as_deref().filter(|p| suffix(p) == "fpart" && options.inspect) {
-        if outputs.iter().any(|p| p.is_some())
-            || options.apply.is_some()
-            || !options.add.is_empty()
-            || options.form.is_some()
-        {
-            return Err("Use --attach FILE.fpart with a creature to edit or export it".into());
-        }
+    let outputs = o.outputs();
+    let (has_output, scripted) = (outputs.iter().any(Option::is_some), o.apply.is_some() || !o.add.is_empty());
+    if let Some(p) = o.input.as_deref().filter(|p| suffix(p) == "fpart" && o.inspect) {
+        let bad = has_output || scripted || o.form.is_some();
+        reject(bad, "Use --attach FILE.fpart with a creature to edit or export it")?;
         let item = bevy_ferracotta::open_part(p)?;
-        let embed_depth = match item.part.anchor {
-            ferracotta_core::AttachmentAnchor::SdfSurface { embed_depth, .. } => Some(embed_depth),
-            _ => None,
+        let embed = if let AttachmentAnchor::SdfSurface { embed_depth, .. } = item.part.anchor {
+            Some(embed_depth)
+        } else {
+            None
         };
+        let v = item.part.design.source.as_ref().map(|s| s.vertices.len());
         println!(
             "{}",
-            json!({"ok":true,"name":item.name,"id":item.key(),"category":item.category(),
-            "tag":item.part.design.tag,"part":item.part.part_id,"scale":item.part.scale,
-            "symmetry":item.part.symmetry,"role":item.part.role,"frame":item.part.design.frame,
-            "embed_depth":embed_depth,"limb":item.part.limb_chain,
-            "vertices":item.part.design.source.as_ref().map(|s|s.vertices.len())})
+            json!({"ok":true,"name":item.name,"id":item.key(),"category":item.category(),"tag":item.part.design.tag,"part":item.part.part_id,"scale":item.part.scale,"symmetry":item.part.symmetry,"role":item.part.role,"frame":item.part.design.frame,"embed_depth":embed,"limb":item.part.limb_chain,"vertices":v})
         );
-        return Ok(Launch::Done);
+        return Ok(None);
     }
-    let headless =
-        options.smoke || options.inspect || options.showcase.is_some() || outputs.iter().any(|p| p.is_some());
-    let scripted = options.apply.is_some() || !options.add.is_empty();
-    let input = options.input.as_deref();
-    let deferred = !headless
-        && !scripted
-        && options.mode.is_none()
-        && !options.clean
-        && !options.review
-        && options.plan_in.is_none()
-        && options.plan_out.is_none();
-    let source = input.filter(|_| !deferred);
-    let model = source.is_some_and(is_model);
-    let part_out = options.export.as_deref().is_some_and(|p| suffix(p) == "fpart");
+    let headless = o.smoke || o.inspect || has_output;
+    let deferred = !(headless
+        || scripted
+        || o.mode.is_some()
+        || o.clean
+        || o.review
+        || o.plan_in.is_some()
+        || o.plan_out.is_some());
+    let source = o.input.as_deref().filter(|_| !deferred);
+    let (model, part_out) = (source.is_some_and(is_model), o.export.as_deref().is_some_and(|p| suffix(p) == "fpart"));
     let model_part = model
-        && (options.mode.as_deref() == Some("part")
-            || part_out && options.part_id.is_none() && options.mode.is_none() && !scripted);
-    let proposal = source.filter(|_| model).map(|p| import::prepare(p, model_part, options)).transpose()?;
+        && (o.mode.as_deref() == Some("part") || part_out && o.part_id.is_none() && o.mode.is_none() && !scripted);
+    let proposal = source.filter(|_| model).map(|p| import::prepare(p, model_part, o)).transpose()?;
     if let Some((draft, plan)) = &proposal {
-        if let Some(dest) = &options.plan_out {
+        if let Some(dest) = &o.plan_out {
             import::write_plan(dest, plan)?;
-            return Ok(Launch::Done);
+            return Ok(None);
         }
-        if options.review {
-            return Ok(Launch::Review(dir.join("creature_blueprint.json"), Box::new((draft.clone(), plan.clone()))));
+        if o.review {
+            return Ok(Some(StartLaunch {
+                family: Box::default(),
+                save: dir.join("creature_blueprint.json"),
+                queued: None,
+                form: CreatureFormId::AdultFemale,
+                receipt: None,
+                proposal: Some(Box::new((draft.clone(), plan.clone()))),
+            }));
         }
     }
-    use bevy_ferracotta::editor::blender::Imported;
     if let Some((draft, plan)) = proposal.as_ref().filter(|(_, p)| p.mode == ferracotta_core::ImportMode::Part) {
-        if options.export.is_some() && !part_out
+        let bad = outputs[1..].iter().any(Option::is_some)
+            || (o.export.is_some() && !part_out)
             || scripted
-            || options.sheet.is_some()
-            || options.bundle.is_some()
-            || options.capture.is_some()
-            || options.part_id.is_some()
-            || options.showcase.is_some()
-        {
-            return Err("A single part can be saved to .fpart or opened with --review".into());
-        }
-        let persist_lib = !options.dry && !options.inspect;
-        let Imported::Part(item) = (if persist_lib { lib.commit_import(draft, plan)? } else { draft.resolve(plan)? })
+            || o.part_id.is_some();
+        reject(bad, "A single part can be saved to .fpart or opened with --review")?;
+        let save_lib = !o.dry && !o.inspect;
+        let Imported::Part(item) = (if save_lib { lib.commit_import(draft, plan)? } else { draft.resolve(plan)? })
         else {
             unreachable!()
         };
-        if let Some(p) = &options.export {
+        if let Some(p) = &o.export {
             save_part(&item, p)?;
         }
+        let v = item.part.design.source.as_ref().map(|s| s.vertices.len());
         println!(
             "{}",
-            json!({"ok":true,"name":item.name,"tag":item.part.design.tag,"id":item.key(),"saved":persist_lib,"vertices":item.part.design.source.as_ref().map(|s|s.vertices.len())})
+            json!({"ok":true,"name":item.name,"tag":item.part.design.tag,"id":item.key(),"saved":save_lib,"vertices":v})
         );
-        return Ok(Launch::Done);
+        return Ok(None);
     }
-    let mut bp = if let Some(path) = source {
-        if let Some((draft, plan)) = &proposal {
+    let mut bp = match (source, &proposal) {
+        (Some(_), Some((draft, plan))) => {
             let Imported::Creature(mut data) = draft.resolve(plan)? else { unreachable!() };
             data.auto_generate_variants();
             *data
-        } else {
-            open_blueprint(path).map_err(|e| format!("Could not open {} • {e}", path.display()))?
         }
-    } else {
-        let id = options.starter.as_deref().unwrap_or("kilnivore");
-        if let Some(bp) = CreatureBlueprint::starter(id) {
-            bp
-        } else if samples().ids().any(|name| name == id) {
-            samples().open(id)?
-        } else {
-            return Err(format!("Choose a starter from {}", starter_ids().join(", ")));
+        (Some(path), None) => open_blueprint(path).map_err(|e| format!("Could not open {} • {e}", path.display()))?,
+        (None, _) => {
+            let id = o.starter.as_deref().unwrap_or("kilnivore");
+            CreatureBlueprint::starter(id)
+                .map(Ok)
+                .or_else(|| samples().ids().any(|n| n == id).then(|| samples().open(id)))
+                .unwrap_or_else(|| Err(format!("Choose a starter from {}", starter_ids().join(", "))))?
         }
     };
-    // Studio materializes the four additional forms before opening a
-    // document. Use the same snapshot for inspection, dry runs and writes
-    // so digest guards also work when dropping the file into Studio.
     if bp.variants.is_none() {
         bp.auto_generate_variants();
     }
-    let mut form = options.form.unwrap_or(CreatureFormId::AdultFemale);
-    let mut aliases = std::collections::BTreeMap::new();
-    let mut keep = vec![];
+    let (mut form, mut aliases, mut keep) =
+        (o.form.unwrap_or(CreatureFormId::AdultFemale), std::collections::BTreeMap::new(), vec![]);
     if scripted {
-        let edited = apply(&bp, options, &lib)?;
-        form = edited.form;
-        bp = edited.blueprint;
-        aliases = edited.aliases;
-        keep = edited.parts;
+        let edited = apply(&bp, o, &lib)?;
+        (form, bp, aliases, keep) = (edited.form, edited.blueprint, edited.aliases, edited.parts);
     }
     bp.validate().map_err(|e| e.to_string())?;
     let subject = active(&bp, form);
-    let extracted = if part_out { Some(selected(subject, options.part_id)?) } else { None };
+    let extracted = part_out.then(|| selected(subject, o.part_id)).transpose()?;
     let mut ids = vec![];
-    if !options.dry && !options.inspect {
+    if !o.dry && !o.inspect {
         if let Some((draft, plan)) = &proposal {
             lib.commit_import(draft, plan)?;
         }
@@ -525,7 +452,7 @@ pub(super) fn prepare(options: &Options, desktop: bool, style: &StudioTheme) -> 
             ids.push(lib.keep(item)?);
         }
     }
-    if let Some(path) = &options.export {
+    if let Some(path) = &o.export {
         if let Some(item) = extracted {
             save_part(&item, path)?;
         } else {
@@ -534,37 +461,38 @@ pub(super) fn prepare(options: &Options, desktop: bool, style: &StudioTheme) -> 
                 .map_err(|e| format!("Could not write {} • {e}", path.display()))?;
         }
     }
-    if let Some(path) = &options.bundle {
+    if let Some(path) = &o.bundle {
         bundle(&bp, form, path, style)?;
     }
-    if let Some(path) = &options.sheet {
-        let bytes = view_sheet_with_theme(subject, 384, style)?;
-        write_new_atomic(path, &bytes)?;
+    if let Some(path) = &o.sheet {
+        write_new_atomic(path, &view_sheet_with_theme(subject, 384, style)?)?;
     }
-    let receipt = if headless || scripted || options.mode.is_some() || options.plan_in.is_some() {
+    let receipt = (headless || scripted || o.mode.is_some() || o.plan_in.is_some()).then(|| {
         let mut report = inspect(&bp, form);
-        report["aliases"] = json!(aliases);
-        report["stored_parts"] = json!(ids);
-        report["dry_run"] = json!(options.dry);
+        (report["aliases"], report["stored_parts"], report["dry_run"]) = (json!(aliases), json!(ids), json!(o.dry));
         if let Some(path) = outputs.iter().find_map(|p| *p) {
             report["output"] = json!(path.to_string_lossy());
         }
-        Some(report)
-    } else {
-        None
-    };
-    if options.capture.is_none() && options.showcase.is_none() && !options.smoke {
+        report
+    });
+    let auto_win = o.capture.is_some() || o.showcase.is_some() || o.smoke;
+    if !auto_win {
         if let Some(report) = &receipt {
             println!("{report}");
-            return Ok(Launch::Done);
+            return Ok(None);
         }
     }
-    let save =
-        if (options.capture.is_some() || options.smoke || options.showcase.is_some()) && options.library.is_none() {
-            PathBuf::from("creature_blueprint.json")
-        } else {
-            dir.join("creature_blueprint.json")
-        };
-    Ok(Launch::Start { family: Box::new(bp), save, queued: options.input.clone().filter(|_| deferred), form, receipt })
+    let save = if auto_win && o.library.is_none() {
+        PathBuf::from("creature_blueprint.json")
+    } else {
+        dir.join("creature_blueprint.json")
+    };
+    Ok(Some(StartLaunch {
+        family: Box::new(bp),
+        save,
+        queued: o.input.clone().filter(|_| deferred),
+        form,
+        receipt,
+        proposal: None,
+    }))
 }
-

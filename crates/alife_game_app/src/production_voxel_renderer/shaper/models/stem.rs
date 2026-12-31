@@ -7,12 +7,8 @@ use bevy::{
     shape::{Aabb3d, Ray3d, RayCast3d},
 };
 
-
 pub(super) fn install(app: &mut App) {
-    app.add_systems(
-        Update,
-        sample.in_set(ProductionVoxelPresentationSet::Input).before(input).run_if(menu::world_input_allowed),
-    );
+    app.add_systems(Update, sample.in_set(PresentationSet::Input).before(input).run_if(menu::world_input_allowed));
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +131,7 @@ fn sample(
     mouse: Res<ButtonInput<MouseButton>>,
     mut events: MessageReader<bevy::window::WindowEvent>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
-    view: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+    view: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
     mut stems: Stems,
 ) {
     let pressed = mouse.just_pressed(MouseButton::Left);

@@ -93,11 +93,7 @@ impl SpineSdf {
                         .with_stretch([1.0, 0.95, 0.95]),
                     SpineNode::new([0.0, 0.62 * spine_scale[1], 0.0], 0.21 * spine_scale[0]),
                     SpineNode::new([0.0, 0.88 * spine_scale[1], -0.02], 0.13),
-                    SpineNode::new([0.0, 1.02 * spine_scale[1], -0.06], 0.19).with_stretch([
-                        head_scale[0],
-                        head_scale[1],
-                        head_scale[2],
-                    ]),
+                    SpineNode::new([0.0, 1.02 * spine_scale[1], -0.06], 0.19).with_stretch(head_scale),
                 ];
                 Self::new(nodes, 0.12)
             }
@@ -111,16 +107,10 @@ impl SpineSdf {
             return sdf;
         }
 
-        // Solve neutral idle limb bone directions so each smooth-min shoulder/hip/tail collar
-        // aligns 100% collinearly with the actual upper limb segment (zero misplaced bulges!).
         let neutral_pose = crate::ik::solve_creature_pose(blueprint, crate::ik::AnimationActivity::Idle, 0.0, 0.0, 0.0);
-
         let mut collars = Vec::new();
         for att in &blueprint.attachments {
-            let Some(chain) = &att.limb_chain else {
-                continue;
-            };
-            let Some(first_seg) = chain.segments.first() else {
+            let Some(first_seg) = att.limb_chain.as_ref().and_then(|c| c.segments.first()) else {
                 continue;
             };
             if matches!(att.anchor, AttachmentAnchor::LimbJoint { .. }) {
@@ -130,19 +120,14 @@ impl SpineSdf {
             let base_r = (first_seg.start_radius * mean_scale * 1.06).clamp(0.028, 0.24);
             let collar_len = (first_seg.length * mean_scale * 0.26).clamp(0.03, 0.10);
             let k = (base_r * 0.68).clamp(0.03, 0.10);
-
             for (slot, solved) in neutral_pose.limbs.iter().enumerate().filter(|(_, l)| l.attachment_id == att.id) {
                 if solved.joints.len() < 2 {
                     continue;
                 }
                 sdf.collar_bones.push(slot);
-                let root = solved.joints[0];
-                let next = solved.joints[1];
+                let (root, next) = (solved.joints[0], solved.joints[1]);
                 let dir = normalize_or(sub(next, root), [0.0, -1.0, 0.0]);
                 if att.role == PartRole::ManipulatorLimb {
-                    // Girdle from the chest to the acromion, then a rounded
-                    // deltoid tapering into the upper arm. The shoulder stays
-                    // rooted on the torso when the animated arm swings up.
                     let outward = sdf.normal(root);
                     let cap = add(root, scale(outward, base_r * 0.21));
                     let inner = add(sub(root, scale(outward, base_r * 0.94)), [0., base_r * 0.35, 0.]);
@@ -157,7 +142,6 @@ impl SpineSdf {
                     continue;
                 }
                 if att.role == PartRole::LocomotionLimb {
-                    // A fuller rearward haunch flows into a narrower femur.
                     let crest = add(root, [0., base_r * 0.52, base_r * 0.28]);
                     let belly = add(root, scale(dir, collar_len * 1.38));
                     collars.push((
@@ -167,25 +151,19 @@ impl SpineSdf {
                     ));
                     continue;
                 }
-                // Embed base slightly inward along -dir so smooth-min creates a clean anatomical socket.
                 let inner_base = sub(root, scale(dir, base_r * 0.30));
-                let outer_tip = add(root, scale(dir, collar_len));
-                collars.push((SpineNode::new(inner_base, base_r * 1.04), SpineNode::new(outer_tip, base_r * 0.86), k));
+                collars.push((
+                    SpineNode::new(inner_base, base_r * 1.04),
+                    SpineNode::new(add(root, scale(dir, collar_len)), base_r * 0.86),
+                    k,
+                ));
             }
         }
-
-        if !collars.is_empty() {
-            for (a, b, k) in &collars {
-                let pad = *k * 0.55;
-                for n in [a, b] {
-                    let ext =
-                        [n.radius * n.stretch[0] + pad, n.radius * n.stretch[1] + pad, n.radius * n.stretch[2] + pad];
-                    sdf.bounds_min = min3(sdf.bounds_min, sub(n.position, ext));
-                    sdf.bounds_max = max3(sdf.bounds_max, add(n.position, ext));
-                }
-            }
-            sdf.limb_collars = collars;
+        for (a, b, k) in &collars {
+            expand_bounds(&mut sdf.bounds_min, &mut sdf.bounds_max, a, *k * 0.55);
+            expand_bounds(&mut sdf.bounds_min, &mut sdf.bounds_max, b, *k * 0.55);
         }
+        sdf.limb_collars = collars;
         sdf
     }
 
@@ -203,21 +181,12 @@ impl SpineSdf {
             }
         }
 
-        let mut bmin = [f32::INFINITY; 3];
-        let mut bmax = [f32::NEG_INFINITY; 3];
-        let blend_pad = smooth_k * 0.5;
+        let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for n in &nodes {
-            let ext = [
-                n.radius * n.stretch[0] + blend_pad,
-                n.radius * n.stretch[1] + blend_pad,
-                n.radius * n.stretch[2] + blend_pad,
-            ];
-            bmin = min3(bmin, sub(n.position, ext));
-            bmax = max3(bmax, add(n.position, ext));
+            expand_bounds(&mut bmin, &mut bmax, n, smooth_k * 0.5);
         }
         if !all_finite(bmin) || !all_finite(bmax) {
-            bmin = [-0.5; 3];
-            bmax = [0.5; 3];
+            (bmin, bmax) = ([-0.5; 3], [0.5; 3]);
         }
 
         Self {
@@ -266,17 +235,11 @@ impl SpineSdf {
                     *v *= scale;
                 }
             } else {
-                w[0] = keep;
-                w[1] = 0.0;
-                w[2] = 0.0;
+                (w[0], w[1], w[2]) = (keep, 0.0, 0.0);
             }
             w[3] = strongest;
             idx[3] = (self.nodes.len() + slot) as u16;
         }
-    }
-
-    pub fn limb_collar_count(&self) -> usize {
-        self.limb_collars.len()
     }
 
     pub fn nodes(&self) -> &[SpineNode] {
@@ -291,8 +254,12 @@ impl SpineSdf {
         (self.bounds_min, self.bounds_max)
     }
 
-    pub fn spine_length(&self) -> f32 {
-        self.nodes.windows(2).map(|w| distance(w[0].position, w[1].position)).sum()
+    #[inline]
+    fn blend_collars(&self, mut acc: f32, p: [f32; 3]) -> f32 {
+        for (a, b, k) in &self.limb_collars {
+            acc = smin_poly(acc, sd_tapered_capsule(p, a, b).0, *k).0;
+        }
+        acc
     }
 
     /// Evaluate the scalar signed distance at point `p` (negative inside, positive outside).
@@ -302,25 +269,15 @@ impl SpineSdf {
             return 1.0;
         }
         if self.nodes.len() == 1 {
-            return sd_stretched_sphere(p, &self.nodes[0]);
+            return sd_stretched(p, self.nodes[0].position, self.nodes[0].radius, self.nodes[0].stretch);
         }
 
         let mut acc = f32::INFINITY;
         for i in 0..self.nodes.len() - 1 {
-            let (seg_d, _) = sd_tapered_capsule(p, &self.nodes[i], &self.nodes[i + 1]);
-            if i == 0 {
-                acc = seg_d;
-            } else {
-                let (blended, _) = smin_poly(acc, seg_d, self.smooth_k);
-                acc = blended;
-            }
+            let seg_d = sd_tapered_capsule(p, &self.nodes[i], &self.nodes[i + 1]).0;
+            acc = if i == 0 { seg_d } else { smin_poly(acc, seg_d, self.smooth_k).0 };
         }
-        for (a, b, k) in &self.limb_collars {
-            let (collar_d, _) = sd_tapered_capsule(p, a, b);
-            let (blended, _) = smin_poly(acc, collar_d, *k);
-            acc = blended;
-        }
-        acc
+        self.blend_collars(acc, p)
     }
 
     /// Evaluate signed distance along with normalized spine skinning weights and spine `u`.
@@ -376,12 +333,7 @@ impl SpineSdf {
             }
         }
 
-        // Blend limb root collars into the sampled distance as well.
-        for (a, b, k) in &self.limb_collars {
-            let (collar_d, _) = sd_tapered_capsule(p, a, b);
-            let (blended, _) = smin_poly(acc, collar_d, *k);
-            acc = blended;
-        }
+        acc = self.blend_collars(acc, p);
 
         // Keep top 4 node weights and normalize.
         let mut ranked: [(u16, f32); 16] = std::array::from_fn(|idx| (idx as u16, raw_weights[idx]));
@@ -508,12 +460,12 @@ impl SpineSdf {
             }
         }
         let (center, r, roll, _) = self.cage_frame(u);
-        let unroll = |[x, y, z]: [f32; 3]| {
-            let (s, c) = roll.sin_cos();
-            [c * x - s * z, y, s * x + c * z]
-        };
-        let d = unroll(sub(p, center));
-        AttachmentAnchor::Cage { u, offset: std::array::from_fn(|i| d[i] / r[i].max(0.001)), normal: unroll(normal) }
+        let d = rot_y(sub(p, center), -roll);
+        AttachmentAnchor::Cage {
+            u,
+            offset: std::array::from_fn(|i| d[i] / r[i].max(0.001)),
+            normal: rot_y(normal, -roll),
+        }
     }
 
     fn cage_frame(&self, u: f32) -> ([f32; 3], [f32; 3], f32, u8) {
@@ -586,8 +538,7 @@ impl SpineSdf {
                 let surface = self.nearest_surface(add(center, scale(dir, dist)));
                 let normal = self.normal(surface);
                 let z_scale = if part_scale[2].is_finite() { part_scale[2].clamp(0.25, 2.5) } else { 1.0 };
-                let effective_embed = *embed_depth * z_scale;
-                let mut pos = sub(surface, scale(normal, effective_embed));
+                let mut pos = sub(surface, scale(normal, *embed_depth * z_scale));
                 if symmetry == SymmetryMode::Centerline {
                     pos[0] = 0.0;
                 }
@@ -595,16 +546,11 @@ impl SpineSdf {
             }
             AttachmentAnchor::Cage { u, offset, normal } => {
                 let (center, r, roll, spine_segment) = self.cage_frame(*u);
-                let rotate = |[x, y, z]: [f32; 3]| {
-                    let (s, c) = roll.sin_cos();
-                    [c * x + s * z, y, -s * x + c * z]
-                };
-                let mut position = add(center, rotate(std::array::from_fn(|i| r[i] * offset[i])));
-                let mut n = normalize_or(rotate(*normal), [0., 0., 1.]);
+                let mut position = add(center, rot_y(std::array::from_fn(|i| r[i] * offset[i]), roll));
+                let mut n = normalize_or(rot_y(*normal, roll), [0., 0., 1.]);
                 if symmetry == SymmetryMode::Centerline {
                     position[0] = 0.;
-                    n[0] = 0.;
-                    n = normalize_or(n, [0., 0., 1.]);
+                    n = normalize_or([0., n[1], n[2]], [0., 0., 1.]);
                 }
                 ResolvedAttachmentPoint { position, normal: n, spine_segment, mirrored: false }
             }
@@ -621,12 +567,7 @@ impl SpineSdf {
                     mirrored: false,
                 }
             }
-            AttachmentAnchor::LimbJoint { .. } | AttachmentAnchor::PartSurface { .. } => {
-                // LimbJoint and PartSurface attachments are resolved dynamically
-                // (see `ik::resolve_attachment_points` / `ik::resolve_limb_joint_points`).
-                // Return empty here for torso-only queries.
-                return Vec::new();
-            }
+            AttachmentAnchor::LimbJoint { .. } | AttachmentAnchor::PartSurface { .. } => return Vec::new(),
         };
 
         match symmetry {
@@ -642,52 +583,25 @@ impl SpineSdf {
             SymmetryMode::Centerline | SymmetryMode::Single => vec![base],
         }
     }
+}
 
-    /// Estimate enclosed volume (m^3) and center of mass via voxel quadrature.
-    pub fn estimate_volume_and_centroid(&self, resolution: u32) -> (f32, [f32; 3]) {
-        let res = resolution.clamp(8, 48);
-        let extra_pad = if self.nodes.len() > 2 { self.smooth_k.max(0.0) * 0.5 } else { 0.0 };
-        let pad = [0.08 + extra_pad; 3];
-        let bmin = sub(self.bounds_min, pad);
-        let bmax = add(self.bounds_max, pad);
-        let size = sub(bmax, bmin);
-        let step = [size[0] / res as f32, size[1] / res as f32, size[2] / res as f32];
-        let cell_vol = step[0] * step[1] * step[2];
-
-        let mut volume = 0.0f32;
-        let mut weighted_pos = [0.0f32; 3];
-
-        for z in 0..res {
-            let pz = bmin[2] + (z as f32 + 0.5) * step[2];
-            for y in 0..res {
-                let py = bmin[1] + (y as f32 + 0.5) * step[1];
-                for x in 0..res {
-                    let px = bmin[0] + (x as f32 + 0.5) * step[0];
-                    if self.eval([px, py, pz]) < 0.0 {
-                        volume += cell_vol;
-                        weighted_pos[0] += px * cell_vol;
-                        weighted_pos[1] += py * cell_vol;
-                        weighted_pos[2] += pz * cell_vol;
-                    }
-                }
-            }
-        }
-
-        if volume > 1.0e-6 {
-            (volume, scale(weighted_pos, 1.0 / volume))
-        } else {
-            let center = lerp3(self.bounds_min, self.bounds_max, 0.5);
-            (0.0, center)
-        }
-    }
+fn expand_bounds(bmin: &mut [f32; 3], bmax: &mut [f32; 3], n: &SpineNode, pad: f32) {
+    let ext = [n.radius * n.stretch[0] + pad, n.radius * n.stretch[1] + pad, n.radius * n.stretch[2] + pad];
+    *bmin = min3(*bmin, sub(n.position, ext));
+    *bmax = max3(*bmax, add(n.position, ext));
 }
 
 #[inline]
-fn sd_stretched_sphere(p: [f32; 3], node: &SpineNode) -> f32 {
-    let rel = sub(p, node.position);
-    let q = [rel[0] / node.stretch[0], rel[1] / node.stretch[1], rel[2] / node.stretch[2]];
-    let min_stretch = node.stretch[0].min(node.stretch[1]).min(node.stretch[2]);
-    (len(q) - node.radius) * min_stretch
+fn rot_y([x, y, z]: [f32; 3], angle: f32) -> [f32; 3] {
+    let (s, c) = angle.sin_cos();
+    [c * x + s * z, y, -s * x + c * z]
+}
+
+#[inline]
+fn sd_stretched(p: [f32; 3], center: [f32; 3], radius: f32, stretch: [f32; 3]) -> f32 {
+    let rel = sub(p, center);
+    let q = [rel[0] / stretch[0], rel[1] / stretch[1], rel[2] / stretch[2]];
+    (len(q) - radius) * stretch[0].min(stretch[1]).min(stretch[2])
 }
 
 /// Smooth tapered capsule with anisotropic ellipsoid stretch between two spine nodes.
@@ -698,19 +612,12 @@ fn sd_tapered_capsule(p: [f32; 3], a: &SpineNode, b: &SpineNode) -> (f32, f32) {
     let ba_dot = dot(ba, ba);
     let t = if ba_dot > 1.0e-7 { (dot(pa, ba) / ba_dot).clamp(0.0, 1.0) } else { 0.0 };
     let closest = add(a.position, scale(ba, t));
-    // Ease just the thickness into the end caps. Linear taper meeting
-    // a spherical cap at a nonzero slope leaves a visible hard ridge.
-    // Keep the axial coordinate itself linear for picking and skinning.
+    // Ease thickness into end caps to avoid slope ridges while keeping axial t linear.
     let end = t.min(1. - t);
     let u = (end / 0.25).min(1.);
     let eased = end * u * (2. - u);
     let profile = if t <= 0.5 { eased } else { 1. - eased };
-    let radius = lerp(a.radius, b.radius, profile);
-    let stretch = lerp3(a.stretch, b.stretch, profile);
-    let rel = sub(p, closest);
-    let q = [rel[0] / stretch[0], rel[1] / stretch[1], rel[2] / stretch[2]];
-    let min_stretch = stretch[0].min(stretch[1]).min(stretch[2]);
-    ((len(q) - radius) * min_stretch, t)
+    (sd_stretched(p, closest, lerp(a.radius, b.radius, profile), lerp3(a.stretch, b.stretch, profile)), t)
 }
 
 fn ray_aabb_intersect(origin: [f32; 3], dir: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> Option<(f32, f32)> {
@@ -738,11 +645,7 @@ fn ray_aabb_intersect(origin: [f32; 3], dir: [f32; 3], bmin: [f32; 3], bmax: [f3
             }
         }
     }
-    if tmax < 0.0 {
-        None
-    } else {
-        Some((tmin, tmax))
-    }
+    (tmax >= 0.0).then_some((tmin, tmax))
 }
 
 /// Canonical fallback socket offsets in right-handed Y-up `-Z` forward space.

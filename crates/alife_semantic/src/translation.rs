@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use alife_core::{
-    Confidence, LanguageCodebookV1, LanguageTokenId, NovelLanguageToken, ScaffoldContractError, SpeechActKind,
+    Confidence, ContractError, ContractResult, LanguageCodebookV1, LanguageTokenId, NovelLanguageToken, SpeechActKind,
     SpeechMotorPayload, SpeechTranslationInput, SpeechTranslationReceipt, SpeechTranslationRequest,
     SurfaceTokenBinding, Validate,
 };
@@ -26,24 +26,18 @@ pub struct BoundedSpeechTranslator {
 }
 
 impl BoundedSpeechTranslator {
-    pub fn new(
-        model_identity: impl Into<String>,
-        assistance: TranslationAssistance,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new(model_identity: impl Into<String>, assistance: TranslationAssistance) -> ContractResult<Self> {
         let model_identity = model_identity.into();
-        if model_identity.trim().is_empty()
-            || model_identity.chars().count() > 128
-            || assistance == TranslationAssistance::SlmAssisted
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+        alife_core::bail_if!(
+            model_identity.trim().is_empty()
+                || model_identity.chars().count() > 128
+                || assistance == TranslationAssistance::SlmAssisted,
+            ContractError::ScalarOutOfRange
+        );
         Ok(Self { model_identity })
     }
 
-    pub fn translate(
-        &self,
-        request: &SpeechTranslationRequest,
-    ) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    pub fn translate(&self, request: &SpeechTranslationRequest) -> ContractResult<SpeechTranslationReceipt> {
         self.translate_with_reserved_mask(request, 0)
     }
 
@@ -51,7 +45,7 @@ impl BoundedSpeechTranslator {
         &self,
         request: &SpeechTranslationRequest,
         reserved_novel_mask: u64,
-    ) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    ) -> ContractResult<SpeechTranslationReceipt> {
         request.validate_contract()?;
         let codebook = LanguageCodebookV1::canonical();
         let (literal_tokens, novel_tokens, rendered_words, uncertain) = match &request.input {
@@ -81,9 +75,7 @@ impl BoundedSpeechTranslator {
                     };
                     literal_tokens.push(token);
                 }
-                if literal_tokens.is_empty() {
-                    return Err(ScaffoldContractError::InvalidPerceptionFrame);
-                }
+                alife_core::bail_if!(literal_tokens.is_empty(), ContractError::InvalidPerceptionFrame);
                 let rendered: Vec<_> = literal_tokens.iter().map(|&t| codebook.pronounceable_symbol(t)).collect();
                 let uncertain = !novel_tokens.is_empty();
                 (literal_tokens, novel_tokens, rendered, uncertain)
@@ -133,7 +125,7 @@ impl BoundedSpeechTranslator {
     pub fn translate_natural_english(
         &self,
         request: &SpeechTranslationRequest,
-    ) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    ) -> ContractResult<SpeechTranslationReceipt> {
         self.translate_natural_english_with_reserved_mask(request, 0)
     }
 
@@ -141,7 +133,7 @@ impl BoundedSpeechTranslator {
         &self,
         request: &SpeechTranslationRequest,
         reserved_novel_mask: u64,
-    ) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+    ) -> ContractResult<SpeechTranslationReceipt> {
         match &request.input {
             SpeechTranslationInput::PlayerText { text } => {
                 let normalized = normalize_creature_english_words_with_bindings(text, &request.known_bindings);
@@ -473,19 +465,7 @@ fn resolve_known_english_inflection(w: &str, is_known: &impl Fn(&str) -> bool) -
             None
         }
     }
-    if let Some(stem) = w.strip_suffix("ies").filter(|s| s.len() >= 2) {
-        let cand = format!("{stem}y");
-        if is_known(&cand) {
-            return Some(cand);
-        }
-    }
-    if let Some(stem) = w.strip_suffix("ied").filter(|s| s.len() >= 2) {
-        let cand = format!("{stem}y");
-        if is_known(&cand) {
-            return Some(cand);
-        }
-    }
-    for suffix in ["iest", "ier"] {
+    for suffix in ["ies", "ied", "iest", "ier"] {
         if let Some(stem) = w.strip_suffix(suffix).filter(|s| s.len() >= 2) {
             let cand = format!("{stem}y");
             if is_known(&cand) {
@@ -511,35 +491,7 @@ fn resolve_known_english_inflection(w: &str, is_known: &impl Fn(&str) -> bool) -
             return Some(stem.to_string());
         }
     }
-    if let Some(stem) = w.strip_suffix("ing").filter(|s| s.len() >= 3) {
-        if is_known(stem) {
-            return Some(stem.to_string());
-        }
-        let with_e = format!("{stem}e");
-        if is_known(&with_e) {
-            return Some(with_e);
-        }
-        if let Some(short) = undoubled(stem) {
-            if is_known(short) {
-                return Some(short.to_string());
-            }
-        }
-    }
-    if let Some(stem) = w.strip_suffix("ed").filter(|s| s.len() >= 3) {
-        if is_known(stem) {
-            return Some(stem.to_string());
-        }
-        let with_e = format!("{stem}e");
-        if is_known(&with_e) {
-            return Some(with_e);
-        }
-        if let Some(short) = undoubled(stem) {
-            if is_known(short) {
-                return Some(short.to_string());
-            }
-        }
-    }
-    for suffix in ["est", "er"] {
+    for suffix in ["ing", "ed", "est", "er"] {
         if let Some(stem) = w.strip_suffix(suffix).filter(|s| s.len() >= 3) {
             if is_known(stem) {
                 return Some(stem.to_string());
@@ -548,10 +500,8 @@ fn resolve_known_english_inflection(w: &str, is_known: &impl Fn(&str) -> bool) -
             if is_known(&with_e) {
                 return Some(with_e);
             }
-            if let Some(short) = undoubled(stem) {
-                if is_known(short) {
-                    return Some(short.to_string());
-                }
+            if let Some(short) = undoubled(stem).filter(|s| is_known(s)) {
+                return Some(short.to_string());
             }
         }
     }
@@ -612,7 +562,7 @@ impl Default for LlamaCppSpeechTranslationConfig {
 
 #[cfg(feature = "local-llamacpp")]
 impl LlamaCppSpeechTranslationConfig {
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate(&self) -> ContractResult<()> {
         validate_llamacpp_base(&self.host, self.port, &self.model, self.timeout_ms, 30_000, self.num_predict, 256)
     }
 }
@@ -625,7 +575,7 @@ pub struct LlamaCppSpeechTranslator {
 
 #[cfg(feature = "local-llamacpp")]
 impl LlamaCppSpeechTranslator {
-    pub fn new(config: LlamaCppSpeechTranslationConfig) -> Result<Self, ScaffoldContractError> {
+    pub fn new(config: LlamaCppSpeechTranslationConfig) -> ContractResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
@@ -693,18 +643,16 @@ impl LlamaCppSpeechTranslator {
         match &request.input {
             SpeechTranslationInput::PlayerText { text } => {
                 let words = output.normalized_words.ok_or("player translation omitted normalized_words")?;
-                if output.rendered_words.is_some()
-                    || words.is_empty()
-                    || words.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
-                {
-                    return Err("player translation returned the wrong bounded shape".into());
-                }
+                alife_core::bail_if!(
+                    output.rendered_words.is_some()
+                        || words.is_empty()
+                        || words.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS),
+                    "player translation returned the wrong bounded shape".into()
+                );
                 let mut source = normalize_creature_english_words_with_bindings(text, &request.known_bindings);
                 source.truncate(usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS));
                 let norm: Vec<_> = words.into_iter().map(|w| normalize_model_word(&w)).collect::<Result<_, _>>()?;
-                if norm != source {
-                    return Err("local model changed the player's words".into());
-                }
+                alife_core::bail_if!(norm != source, "local model changed the player's words".into());
             }
             SpeechTranslationInput::CreatureTokens { tokens } => {
                 let words = output.rendered_words.ok_or("creature translation omitted rendered_words")?;
@@ -713,9 +661,7 @@ impl LlamaCppSpeechTranslator {
                 }
                 let norm: Vec<_> = words.into_iter().map(|w| normalize_model_word(&w)).collect::<Result<_, _>>()?;
                 let expected = receipt.rendered_text.strip_prefix("[uncertain] ").unwrap_or(&receipt.rendered_text);
-                if norm.join(" ") != expected {
-                    return Err("local model changed the creature's words".into());
-                }
+                alife_core::bail_if!(norm.join(" ") != expected, "local model changed the creature's words".into());
             }
         }
         receipt.model_identity = self.config.model.clone();
@@ -759,7 +705,7 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn allocate_novel_token(surface: &str, used_mask: &mut u64) -> Result<LanguageTokenId, ScaffoldContractError> {
+fn allocate_novel_token(surface: &str, used_mask: &mut u64) -> ContractResult<LanguageTokenId> {
     let mut hash = 0x811c_9dc5_u32;
     for &b in surface.as_bytes() {
         hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
@@ -773,7 +719,7 @@ fn allocate_novel_token(surface: &str, used_mask: &mut u64) -> Result<LanguageTo
             return LanguageTokenId::new(129 + slot);
         }
     }
-    Err(ScaffoldContractError::InvalidPerceptionFrame)
+    Err(ContractError::InvalidPerceptionFrame)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -795,4 +741,3 @@ impl LanguageEvaluationScores {
         }
     }
 }
-

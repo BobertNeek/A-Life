@@ -53,48 +53,50 @@ impl Grip {
         }
     }
 
-    fn apply(self, before: &CreatureBlueprint, bp: &mut CreatureBlueprint, factor: f32) -> Option<f32> {
+    fn apply(self, before: &CreatureBlueprint, bp: &mut CreatureBlueprint, factor: f32) -> bool {
         if let Target::Node(index) = self.target {
             let (BodyCore::SdfSpine { nodes: original, .. }, BodyCore::SdfSpine { nodes, .. }) =
                 (&before.core, &mut bp.core)
             else {
-                return None;
+                return false;
             };
-            let (old, node) = (original.get(index)?, nodes.get_mut(index)?);
-            return Some(if let Some(i) = self.axis {
+            let (Some(old), Some(node)) = (original.get(index), nodes.get_mut(index)) else { return false };
+            if let Some(i) = self.axis {
                 node.stretch[i] = (old.stretch[i] * factor).clamp(0.35, 2.75);
-                node.stretch[i]
             } else {
                 node.radius = (old.radius * factor).clamp(MIN_NODE_RADIUS, MAX_NODE_RADIUS);
-                node.radius
-            });
+            }
+            return true;
         }
-        let (Target::Part(id) | Target::Joint(id, _)) = self.target else { return None };
-        let initial = before.attachments.iter().find(|a| a.id == id)?;
-        let part = bp.attachments.iter_mut().find(|a| a.id == id)?;
+        let (Target::Part(id) | Target::Joint(id, _)) = self.target else { return false };
+        let (Some(initial), Some(part)) =
+            (before.attachments.iter().find(|a| a.id == id), bp.attachments.iter_mut().find(|a| a.id == id))
+        else {
+            return false;
+        };
         if let Target::Joint(_, joint) = self.target {
-            let original = &initial.limb_chain.as_ref()?.segments;
-            let segments = &mut part.limb_chain.as_mut()?.segments;
-            // Adjacent bones share a joint but may have subtly different
-            // radii. Preserve that taper, including when undoing a drag.
-            let mut value = None;
+            let (Some(orig), Some(chain)) = (&initial.limb_chain, &mut part.limb_chain) else { return false };
+            let mut applied = false;
             if joint > 0 {
-                let r = (original.get(joint - 1)?.end_radius * factor).clamp(0.012, 0.40);
-                segments.get_mut(joint - 1)?.end_radius = r;
-                value = Some(r);
+                let (Some(o), Some(s)) = (orig.segments.get(joint - 1), chain.segments.get_mut(joint - 1)) else {
+                    return false;
+                };
+                s.end_radius = (o.end_radius * factor).clamp(0.012, 0.40);
+                applied = true;
             }
-            if let Some(seg) = segments.get_mut(joint) {
-                seg.start_radius = (original.get(joint)?.start_radius * factor).clamp(0.015, 0.40);
-                value = Some(seg.start_radius);
+            if let Some(seg) = chain.segments.get_mut(joint) {
+                let Some(o) = orig.segments.get(joint) else { return false };
+                seg.start_radius = (o.start_radius * factor).clamp(0.015, 0.40);
+                applied = true;
             }
-            return value;
+            return applied;
         }
         for (i, s) in part.scale.iter_mut().enumerate() {
             if self.axis.is_none_or(|a| a == i) {
                 *s = (initial.scale[i] * factor).clamp(MIN_SCALE, MAX_SCALE);
             }
         }
-        Some(part.scale[self.axis.unwrap_or(0)])
+        true
     }
 }
 
@@ -146,7 +148,9 @@ pub(super) fn scroll(
         return true;
     }
     let before = bp.blueprint.clone();
-    let Some(_) = grip.apply(&before, &mut bp.blueprint, (lines * 0.10).exp()) else { return false };
+    if !grip.apply(&before, &mut bp.blueprint, (lines * 0.10).exp()) {
+        return false;
+    }
     if before == bp.blueprint {
         return true;
     }
@@ -190,33 +194,21 @@ impl ScaleDrag {
         Self { grip, start, before: bp.clone(), changed: false }
     }
 
-    pub(super) fn update(
-        &mut self,
-        cursor: Vec2,
-        history: &mut StudioHistory,
-        bp: &mut CreatureBlueprint,
-    ) -> Option<String> {
+    pub(super) fn update(&mut self, cursor: Vec2, history: &mut StudioHistory, bp: &mut CreatureBlueprint) -> bool {
         let pixels = (cursor - self.start).dot(self.grip.direction());
         if !pixels.is_finite() || (!self.changed && pixels.abs() < 3.0) {
-            return None;
+            return false;
         }
         let factor = (pixels / 82.0).exp2();
-        // Holding a grip past its limit clamps to the same value every frame.
-        // Only a real change records undo and asks the caller to remesh.
         let previous = bp.clone();
-        let value = self.grip.apply(&self.before, bp, factor)?;
-        if *bp == previous {
-            return None;
+        if !self.grip.apply(&self.before, bp, factor) || *bp == previous {
+            return false;
         }
         if !self.changed {
             history.push(self.before.clone());
             self.changed = true;
         }
-        let units = match (self.grip.target, self.grip.axis) {
-            (Target::Joint(..) | Target::Node(_), None) => " m",
-            _ => "x",
-        };
-        Some(format!("{}  {value:.3}{units}   |   Drag outward to grow, inward to shrink", self.grip.label()))
+        true
     }
 }
 
@@ -371,4 +363,3 @@ pub(super) fn draw(
         }
     }
 }
-

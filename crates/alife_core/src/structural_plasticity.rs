@@ -1,8 +1,4 @@
 //! Bounded core-side structural plasticity used by the neural runtime.
-//!
-//! Growth is driven by bounded local evidence, not by a scan over absent neuron
-//! pairs. Accepted edges are consumed by `compute` and persisted with the exact
-//! cognitive checkpoint.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,18 +41,17 @@ impl Default for StructuralPlasticityConfig {
 
 impl StructuralPlasticityConfig {
     fn validate(self) -> Result<(), StructuralPlasticityError> {
-        if self.max_candidates_per_region == 0
-            || usize::from(self.max_candidates_per_region) > MAX_CANDIDATES_PER_REGION
-            || self.max_regions == 0
-            || usize::from(self.max_regions) > MAX_REGIONS_PER_STATE
-            || self.max_accepted_per_phase == 0
-            || usize::from(self.max_accepted_per_phase) > MAX_ACCEPTED_PER_PHASE
-            || self.max_structural_edges == 0
-            || usize::from(self.max_structural_edges) > MAX_STRUCTURAL_EDGES
-        {
-            return Err(StructuralPlasticityError::InvalidConfig);
-        }
-        Ok(())
+        crate::reject_if(
+            self.max_candidates_per_region == 0
+                || usize::from(self.max_candidates_per_region) > MAX_CANDIDATES_PER_REGION
+                || self.max_regions == 0
+                || usize::from(self.max_regions) > MAX_REGIONS_PER_STATE
+                || self.max_accepted_per_phase == 0
+                || usize::from(self.max_accepted_per_phase) > MAX_ACCEPTED_PER_PHASE
+                || self.max_structural_edges == 0
+                || usize::from(self.max_structural_edges) > MAX_STRUCTURAL_EDGES,
+            StructuralPlasticityError::InvalidConfig,
+        )
     }
 }
 
@@ -67,8 +62,6 @@ pub struct CoactivationEvidence {
     pub target: u32,
     pub coactivation: u32,
     pub eligibility: u32,
-    /// Bounded concept/gap relevance may score a local candidate. It never
-    /// creates a connection without coactivation or eligibility evidence.
     pub concept_gap_support: u32,
 }
 
@@ -124,39 +117,20 @@ struct SparseConnection {
     age: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct StructuralPlasticityState {
-    neuron_count: u32,
-    config: StructuralPlasticityConfig,
-    candidates: BTreeMap<u16, Vec<StructuralCandidate>>,
-    connections: BTreeMap<u32, Vec<SparseConnection>>,
-    last_candidate_comparisons: u32,
+validated_record! { strict
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct StructuralPlasticityState {
+        neuron_count: u32,
+        config: StructuralPlasticityConfig,
+        candidates: BTreeMap<u16, Vec<StructuralCandidate>>,
+        connections: BTreeMap<u32, Vec<SparseConnection>>,
+        last_candidate_comparisons: u32,
+    } => validate_contract
 }
 
-impl<'de> Deserialize<'de> for StructuralPlasticityState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            neuron_count: u32,
-            config: StructuralPlasticityConfig,
-            candidates: BTreeMap<u16, Vec<StructuralCandidate>>,
-            connections: BTreeMap<u32, Vec<SparseConnection>>,
-            last_candidate_comparisons: u32,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let state = Self {
-            neuron_count: wire.neuron_count,
-            config: wire.config,
-            candidates: wire.candidates,
-            connections: wire.connections,
-            last_candidate_comparisons: wire.last_candidate_comparisons,
-        };
-        state.validate_contract().map_err(|error| D::Error::custom(format_args!("{error:?}")))?;
-        Ok(state)
+impl std::fmt::Display for StructuralPlasticityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 
@@ -166,47 +140,8 @@ impl StructuralPlasticityState {
     pub fn for_promoted_founder(&self) -> Self {
         Self { candidates: BTreeMap::new(), last_candidate_comparisons: 0, ..self.clone() }
     }
-
-    /// Move a retained graph into a larger topology without changing earned
-    /// scores, ages, or the local search budget.
-    pub fn remap_growth_anchors(&self, anchors: &[u32], target_count: u32) -> Result<Self, StructuralPlasticityError> {
-        self.validate_contract()?;
-        if anchors.len() != self.neuron_count as usize
-            || target_count < self.neuron_count
-            || anchors.iter().any(|&index| index >= target_count)
-            || anchors.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err(StructuralPlasticityError::NodeOutOfRange);
-        }
-        let mut mapped = self.clone();
-        mapped.neuron_count = target_count;
-        for candidate in mapped.candidates.values_mut().flatten() {
-            candidate.source = anchors[candidate.source as usize];
-            candidate.target = anchors[candidate.target as usize];
-        }
-        mapped.connections = self
-            .connections
-            .iter()
-            .map(|(&target, connections)| {
-                let mapped_target = anchors[target as usize];
-                let edges = connections
-                    .iter()
-                    .map(|edge| SparseConnection {
-                        source: anchors[edge.source as usize],
-                        target: mapped_target,
-                        ..*edge
-                    })
-                    .collect();
-                (mapped_target, edges)
-            })
-            .collect();
-        mapped.validate_contract()?;
-        Ok(mapped)
-    }
     pub fn new(neuron_count: u32, config: StructuralPlasticityConfig) -> Result<Self, StructuralPlasticityError> {
-        if neuron_count == 0 {
-            return Err(StructuralPlasticityError::NodeOutOfRange);
-        }
+        bail_if!(neuron_count == 0, StructuralPlasticityError::NodeOutOfRange);
         config.validate()?;
         Ok(Self {
             neuron_count,
@@ -217,55 +152,54 @@ impl StructuralPlasticityState {
         })
     }
     pub fn validate_contract(&self) -> Result<(), StructuralPlasticityError> {
-        if self.neuron_count == 0 {
-            return Err(StructuralPlasticityError::NodeOutOfRange);
-        }
+        bail_if!(self.neuron_count == 0, StructuralPlasticityError::NodeOutOfRange);
         self.config.validate()?;
-        if self.candidates.len() > usize::from(self.config.max_regions)
-            || self.connection_count() > usize::from(self.config.max_structural_edges)
-            || self.last_candidate_comparisons > (MAX_EVIDENCE_PER_PHASE * MAX_CANDIDATES_PER_REGION) as u32
-        {
-            return Err(StructuralPlasticityError::StructuralBudgetExhausted);
-        }
-        for (region, candidates) in &self.candidates {
-            if candidates.is_empty() || candidates.len() > usize::from(self.config.max_candidates_per_region) {
-                return Err(StructuralPlasticityError::StructuralBudgetExhausted);
-            }
+        bail_if!(
+            self.candidates.len() > usize::from(self.config.max_regions)
+                || self.connection_count() > usize::from(self.config.max_structural_edges)
+                || self.last_candidate_comparisons > (MAX_EVIDENCE_PER_PHASE * MAX_CANDIDATES_PER_REGION) as u32,
+            StructuralPlasticityError::StructuralBudgetExhausted
+        );
+        for (&region, candidates) in &self.candidates {
+            bail_if!(
+                candidates.is_empty() || candidates.len() > usize::from(self.config.max_candidates_per_region),
+                StructuralPlasticityError::StructuralBudgetExhausted
+            );
             let mut identities = BTreeSet::new();
-            for candidate in candidates {
-                if candidate.region != *region
-                    || candidate.source >= self.neuron_count
-                    || candidate.target >= self.neuron_count
-                    || candidate.source == candidate.target
-                    || (candidate.coactivation == 0 && candidate.eligibility == 0)
-                    || candidate.score != candidate_score(*candidate)
-                    || candidate.score < self.config.min_candidate_score
-                    || !identities.insert((candidate.source, candidate.target))
-                {
-                    return Err(StructuralPlasticityError::NodeOutOfRange);
-                }
+            for c in candidates {
+                bail_if!(
+                    c.region != region
+                        || c.source >= self.neuron_count
+                        || c.target >= self.neuron_count
+                        || c.source == c.target
+                        || (c.coactivation == 0 && c.eligibility == 0)
+                        || c.score != candidate_score(*c)
+                        || c.score < self.config.min_candidate_score
+                        || !identities.insert((c.source, c.target)),
+                    StructuralPlasticityError::NodeOutOfRange
+                );
             }
-            if candidates.windows(2).any(|pair| candidate_order(&pair[0], &pair[1]) == Ordering::Greater) {
-                return Err(StructuralPlasticityError::InvalidConfig);
-            }
+            bail_if!(
+                candidates.windows(2).any(|p| candidate_order(&p[0], &p[1]) == Ordering::Greater),
+                StructuralPlasticityError::InvalidConfig
+            );
         }
-        for (target, edges) in &self.connections {
-            if *target >= self.neuron_count || edges.is_empty() {
-                return Err(StructuralPlasticityError::NodeOutOfRange);
+        for (&target, edges) in &self.connections {
+            bail_if!(target >= self.neuron_count || edges.is_empty(), StructuralPlasticityError::NodeOutOfRange);
+            for e in edges {
+                bail_if!(
+                    e.target != target
+                        || e.source >= self.neuron_count
+                        || e.source == e.target
+                        || !e.weight.is_finite()
+                        || e.weight.to_bits() != score_to_weight(e.score).to_bits(),
+                    StructuralPlasticityError::NodeOutOfRange
+                );
             }
-            for edge in edges {
-                if edge.target != *target
-                    || edge.source >= self.neuron_count
-                    || edge.source == edge.target
-                    || !edge.weight.is_finite()
-                    || edge.weight.to_bits() != score_to_weight(edge.score).to_bits()
-                {
-                    return Err(StructuralPlasticityError::NodeOutOfRange);
-                }
-            }
-            if edges.windows(2).any(|pair| pair[0].source >= pair[1].source) {
-                return Err(StructuralPlasticityError::DuplicateConnection);
-            }
+            bail_if!(
+                edges.windows(2).any(|p| p[0].source >= p[1].source),
+                StructuralPlasticityError::DuplicateConnection
+            );
         }
         Ok(())
     }
@@ -273,22 +207,20 @@ impl StructuralPlasticityState {
         &mut self,
         evidence: &[CoactivationEvidence],
     ) -> Result<StructuralDiscoveryReceipt, StructuralPlasticityError> {
-        if evidence.len() > MAX_EVIDENCE_PER_PHASE {
-            return Err(StructuralPlasticityError::EvidenceBudgetExceeded);
-        }
-        let incoming_regions: BTreeSet<u16> = evidence.iter().map(|item| item.region).collect();
-        let new_regions = incoming_regions.iter().filter(|region| !self.candidates.contains_key(region)).count();
-        if self.candidates.len() + new_regions > usize::from(self.config.max_regions) {
-            return Err(StructuralPlasticityError::RegionBudgetExceeded);
-        }
-        for item in evidence {
-            if item.source >= self.neuron_count || item.target >= self.neuron_count {
-                return Err(StructuralPlasticityError::NodeOutOfRange);
-            }
-        }
+        bail_if!(evidence.len() > MAX_EVIDENCE_PER_PHASE, StructuralPlasticityError::EvidenceBudgetExceeded);
+        let incoming_regions: BTreeSet<u16> = evidence.iter().map(|i| i.region).collect();
+        let new_regions = incoming_regions.iter().filter(|r| !self.candidates.contains_key(r)).count();
+        bail_if!(
+            self.candidates.len() + new_regions > usize::from(self.config.max_regions),
+            StructuralPlasticityError::RegionBudgetExceeded
+        );
+        bail_if!(
+            evidence.iter().any(|i| i.source >= self.neuron_count || i.target >= self.neuron_count),
+            StructuralPlasticityError::NodeOutOfRange
+        );
         let mut ordered = evidence.to_vec();
-        ordered.sort_unstable_by_key(|item| {
-            (item.region, item.source, item.target, item.coactivation, item.eligibility, item.concept_gap_support)
+        ordered.sort_unstable_by_key(|i| {
+            (i.region, i.source, i.target, i.coactivation, i.eligibility, i.concept_gap_support)
         });
         let mut comparisons = 0_u32;
         for item in ordered {
@@ -301,15 +233,12 @@ impl StructuralPlasticityState {
             }
             let candidates = self.candidates.entry(item.region).or_default();
             comparisons = comparisons.saturating_add(candidates.len() as u32);
-            if let Some(candidate) = candidates
-                .iter_mut()
-                .find(|candidate| candidate.source == item.source && candidate.target == item.target)
-            {
-                candidate.coactivation = candidate.coactivation.saturating_add(item.coactivation);
-                candidate.eligibility = candidate.eligibility.saturating_add(item.eligibility);
-                candidate.concept_gap_support = candidate.concept_gap_support.saturating_add(item.concept_gap_support);
-                candidate.age = candidate.age.saturating_add(1);
-                candidate.score = candidate_score(*candidate);
+            if let Some(c) = candidates.iter_mut().find(|c| c.source == item.source && c.target == item.target) {
+                c.coactivation = c.coactivation.saturating_add(item.coactivation);
+                c.eligibility = c.eligibility.saturating_add(item.eligibility);
+                c.concept_gap_support = c.concept_gap_support.saturating_add(item.concept_gap_support);
+                c.age = c.age.saturating_add(1);
+                c.score = candidate_score(*c);
             } else {
                 candidates.push(StructuralCandidate {
                     region: item.region,
@@ -338,45 +267,43 @@ impl StructuralPlasticityState {
     }
 
     /// Return the winning candidates in admission order, including any retained
-    /// across phases. Their region identifies the route for the live sparse
-    /// plan. This transient list is bounded by the phase's edit budget.
+    /// across phases. Their region identifies the route for the live sparse plan.
     pub fn apply_structural_phase_with_admissions(
         &mut self,
     ) -> Result<(StructuralWorkReceipt, Vec<CoactivationEvidence>), StructuralPlasticityError> {
-        let mut candidates: Vec<StructuralCandidate> =
-            self.candidates.values().flat_map(|items| items.iter().copied()).collect();
+        let mut candidates: Vec<StructuralCandidate> = self.candidates.values().flatten().copied().collect();
         candidates.sort_unstable_by(candidate_order);
         let candidate_comparisons = self.last_candidate_comparisons;
         let mut accepted = Vec::new();
-        for candidate in candidates {
+        for c in candidates {
             if accepted.len() >= usize::from(self.config.max_accepted_per_phase)
                 || self.connection_count() >= usize::from(self.config.max_structural_edges)
             {
                 break;
             }
-            if self.has_connection(candidate.source, candidate.target) {
-                self.remove_candidate(candidate);
+            if self.has_connection(c.source, c.target) {
+                self.remove_candidate(c);
                 continue;
             }
-            let weight = score_to_weight(candidate.score);
+            let weight = score_to_weight(c.score);
             if weight <= 0.0 {
                 continue;
             }
             self.insert_connection(SparseConnection {
-                source: candidate.source,
-                target: candidate.target,
+                source: c.source,
+                target: c.target,
                 weight,
-                score: candidate.score,
-                age: candidate.age,
+                score: c.score,
+                age: c.age,
             })?;
-            self.remove_candidate(candidate);
+            self.remove_candidate(c);
             accepted.push(CoactivationEvidence {
-                region: candidate.region,
-                source: candidate.source,
-                target: candidate.target,
-                coactivation: candidate.coactivation,
-                eligibility: candidate.eligibility,
-                concept_gap_support: candidate.concept_gap_support,
+                region: c.region,
+                source: c.source,
+                target: c.target,
+                coactivation: c.coactivation,
+                eligibility: c.eligibility,
+                concept_gap_support: c.concept_gap_support,
             });
         }
         let pruned = self.prune_weak_connections_internal();
@@ -397,47 +324,32 @@ impl StructuralPlasticityState {
         target: u32,
         support: u32,
     ) -> Result<(), StructuralPlasticityError> {
-        if source >= self.neuron_count || target >= self.neuron_count {
-            return Err(StructuralPlasticityError::NodeOutOfRange);
-        }
+        bail_if!(source >= self.neuron_count || target >= self.neuron_count, StructuralPlasticityError::NodeOutOfRange);
         let edge = self
             .connections
             .get_mut(&target)
-            .and_then(|edges| edges.iter_mut().find(|edge| edge.source == source))
+            .and_then(|edges| edges.iter_mut().find(|e| e.source == source))
             .ok_or(StructuralPlasticityError::ConnectionNotFound)?;
         edge.score = support;
         edge.weight = score_to_weight(support);
         Ok(())
     }
     pub fn compute(&self, input: &[f32]) -> Result<Vec<f32>, StructuralPlasticityError> {
-        if input.len() != self.neuron_count as usize {
-            return Err(StructuralPlasticityError::InvalidInputLength);
-        }
-        if input.iter().any(|value| !value.is_finite()) {
-            return Err(StructuralPlasticityError::NonFiniteValue);
-        }
+        bail_if!(input.len() != self.neuron_count as usize, StructuralPlasticityError::InvalidInputLength);
+        bail_if!(input.iter().any(|v| !v.is_finite()), StructuralPlasticityError::NonFiniteValue);
         let mut output = vec![0.0; input.len()];
-        for (target, edges) in &self.connections {
-            let mut accumulator = 0.0_f32;
-            for edge in edges {
-                accumulator += input[edge.source as usize] * edge.weight;
-            }
-            if !accumulator.is_finite() {
-                return Err(StructuralPlasticityError::NonFiniteValue);
-            }
-            output[*target as usize] = accumulator;
+        for (&target, edges) in &self.connections {
+            let acc: f32 = edges.iter().map(|e| input[e.source as usize] * e.weight).sum();
+            bail_if!(!acc.is_finite(), StructuralPlasticityError::NonFiniteValue);
+            output[target as usize] = acc;
         }
         Ok(output)
     }
 
-    /// Stored edges in target-major, then source order, without recomputing weights.
     pub fn connections(&self) -> impl Iterator<Item = (u32, u32, f32)> + '_ {
-        self.connections.values().flatten().map(|edge| (edge.source, edge.target, edge.weight))
+        self.connections.values().flatten().map(|e| (e.source, e.target, e.weight))
     }
-    /// The actual inherited limits for this graph, including on exact resume.
-    pub const fn config(&self) -> StructuralPlasticityConfig {
-        self.config
-    }
+    copy_getters! { config: StructuralPlasticityConfig }
     pub fn candidate_count(&self) -> usize {
         self.candidates.values().map(Vec::len).sum()
     }
@@ -445,90 +357,68 @@ impl StructuralPlasticityState {
         self.connections.values().map(Vec::len).sum()
     }
     fn has_connection(&self, source: u32, target: u32) -> bool {
-        self.connections.get(&target).is_some_and(|edges| edges.iter().any(|edge| edge.source == source))
+        self.connections.get(&target).is_some_and(|edges| edges.iter().any(|e| e.source == source))
     }
     fn insert_connection(&mut self, connection: SparseConnection) -> Result<(), StructuralPlasticityError> {
         let edges = self.connections.entry(connection.target).or_default();
-        if edges.iter().any(|edge| edge.source == connection.source) {
-            return Err(StructuralPlasticityError::DuplicateConnection);
-        }
+        bail_if!(edges.iter().any(|e| e.source == connection.source), StructuralPlasticityError::DuplicateConnection);
         edges.push(connection);
-        edges.sort_unstable_by_key(|edge| edge.source);
+        edges.sort_unstable_by_key(|e| e.source);
         Ok(())
     }
     fn remove_candidate(&mut self, removed: StructuralCandidate) {
-        let mut empty = false;
         if let Some(candidates) = self.candidates.get_mut(&removed.region) {
-            candidates.retain(|candidate| candidate.source != removed.source || candidate.target != removed.target);
-            empty = candidates.is_empty();
-        }
-        if empty {
-            self.candidates.remove(&removed.region);
+            candidates.retain(|c| c.source != removed.source || c.target != removed.target);
+            if candidates.is_empty() {
+                self.candidates.remove(&removed.region);
+            }
         }
     }
     fn prune_weak_connections_internal(&mut self) -> usize {
         let threshold = self.config.prune_score_below;
         let mut pruned = 0_usize;
-        let mut empty_targets = Vec::new();
-        for (target, edges) in &mut self.connections {
+        self.connections.retain(|_, edges| {
             let before = edges.len();
-            edges.retain(|edge| edge.score >= threshold);
+            edges.retain(|e| e.score >= threshold);
             pruned += before - edges.len();
-            if edges.is_empty() {
-                empty_targets.push(*target);
-            }
-        }
-        for target in empty_targets {
-            self.connections.remove(&target);
-        }
+            !edges.is_empty()
+        });
         pruned
     }
     fn deterministic_digest(&self) -> u64 {
-        let mut digest = RECEIPT_FNV_OFFSET;
-        digest = mix_digest(digest, self.neuron_count as u64);
-        for (region, candidates) in &self.candidates {
-            digest = mix_digest(digest, u64::from(*region));
-            for candidate in candidates {
-                digest = mix_digest(digest, candidate.source as u64);
-                digest = mix_digest(digest, candidate.target as u64);
-                digest = mix_digest(digest, u64::from(candidate.score));
-                digest = mix_digest(digest, u64::from(candidate.age));
+        let mut d = mix_digest(RECEIPT_FNV_OFFSET, self.neuron_count as u64);
+        for (&region, candidates) in &self.candidates {
+            d = mix_digest(d, u64::from(region));
+            for c in candidates {
+                for v in [c.source as u64, c.target as u64, u64::from(c.score), u64::from(c.age)] {
+                    d = mix_digest(d, v);
+                }
             }
         }
-        for (target, edges) in &self.connections {
-            digest = mix_digest(digest, *target as u64);
-            for edge in edges {
-                digest = mix_digest(digest, edge.source as u64);
-                digest = mix_digest(digest, u64::from(edge.score));
-                digest = mix_digest(digest, u64::from(edge.age));
+        for (&target, edges) in &self.connections {
+            d = mix_digest(d, target as u64);
+            for e in edges {
+                for v in [e.source as u64, u64::from(e.score), u64::from(e.age)] {
+                    d = mix_digest(d, v);
+                }
             }
         }
-        digest
+        d
     }
 }
 
-fn candidate_score(candidate: StructuralCandidate) -> u32 {
-    candidate.coactivation.saturating_add(candidate.eligibility).saturating_add(candidate.concept_gap_support)
+fn candidate_score(c: StructuralCandidate) -> u32 {
+    c.coactivation.saturating_add(c.eligibility).saturating_add(c.concept_gap_support)
 }
-
-fn candidate_order(left: &StructuralCandidate, right: &StructuralCandidate) -> Ordering {
-    right
-        .score
-        .cmp(&left.score)
-        .then_with(|| left.region.cmp(&right.region))
-        .then_with(|| left.source.cmp(&right.source))
-        .then_with(|| left.target.cmp(&right.target))
+fn candidate_order(l: &StructuralCandidate, r: &StructuralCandidate) -> Ordering {
+    r.score.cmp(&l.score).then_with(|| (l.region, l.source, l.target).cmp(&(r.region, r.source, r.target)))
 }
-
 fn score_to_weight(score: u32) -> f32 {
     score.min(MAX_WEIGHT_SCORE) as f32 / MAX_WEIGHT_SCORE as f32
 }
-
 fn mix_digest(mut digest: u64, value: u64) -> u64 {
     for byte in value.to_le_bytes() {
-        digest ^= u64::from(byte);
-        digest = digest.wrapping_mul(RECEIPT_FNV_PRIME);
+        digest = (digest ^ u64::from(byte)).wrapping_mul(RECEIPT_FNV_PRIME);
     }
     digest
 }
-

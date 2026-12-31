@@ -27,7 +27,7 @@ pub(super) fn install(app: &mut App) {
     if !app.world().contains_resource::<AssetServer>() {
         return;
     }
-    app.add_systems(Update, attach.in_set(ProductionVoxelPresentationSet::RootReaders))
+    app.add_systems(Update, attach.in_set(PresentationSet::RootReaders))
         .add_systems(PostUpdate, seat.before(TransformSystems::Propagate));
 }
 #[allow(clippy::too_many_arguments, reason = "Bevy injects independent system parameters and query filters.")]
@@ -161,14 +161,11 @@ fn foot_pose(
 )]
 fn seat(
     surface: Option<Res<creature_grounding::RenderedTerrainSurface>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     art: Query<Ref<Transform>, (With<live_food_projection::CareArt>, Without<Pool>)>,
-    sources: Query<
-        (Option<&ContactArea>, &Transform, Option<&live_food_projection::LiveCareObject>),
-        Without<Pool>,
-    >,
+    sources: Query<(Option<&ContactArea>, &Transform, Option<&live_food_projection::LiveCareObject>), Without<Pool>>,
     mut pools: Query<(&ChildOf, &mut Pool, &mut Transform, &mut Visibility)>,
 ) {
     if gfx.is_some_and(|g| !g.contact_shadows_enabled) {

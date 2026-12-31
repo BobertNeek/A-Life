@@ -49,16 +49,13 @@ impl Bone {
         quat_from_euler_xyz(self.axes.map(f32::to_radians))
     }
 
-    // The native skin palette acts on absolute rest points. Express the
-    // local bend in that frame before combining it with parent motion.
     fn bend(&self, degrees: V) -> Q {
         let local = quat_from_euler_xyz(degrees.map(f32::to_radians));
         if aligned(&self.axes) || degrees == [0.; 3] {
             return local;
         }
         let frame = self.basis();
-        let [x, y, z, w] = frame;
-        quat_normalize(quat_mul(quat_mul(frame, local), [-x, -y, -z, w]))
+        quat_normalize(quat_mul(quat_mul(frame, local), quat_conj(frame)))
     }
 }
 
@@ -79,9 +76,11 @@ impl Weights {
     pub fn iter(&self) -> impl Iterator<Item = (u16, f32)> {
         self.joints.into_iter().zip(self.weights).filter(|&(_, w)| w > 0.)
     }
-    /// The joint and share used by both Studio's surface picker and the finish mask.
     pub fn dominant(&self) -> Option<(u16, f32)> {
         self.iter().max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+    pub(crate) fn deform(&self, p: V, palette: &[Transform]) -> V {
+        self.iter().fold([0.; 3], |sum, (j, w)| add(sum, scale(palette[j as usize].point(p), w)))
     }
     // Retain the four strongest distinct influences. The index breaks ties
     // so a child's document does not depend on platform or traversal order.
@@ -105,8 +104,7 @@ impl Weights {
         }
         let mut dst = Self { joints: [0; 4], weights: [0.; 4] };
         for (i, (j, w)) in merged.into_iter().enumerate() {
-            dst.joints[i] = j;
-            dst.weights[i] = w / sum;
+            (dst.joints[i], dst.weights[i]) = (j, w / sum);
         }
         dst
     }
@@ -273,9 +271,9 @@ impl Rig {
     }
     pub(crate) fn hash_design(&self, h: &mut blake3::Hasher) {
         h.update(b"fitted_rig_v1");
-        h.update(&(self.bones.len() as u32).to_le_bytes());
+        crate::hash_len(h, self.bones.len());
         for b in &self.bones {
-            h.update(&(b.name.len() as u32).to_le_bytes());
+            crate::hash_len(h, b.name.len());
             h.update(b.name.as_bytes());
             h.update(&b.parent.unwrap_or(u16::MAX).to_le_bytes());
             for x in b.position.into_iter().chain(b.flex) {
@@ -293,7 +291,7 @@ impl Rig {
         }
         if !self.feet.is_empty() {
             h.update(b"foot_joints");
-            h.update(&(self.feet.len() as u32).to_le_bytes());
+            crate::hash_len(h, self.feet.len());
             for j in &self.feet {
                 h.update(&j.to_le_bytes());
             }
@@ -305,7 +303,7 @@ impl Rig {
             }
         }
         self.hash_skin(h);
-        h.update(&(self.clips.len() as u32).to_le_bytes());
+        crate::hash_len(h, self.clips.len());
         for clip in &self.clips {
             clip.hash(h);
         }

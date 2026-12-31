@@ -336,6 +336,7 @@ impl BodyDesign {
     }
 
     pub fn paint_target(&self, mesh: &mut BakedMesh, target: Option<(u32, bool)>) -> Vec<FinishMask> {
+        use BrushKind::*;
         let mut masks = vec![FinishMask::default(); mesh.positions.len()];
         if let Some(rig) = self.rig.as_ref().filter(|_| target.is_none()) {
             for (mask, &material) in masks.iter_mut().zip(rig.surfaces.iter()) {
@@ -350,10 +351,7 @@ impl BodyDesign {
                 continue;
             }
             let layer = self.layer(id);
-            let under = layer
-                .iter()
-                .any(|s| matches!(s.kind, BrushKind::Erase(_)))
-                .then(|| (mesh.colors.clone(), masks.clone()));
+            let under = layer.iter().any(|s| matches!(s.kind, Erase(_))).then(|| (mesh.colors.clone(), masks.clone()));
             for brush in layer {
                 let mut center = brush.center;
                 match (target, brush.target) {
@@ -378,14 +376,14 @@ impl BodyDesign {
                         continue;
                     }
                     let coverage = match brush.kind {
-                        BrushKind::Airbrush(k) | BrushKind::Erase(k) | BrushKind::Material(_, k) => {
+                        Airbrush(k) | Erase(k) | Material(_, k) => {
                             let t = ((1. - edge.sqrt()) / (1. - k.min(99) as f32 * 0.01)).min(1.);
                             t * t * (3. - 2. * t)
                         }
                         _ => (1. - edge).powi(2),
                     } * brush.strength;
                     match brush.kind {
-                        BrushKind::Erase(_) => {
+                        Erase(_) => {
                             if let Some((colors, masks)) = &under {
                                 for (out, back) in color.iter_mut().zip(colors[i]) {
                                     *out = lerp(*out, back, coverage);
@@ -400,7 +398,7 @@ impl BodyDesign {
                                 }
                             }
                         }
-                        BrushKind::Material(m, _) => {
+                        Material(m, _) => {
                             if mask.material == Some(m) {
                                 mask.coverage = lerp(mask.coverage, 1., coverage);
                             } else if coverage > mask.coverage * (1. - coverage) {
@@ -408,19 +406,16 @@ impl BodyDesign {
                                 mask.coverage = coverage;
                             }
                         }
-                        BrushKind::Color | BrushKind::Airbrush(_) => {
+                        Color | Airbrush(_) => {
                             for j in 0..3 {
                                 color[j] = lerp(color[j], tint[j], coverage);
                             }
                         }
-                        BrushKind::Wet | BrushKind::Dry => {
-                            mask.wetness =
-                                lerp(mask.wetness, if brush.kind == BrushKind::Wet { 1. } else { 0. }, coverage)
+                        Wet | Dry => {
+                            mask.wetness = lerp(mask.wetness, if brush.kind == Wet { 1. } else { 0. }, coverage)
                         }
-                        BrushKind::Trim | BrushKind::Grow => {
-                            mask.fur = lerp(mask.fur, if brush.kind == BrushKind::Grow { 1. } else { 0. }, coverage)
-                        }
-                        BrushKind::Comb => {
+                        Trim | Grow => mask.fur = lerp(mask.fur, if brush.kind == Grow { 1. } else { 0. }, coverage),
+                        Comb => {
                             let sign = if brush.bilateral && brush.center[0] * p[0] < 0. { -1. } else { 1. };
                             mask.angle = lerp(mask.angle, brush.angle * sign, coverage);
                         }
@@ -433,27 +428,6 @@ impl BodyDesign {
 }
 
 impl PartDesign {
-    /// Recover the original release's baked-in defaults without overwriting
-    /// later Part Finish edits or touching unrelated imported sculpts.
-    pub fn upgrade_legacy_palette(&mut self) {
-        let (Some(tag), Some(src)) = (&self.tag, &self.source) else { return };
-        if self.palette.is_some()
-            || !matches!(
-                (tag.label.as_str(), src.vertices.len()),
-                ("Basalt dragon head", 4022) | ("Rift horn", 728) | ("Furnace wing", 4757)
-            )
-        {
-            return;
-        }
-        self.palette = Some([[52, 53, 74], [255, 153, 60]]);
-        if self.pigment == Some([255; 3]) {
-            self.pigment = None;
-        }
-        if self.surface == Some(SurfaceTexture::SmoothSkin) {
-            self.surface = None;
-        }
-    }
-
     /// Map cool stone and warm inlays independently. Keep the sculpt's
     /// highlights, shadows and gradient when changing either swatch.
     pub fn bake_sculpt(&self, src: &SourceMesh, coat: &CoatAppearance, style: &PaintStyle) -> BakedMesh {
@@ -574,23 +548,16 @@ impl SourceMesh {
             self.contacts.extend((0..self.vertices.len() as u32).filter(|&i| used[i as usize]));
             return;
         }
-        for i in -1..=1 {
-            for j in -1..=1 {
-                for k in -1..=1 {
-                    if (i, j, k) == (0, 0, 0) {
-                        continue;
-                    }
-                    let direction = [i as f32, j as f32, k as f32];
-                    if let Some((index, _)) = self
-                        .vertices
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| used[*index])
-                        .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
-                    {
-                        self.contacts.push(index as u32);
-                    }
-                }
+        for d in (0..27).filter(|&d| d != 13) {
+            let direction = [(d % 3) as f32 - 1., (d / 3 % 3) as f32 - 1., (d / 9) as f32 - 1.];
+            if let Some((index, _)) = self
+                .vertices
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| used[*index])
+                .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
+            {
+                self.contacts.push(index as u32);
             }
         }
         self.contacts.sort_unstable();
@@ -707,14 +674,7 @@ impl SourceMesh {
             } else {
                 !self.rest.is_empty()
             }
-            || self.rest.iter().any(|p| {
-                !all_finite(p.position)
-                    || p.position.iter().any(|v| v.abs() > 4.)
-                    || !(0.04..=0.85).contains(&p.radius)
-                    || p.stretch.iter().any(|v| !(0.35..=2.75).contains(v))
-                    || !p.roll_rad.is_finite()
-                    || p.roll_rad.abs() > std::f32::consts::TAU
-            })
+            || self.rest.iter().enumerate().any(|(i, p)| p.validate(i).is_err())
         {
             return Err(BlueprintError::InvalidSource);
         }
@@ -778,4 +738,3 @@ fn interpolate(a: SpineNode, b: SpineNode, t: f32) -> SpineNode {
         roll_rad: lerp(a.roll_rad, b.roll_rad, t),
     }
 }
-

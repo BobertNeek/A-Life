@@ -123,9 +123,9 @@ fn mouse_visits_keep_the_youngest_child_on_the_parents_page() {
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<ButtonInput<MouseButton>>()
         .add_message::<PointerPress>()
-        .insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: None, selected: Some(selected) })
+        .insert_resource(VoxelSelection { hovered: None, selected: Some(selected) })
         .insert_resource(State { album: Album::new(family().members.into_values(), Some(1)), dirty: true, ..default() })
-        .add_systems(PreUpdate, ui_kit::update_pointer)
+        .add_systems(PreUpdate, crate::ui_kit::update_pointer)
         .add_systems(Update, (input, draw).chain());
     app.update();
 
@@ -152,7 +152,7 @@ fn mouse_visits_keep_the_youngest_child_on_the_parents_page() {
         app.update();
         let album = app.world().resource::<State>().album.as_ref().unwrap();
         assert_eq!((album.focus, album.page), expected, "{action:?}");
-        assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected, Some(selected));
+        assert_eq!(app.world().resource::<VoxelSelection>().selected, Some(selected));
     };
 
     click(Control::Later, (1, 1));

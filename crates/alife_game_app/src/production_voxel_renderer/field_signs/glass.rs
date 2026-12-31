@@ -3,7 +3,6 @@
 use super::super::*;
 use bevy::prelude::*;
 
-
 #[derive(Component)]
 struct OpticalMark;
 #[derive(Resource)]
@@ -102,9 +101,7 @@ fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> 
         _ => return Err(MISSING),
     };
     let (pos, condition) = if object.consumed {
-        if loose != Condition::Food {
-            return Err(MISSING);
-        }
+        alife_core::bail_if!(loose != Condition::Food, MISSING);
         (object.position, Condition::Consumed)
     } else if let Some(by) = object.carried_by {
         let record = world.organism_registry().get(by).ok_or(MISSING)?;
@@ -115,9 +112,7 @@ fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> 
         (carrier.position, Condition::Carried(carrier.id))
     } else {
         // The god Hand can be transporting this object independently of a resident.
-        if world.player_held_object() == Some(id) {
-            return Err("You’re already holding your gift.");
-        }
+        alife_core::bail_if!(world.player_held_object() == Some(id), "You’re already holding your gift.");
         (object.position, loose)
     };
     let point = Vec2::new(pos.x, if world.terrain().is_some() { pos.z } else { pos.y });
@@ -175,7 +170,7 @@ pub(in crate::production_voxel_renderer) fn look(
     world: &alife_world::HeadlessWorld,
     selected: Option<StableVoxelObjectRef>,
     dock: &mut care_dock::State,
-    follow: &mut Fvr04ProductionCreatureFollowResource,
+    follow: &mut CreatureFollow,
 ) {
     match sighting(world, dock.last_gift) {
         Ok(s) => {
@@ -211,13 +206,9 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, debug: bool)
     let last = world.resource::<care_dock::State>().last_gift;
     let blocked = debug
         || world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
-        || world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
+        || world.get_resource::<ConversationLineageUi>().is_some_and(|s| s.blocks_world_shortcuts());
     let seen = (!blocked)
-        .then(|| {
-            world
-                .get_non_send::<ProductionGpuBrainRuntimeResource>()
-                .and_then(|r| sighting(r.runtime.world(), last).ok())
-        })
+        .then(|| world.get_non_send::<BrainRuntime>().and_then(|r| sighting(r.runtime.world(), last).ok()))
         .flatten();
     sync_mark(world, seen.as_ref());
 }
@@ -232,10 +223,8 @@ fn sync_mark(world: &mut World, seen: Option<&Sighting>) {
         let p = Vec3::new(s.point.x, 0., s.point.y);
         let terrain = world.get_resource::<creature_grounding::RenderedTerrainSurface>()?;
         let at = Vec3::new(p.x, terrain.height(p)? + 0.04, p.z);
-        let (camera, pose) = world
-            .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
-            .single(world)
-            .ok()?;
+        let (camera, pose) =
+            world.query_filtered::<(&Camera, &GlobalTransform), With<VoxelCamera>>().single(world).ok()?;
         let center = camera.world_to_viewport(pose, at).ok()?;
         let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
         let icon = usize::from(s.condition == Condition::Consumed);

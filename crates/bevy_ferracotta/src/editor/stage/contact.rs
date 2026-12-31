@@ -159,4 +159,3 @@ pub(in crate::editor) fn update(
         }
     }
 }
-

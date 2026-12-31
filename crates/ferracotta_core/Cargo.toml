@@ -13,7 +13,6 @@ categories = ["game-development", "graphics", "rendering"]
 
 [features]
 default = []
-metrics = []
 
 [dependencies]
 blake3 = "1.8"

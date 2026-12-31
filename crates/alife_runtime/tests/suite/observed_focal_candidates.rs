@@ -5,7 +5,8 @@ use alife_world::*;
 const OWN: OrganismId = OrganismId(1);
 const PROFILE: SensorProfile = SensorProfile::GroundedTerrainVisionV1;
 
-fn crowded_world() -> (HeadlessWorld, WorldEntityId) {
+#[test]
+fn observed_far_focus_has_all_six_executable_opportunities() {
     let mut world = HeadlessScenarioBuilder::new(60_041).agent("observer", OWN, Vec3f::ZERO).build().unwrap();
     let mut far = None;
     for i in 0..16 {
@@ -15,22 +16,19 @@ fn crowded_world() -> (HeadlessWorld, WorldEntityId) {
         world.editor_set_optical_opacity(id, 0.0).unwrap();
         far = Some(id);
     }
-    (world, far.unwrap())
-}
-
-fn draft(world: &mut HeadlessWorld) -> (PerceptionFrameDraft, Option<GroundedCandidateBinding>) {
-    world
+    let far = far.unwrap();
+    let (draft, binding) = world
         .perception_frame_draft_with_bindings(OWN, world.tick(), PROFILE, HomeostaticSnapshot::baseline(world.tick()))
-        .unwrap()
-}
-
-fn focus(draft: &PerceptionFrameDraft, identity: StableFocusIdentity) -> AttentionFrame {
+        .unwrap();
+    assert_eq!(draft.grounded_object_slots().len(), 16);
+    assert_eq!(draft.candidates().len(), 31);
+    assert!(!draft.candidates().iter().any(|c| c.target.entity == Some(far)));
     let summary = PeripheralSummary {
-        identity,
+        identity: StableFocusIdentity::TrackedObject(draft.grounded_object_slots()[15].tracked_object_id),
         salience: SalienceComponents::default(),
         confidence: Confidence::new(1.0).unwrap(),
     };
-    select_focal_targets(
+    let attention = select_focal_targets(
         OWN,
         ExperienceSequenceId(1),
         draft.tick(),
@@ -38,18 +36,7 @@ fn focus(draft: &PerceptionFrameDraft, identity: StableFocusIdentity) -> Attenti
         HysteresisState::default(),
         AttentionSelectionPolicy::default(),
     )
-    .unwrap()
-}
-
-#[test]
-fn observed_far_focus_has_all_six_executable_opportunities() {
-    let (mut world, far) = crowded_world();
-    let (draft, binding) = draft(&mut world);
-    assert_eq!(draft.grounded_object_slots().len(), 16);
-    assert_eq!(draft.candidates().len(), 31);
-    assert!(!draft.candidates().iter().any(|c| c.target.entity == Some(far)));
-    let attention =
-        focus(&draft, StableFocusIdentity::TrackedObject(draft.grounded_object_slots()[15].tracked_object_id));
+    .unwrap();
     let old = route_focal_candidates(&draft, &attention).unwrap();
     assert!(!old.candidates().iter().any(|c| c.target.entity == Some(far)));
     let routed = route_observed_focal_candidates(&draft, &attention, binding.as_ref()).unwrap();
@@ -59,7 +46,7 @@ fn observed_far_focus_has_all_six_executable_opportunities() {
     assert_eq!(routed.sensory(), draft.sensory());
     assert_eq!(routed.profile_provenance(), draft.profile_provenance());
     assert_eq!(routed, route_observed_focal_candidates(&draft, &attention, binding.as_ref()).unwrap());
-    let actions = routed.candidates().iter().filter(|c| c.target.entity == Some(far)).collect::<Vec<_>>();
+    let actions: Vec<_> = routed.candidates().iter().filter(|c| c.target.entity == Some(far)).collect();
     assert_eq!(actions.len(), 6, "an observed focal object lost all action access");
     assert_eq!(
         actions.iter().map(|c| c.action_id).collect::<Vec<_>>(),
@@ -78,23 +65,20 @@ fn observed_far_focus_has_all_six_executable_opportunities() {
         assert_eq!(c.features, draft.grounded_object_slots()[15].candidate_features().unwrap());
     }
     // All intrinsic/body/gaze/channel no-op descriptors keep their exact bits.
-    let intrinsic = |d: &PerceptionFrameDraft| {
+    let intrinsic = |d: &PerceptionFrameDraft| -> Vec<_> {
         d.candidates()
             .iter()
             .filter(|c| c.target == ActionTarget::NONE)
-            .map(|c| {
-                let mut c = *c;
-                c.candidate_index = 0;
-                c
-            })
-            .collect::<Vec<_>>()
+            .map(|c| ActionCandidate { candidate_index: 0, ..*c })
+            .collect()
     };
     assert_eq!(intrinsic(&draft), intrinsic(&routed));
     assert_eq!(intrinsic(&routed).len(), 13);
     let approach = actions.iter().find(|c| c.action_id == HeadlessActionIds::APPROACH).unwrap();
-    let start = world.entity(world.entity_id("observer").unwrap()).unwrap().position;
+    let obs_id = world.entity_id("observer").unwrap();
+    let start = world.entity(obs_id).unwrap().position;
     let outcome = world.apply_command(&approach.to_command(OWN, Confidence::new(1.0).unwrap()).unwrap()).unwrap();
     assert!(outcome.execution.succeeded);
-    assert_ne!(world.entity(world.entity_id("observer").unwrap()).unwrap().position, start);
+    assert_ne!(world.entity(obs_id).unwrap().position, start);
     assert!((0..16).all(|i| world.entity_id(&format!("object-{i}")).is_some()), "closer distractors must remain");
 }

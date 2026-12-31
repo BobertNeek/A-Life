@@ -134,7 +134,6 @@ impl BakedWater {
         }
     }
 
-    #[cfg(feature = "gpu-runtime")]
     pub(in crate::production_voxel_renderer) fn map_elevations(&self) -> &[f32] {
         &self.elevations
     }
@@ -259,4 +258,3 @@ pub(super) fn feathered_waterfall_edges(mesh: &Mesh) -> Option<Image> {
     image.sampler = ImageSampler::linear();
     Some(image)
 }
-

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    require_current_version, BrainClassId, LobeKind, LobeLayout, RoutingMatrix, ScaffoldContractError, SchemaKind,
+    require_current_version, BrainClassId, ContractError, LobeKind, LobeLayout, RoutingMatrix, SchemaKind,
     SchemaVersions,
 };
 
@@ -23,39 +23,32 @@ pub enum BrainScaleTier {
 impl BrainScaleTier {
     pub const fn neuron_count(self) -> Option<u32> {
         match self {
-            BrainScaleTier::Nano512 => Some(512),
-            BrainScaleTier::Small1024 => Some(1024),
-            BrainScaleTier::Standard2048 => Some(2048),
-            BrainScaleTier::Large4096 => Some(4096),
-            BrainScaleTier::Cognitive32768 => Some(32_768),
-            BrainScaleTier::Student131k => Some(131_072),
-            BrainScaleTier::Ascended1M => Some(1_048_576),
-            BrainScaleTier::Ascended5M => Some(5_242_880),
-            BrainScaleTier::ResearchCustom => None,
+            Self::Nano512 => Some(512),
+            Self::Small1024 => Some(1024),
+            Self::Standard2048 => Some(2048),
+            Self::Large4096 => Some(4096),
+            Self::Cognitive32768 => Some(32_768),
+            Self::Student131k => Some(131_072),
+            Self::Ascended1M => Some(1_048_576),
+            Self::Ascended5M => Some(5_242_880),
+            Self::ResearchCustom => None,
         }
     }
     pub const fn default_class_id(self) -> BrainClassId {
         BrainClassId(match self {
-            BrainScaleTier::Nano512 => 1,
-            BrainScaleTier::Small1024 => 2,
-            BrainScaleTier::Standard2048 => 3,
-            BrainScaleTier::Large4096 => 4,
-            BrainScaleTier::Cognitive32768 => 5,
-            BrainScaleTier::Student131k => 6,
-            BrainScaleTier::Ascended1M => 7,
-            BrainScaleTier::Ascended5M => 8,
-            BrainScaleTier::ResearchCustom => 65_535,
+            Self::Nano512 => 1,
+            Self::Small1024 => 2,
+            Self::Standard2048 => 3,
+            Self::Large4096 => 4,
+            Self::Cognitive32768 => 5,
+            Self::Student131k => 6,
+            Self::Ascended1M => 7,
+            Self::Ascended5M => 8,
+            Self::ResearchCustom => 65_535,
         })
     }
     pub const fn is_near_term_gpu_class(self) -> bool {
-        matches!(
-            self,
-            BrainScaleTier::Nano512
-                | BrainScaleTier::Small1024
-                | BrainScaleTier::Standard2048
-                | BrainScaleTier::Large4096
-                | BrainScaleTier::Cognitive32768
-        )
+        matches!(self, Self::Nano512 | Self::Small1024 | Self::Standard2048 | Self::Large4096 | Self::Cognitive32768)
     }
 }
 
@@ -89,8 +82,8 @@ impl BrainClassSpec {
     pub fn for_tier(tier: BrainScaleTier) -> Self {
         Self::try_for_tier(tier).expect("ResearchCustom requires BrainClassSpec::research_custom")
     }
-    pub fn try_for_tier(tier: BrainScaleTier) -> Result<Self, ScaffoldContractError> {
-        let neuron_count = tier.neuron_count().ok_or(ScaffoldContractError::MissingCanonicalNeuronCount)?;
+    pub fn try_for_tier(tier: BrainScaleTier) -> crate::ContractResult<Self> {
+        let neuron_count = tier.neuron_count().ok_or(ContractError::MissingCanonicalNeuronCount)?;
         let lobe_layout = LobeLayout::reference_for_neuron_count(neuron_count)?;
         Self::from_parts(
             tier.default_class_id(),
@@ -100,58 +93,43 @@ impl BrainClassSpec {
             lobe_layout,
         )
     }
-    pub fn research_custom(id: BrainClassId, neuron_count: u32) -> Result<Self, ScaffoldContractError> {
+    pub fn research_custom(id: BrainClassId, neuron_count: u32) -> crate::ContractResult<Self> {
         let lobe_layout = LobeLayout::reference_for_neuron_count(neuron_count)?;
-        let spec = Self::from_parts(
+        Self::from_parts(
             id,
             BrainScaleTier::ResearchCustom,
             neuron_count,
             BrainComputeBudget::for_custom(neuron_count),
             lobe_layout,
-        )?;
-        spec.validate()?;
-        Ok(spec)
+        )
     }
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate(&self) -> crate::ContractResult<()> {
         self.id.validate()?;
-        if self.neuron_count < 512 {
-            return Err(ScaffoldContractError::BrainClassTooSmall);
-        }
-        if self.tier.is_near_term_gpu_class() && !self.neuron_count.is_multiple_of(128) {
-            return Err(ScaffoldContractError::BrainClassAlignment);
-        }
-        if self.microtile_edge != 16 || self.supertile_edge != 128 {
-            return Err(ScaffoldContractError::BrainClassAlignment);
-        }
-        if self.max_active_synapses != self.compute_budget.max_active_synapses
-            || self.max_active_microtiles != self.compute_budget.max_active_tiles
-        {
-            return Err(ScaffoldContractError::BrainClassAlignment);
-        }
+        bail_if!(self.neuron_count < 512, ContractError::BrainClassTooSmall);
+        bail_if!(
+            (self.tier.is_near_term_gpu_class() && !self.neuron_count.is_multiple_of(128))
+                || self.microtile_edge != 16
+                || self.supertile_edge != 128
+                || self.max_active_synapses != self.compute_budget.max_active_synapses
+                || self.max_active_microtiles != self.compute_budget.max_active_tiles,
+            ContractError::BrainClassAlignment
+        );
         self.lobe_layout.validate_for_neuron_count(self.neuron_count)?;
         self.routing_matrix.validate_for_layout(&self.lobe_layout)?;
-        let motor_region =
-            self.lobe_layout.region(LobeKind::ActionPlanning).ok_or(ScaffoldContractError::LobeRangeCoverage)?;
-        if !motor_region.enabled
-            || self.motor_logical_nodes != motor_region.len
-            || self.motor_logical_nodes == 0
-            || !self.motor_logical_nodes.is_multiple_of(16)
-            || self.motor_physical_stride < self.motor_logical_nodes
-            || !self.motor_physical_stride.is_multiple_of(16)
-        {
-            return Err(ScaffoldContractError::LobeAlignment);
-        }
-        require_current_version(SchemaKind::NeuralProjection, self.routing_schema_version)?;
-        Ok(())
+        let motor = self.lobe_layout.region(LobeKind::ActionPlanning).ok_or(ContractError::LobeRangeCoverage)?;
+        bail_if!(
+            !motor.enabled
+                || self.motor_logical_nodes != motor.len
+                || self.motor_logical_nodes == 0
+                || !self.motor_logical_nodes.is_multiple_of(16)
+                || self.motor_physical_stride < self.motor_logical_nodes
+                || !self.motor_physical_stride.is_multiple_of(16),
+            ContractError::LobeAlignment
+        );
+        require_current_version(SchemaKind::NeuralProjection, self.routing_schema_version)
     }
     pub fn lobe_by_neuron_index(&self, neuron_index: u32) -> Option<&crate::LobeRegion> {
         self.lobe_layout.lobe_by_neuron_index(neuron_index)
-    }
-    pub fn lobe_regions(&self) -> impl Iterator<Item = &crate::LobeRegion> {
-        self.lobe_layout.iter_regions()
-    }
-    pub fn routing_masks(&self) -> &[crate::RoutingMask] {
-        self.routing_matrix.masks()
     }
     fn from_parts(
         id: BrainClassId,
@@ -159,9 +137,9 @@ impl BrainClassSpec {
         neuron_count: u32,
         compute_budget: BrainComputeBudget,
         lobe_layout: LobeLayout,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> crate::ContractResult<Self> {
         let motor_logical_nodes =
-            lobe_layout.region(LobeKind::ActionPlanning).ok_or(ScaffoldContractError::LobeRangeCoverage)?.len;
+            lobe_layout.region(LobeKind::ActionPlanning).ok_or(ContractError::LobeRangeCoverage)?.len;
         let routing_matrix = RoutingMatrix::canonical_for_layout(&lobe_layout);
         let spec = Self {
             id,
@@ -186,68 +164,31 @@ impl BrainClassSpec {
 
 impl BrainComputeBudget {
     pub fn for_tier(tier: BrainScaleTier, neuron_count: u32) -> Self {
-        let (max_active_synapses, max_active_tiles, essential_lobes) = match tier {
-            BrainScaleTier::Nano512 => (
-                8_192,
-                64,
-                vec![LobeKind::InteroceptiveMotivational, LobeKind::PerceptualIntegration, LobeKind::ActionPlanning],
-            ),
-            BrainScaleTier::Small1024 => (
-                16_384,
-                128,
-                vec![
-                    LobeKind::InteroceptiveMotivational,
-                    LobeKind::PerceptualIntegration,
-                    LobeKind::ActionPlanning,
-                    LobeKind::TemporalPredictive,
-                ],
-            ),
-            BrainScaleTier::Standard2048 => (
-                32_768,
-                192,
-                vec![
-                    LobeKind::InteroceptiveMotivational,
-                    LobeKind::PerceptualIntegration,
-                    LobeKind::ActionPlanning,
-                    LobeKind::TemporalPredictive,
-                    LobeKind::MemoryInterface,
-                ],
-            ),
-            BrainScaleTier::Large4096 => (
-                65_536,
-                384,
-                vec![
-                    LobeKind::InteroceptiveMotivational,
-                    LobeKind::PerceptualIntegration,
-                    LobeKind::ActionPlanning,
-                    LobeKind::TemporalPredictive,
-                    LobeKind::MemoryInterface,
-                    LobeKind::WorkingContextExecutive,
-                ],
-            ),
+        const CHAIN: [LobeKind; 6] = [
+            LobeKind::InteroceptiveMotivational,
+            LobeKind::PerceptualIntegration,
+            LobeKind::ActionPlanning,
+            LobeKind::TemporalPredictive,
+            LobeKind::MemoryInterface,
+            LobeKind::WorkingContextExecutive,
+        ];
+        let (max_active_synapses, max_active_tiles, essential_count) = match tier {
+            BrainScaleTier::Nano512 => (8_192, 64, 3),
+            BrainScaleTier::Small1024 => (16_384, 128, 4),
+            BrainScaleTier::Standard2048 => (32_768, 192, 5),
+            BrainScaleTier::Large4096 => (65_536, 384, 6),
             BrainScaleTier::Cognitive32768
             | BrainScaleTier::Student131k
             | BrainScaleTier::Ascended1M
-            | BrainScaleTier::Ascended5M => (
-                neuron_count.saturating_mul(16),
-                (neuron_count / 32).saturating_mul(3).max(384),
-                vec![
-                    LobeKind::InteroceptiveMotivational,
-                    LobeKind::PerceptualIntegration,
-                    LobeKind::ActionPlanning,
-                    LobeKind::TemporalPredictive,
-                    LobeKind::MemoryInterface,
-                    LobeKind::WorkingContextExecutive,
-                ],
-            ),
-            BrainScaleTier::ResearchCustom => {
-                return Self::for_custom(neuron_count);
+            | BrainScaleTier::Ascended5M => {
+                (neuron_count.saturating_mul(16), (neuron_count / 32).saturating_mul(3).max(384), 6)
             }
+            BrainScaleTier::ResearchCustom => return Self::for_custom(neuron_count),
         };
         Self {
             max_active_synapses,
             max_active_tiles,
-            essential_lobes,
+            essential_lobes: CHAIN[..essential_count].to_vec(),
             max_replay_events: replay_events_for_neuron_count(neuron_count),
         }
     }

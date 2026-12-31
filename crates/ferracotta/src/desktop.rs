@@ -13,15 +13,24 @@ use bevy::{
     render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
 };
 use bevy_ferracotta::{
+    editor::{ImportReview, RigView, StudioCloseGuard, StudioSamples},
     CreatureAnimationDriver, CreatureBlueprintComponent, FerracottaEditorPlugin, StudioCreatureRoot, StudioFormBank,
-    StudioOrbitCamera, StudioState, StudioTab, COAT_THEMES,
+    StudioOrbitCamera, StudioSession, StudioState, StudioTab, StudioTemplate, StudioTheme, StudioTool, COAT_THEMES,
 };
 use ferracotta_core::{
     AnimationActivity, AttachmentAnchor, CreatureBlueprint, CreatureFormId, ModularAttachment, PartRole, SymmetryMode,
 };
 
-fn samples() -> bevy_ferracotta::editor::StudioSamples {
-    bevy_ferracotta::editor::StudioSamples::new(&[
+fn reject(bad: bool, msg: &str) -> Result<(), String> {
+    if bad {
+        Err(msg.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn samples() -> StudioSamples {
+    StudioSamples::new(&[
         ("pip", include_bytes!("../assets/creatures/Pip.png")),
         ("bramble", include_bytes!("../assets/creatures/Bramble.png")),
         ("ochre", include_bytes!("../assets/creatures/Ochre.png")),
@@ -38,11 +47,9 @@ fn starter_ids() -> Vec<&'static str> {
 }
 
 #[derive(Resource)]
-struct SmokeGuard {
-    frames_remaining: u32,
-}
+struct SmokeGuard(u32);
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct CaptureGuard {
     path: PathBuf,
     warmup_frames: u32,
@@ -60,28 +67,28 @@ struct ShowcaseRunner {
     ready_wait: u32,
 }
 
-const SHOWCASE_FILES: [&str; 21] = [
-    "01_sculpt_sdf_fur.png",
-    "02_paint_panda_fur.png",
-    "03_paint_viper_scales.png",
-    "04_form_pregnant_fur.png",
-    "05_form_baby_fur.png",
-    "06_form_elder_fur.png",
-    "07_wave_detail.png",
-    "08_half_blink.png",
-    "09_closed_lids.png",
-    "10_portrait.png",
-    "11_rotate.png",
-    "12_morph.png",
-    "13_spine.png",
-    "14_sculptiary.png",
-    "15_drive.png",
-    "16_kilnivore.png",
-    "17_palms_up.png",
-    "18_controls.png",
-    "19_preview.png",
-    "20_legs.png",
-    "21_cancel.png",
+const SHOWCASE_SHOTS: [(usize, u32, &str); 21] = [
+    (1, 8, "01_sculpt_sdf_fur.png"),
+    (3, 8, "02_paint_panda_fur.png"),
+    (5, 8, "03_paint_viper_scales.png"),
+    (7, 8, "04_form_pregnant_fur.png"),
+    (9, 8, "05_form_baby_fur.png"),
+    (11, 14, "06_form_elder_fur.png"),
+    (13, 9, "07_wave_detail.png"),
+    (15, 9, "08_half_blink.png"),
+    (17, 9, "09_closed_lids.png"),
+    (19, 9, "10_portrait.png"),
+    (21, 9, "11_rotate.png"),
+    (23, 9, "12_morph.png"),
+    (25, 9, "13_spine.png"),
+    (27, 9, "14_sculptiary.png"),
+    (29, 9, "15_drive.png"),
+    (31, 10, "16_kilnivore.png"),
+    (33, 10, "17_palms_up.png"),
+    (35, 10, "18_controls.png"),
+    (38, 10, "19_preview.png"),
+    (40, 10, "20_legs.png"),
+    (42, 10, "21_cancel.png"),
 ];
 
 fn is_valid_png(path: &std::path::Path) -> bool {
@@ -165,7 +172,7 @@ struct Options {
     apply: Option<PathBuf>,
     add: Vec<parts::Placement>,
     inspect: bool,
-    rig_view: Option<bevy_ferracotta::editor::RigView>,
+    rig_view: Option<RigView>,
     form: Option<CreatureFormId>,
     list: bool,
     query: Option<String>,
@@ -185,266 +192,200 @@ struct Options {
     smoke: bool,
 }
 
+impl Options {
+    fn outputs(&self) -> [Option<&PathBuf>; 5] {
+        [self.export.as_ref(), self.sheet.as_ref(), self.capture.as_ref(), self.bundle.as_ref(), self.showcase.as_ref()]
+    }
+}
+
+fn take_val(args: &mut impl Iterator<Item = std::ffi::OsString>, flag: &str) -> Result<std::ffi::OsString, String> {
+    args.next()
+        .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn take_str(args: &mut impl Iterator<Item = std::ffi::OsString>, flag: &str) -> Result<String, String> {
+    Ok(take_val(args, flag)?.to_string_lossy().into_owned())
+}
+
+fn take_json<T: serde::de::DeserializeOwned>(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    flag: &str,
+) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(take_str(args, flag)?)).map_err(|e| e.to_string())
+}
+
 fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Options, String> {
     let mut args = args.into_iter();
-    let mut options = Options::default();
+    let mut o = Options::default();
     let mut preview_options = true;
     while let Some(arg) = args.next() {
         let flag = arg.to_string_lossy();
-        let mut value = || {
-            args.next()
-                .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
-                .ok_or_else(|| format!("{flag} needs a value"))
-        };
         preview_options &= matches!(flag.as_ref(), "--template" | "--size" | "--capture" | "--smoke" | "--view");
         match flag.as_ref() {
-            "--template" if options.template.is_none() => options.template = Some(value()?.into()),
-            "--theme" if options.theme.is_none() => options.theme = Some(value()?.into()),
-            "--icons" if options.icons.is_none() => options.icons = Some(value()?.into()),
-            "--print-theme" => options.print_theme = true,
-            "--list-icons" => options.list_icons = true,
-            "--export-icons" if options.export_icons.is_none() => options.export_icons = Some(value()?.into()),
-            "--open" if options.input.is_none() => options.input = Some(value()?.into()),
-            "--starter" if options.starter.is_none() => options.starter = Some(value()?.to_string_lossy().into_owned()),
-            "--export" if options.export.is_none() => options.export = Some(value()?.into()),
-            "--capture" if options.capture.is_none() => options.capture = Some(value()?.into()),
-            "--capture-showcase" if options.showcase.is_none() => options.showcase = Some(value()?.into()),
-            "--review" => options.review = true,
-            "--plan-in" if options.plan_in.is_none() => options.plan_in = Some(value()?.into()),
-            "--plan-out" if options.plan_out.is_none() => options.plan_out = Some(value()?.into()),
-            "--label" if options.label.is_none() => options.label = Some(value()?.to_string_lossy().into_owned()),
-            "--category" if options.category.is_none() => {
-                options.category = Some(value()?.to_string_lossy().into_owned())
+            "--template" if o.template.is_none() => o.template = Some(take_val(&mut args, &flag)?.into()),
+            "--theme" if o.theme.is_none() => o.theme = Some(take_val(&mut args, &flag)?.into()),
+            "--icons" if o.icons.is_none() => o.icons = Some(take_val(&mut args, &flag)?.into()),
+            "--print-theme" => o.print_theme = true,
+            "--list-icons" => o.list_icons = true,
+            "--export-icons" if o.export_icons.is_none() => o.export_icons = Some(take_val(&mut args, &flag)?.into()),
+            "--open" if o.input.is_none() => o.input = Some(take_val(&mut args, &flag)?.into()),
+            "--starter" if o.starter.is_none() => o.starter = Some(take_str(&mut args, &flag)?),
+            "--export" if o.export.is_none() => o.export = Some(take_val(&mut args, &flag)?.into()),
+            "--capture" if o.capture.is_none() => o.capture = Some(take_val(&mut args, &flag)?.into()),
+            "--capture-showcase" if o.showcase.is_none() => o.showcase = Some(take_val(&mut args, &flag)?.into()),
+            "--review" => o.review = true,
+            "--plan-in" if o.plan_in.is_none() => o.plan_in = Some(take_val(&mut args, &flag)?.into()),
+            "--plan-out" if o.plan_out.is_none() => o.plan_out = Some(take_val(&mut args, &flag)?.into()),
+            "--label" if o.label.is_none() => o.label = Some(take_str(&mut args, &flag)?),
+            "--category" if o.category.is_none() => o.category = Some(take_str(&mut args, &flag)?),
+            "--type" if o.kind.is_none() => o.kind = Some(take_str(&mut args, &flag)?),
+            "--pair" | "--no-pair" if o.paired.is_none() => o.paired = Some(flag == "--pair"),
+            "--inspect" => o.inspect = true,
+            "--form" if o.form.is_none() => o.form = Some(take_json(&mut args, &flag)?),
+            "--schema" => o.schema = true,
+            "--list-parts" => o.list = true,
+            "--search" if o.query.is_none() => (o.list, o.query) = (true, Some(take_str(&mut args, &flag)?)),
+            "--apply" if o.apply.is_none() => o.apply = Some(take_val(&mut args, &flag)?.into()),
+            "--dry-run" => (o.inspect, o.dry) = (true, true),
+            "--library" if o.library.is_none() => o.library = Some(take_val(&mut args, &flag)?.into()),
+            "--bundle" if o.bundle.is_none() => o.bundle = Some(take_val(&mut args, &flag)?.into()),
+            "--sheet" if o.sheet.is_none() => o.sheet = Some(take_val(&mut args, &flag)?.into()),
+            "--as" if o.mode.is_none() => {
+                let m = take_str(&mut args, &flag)?;
+                reject(!matches!(m.as_str(), "part" | "creature"), "--as expects part or creature")?;
+                o.mode = Some(m);
             }
-            "--type" if options.kind.is_none() => options.kind = Some(value()?.to_string_lossy().into_owned()),
-            "--pair" | "--no-pair" if options.paired.is_none() => options.paired = Some(flag == "--pair"),
-            "--inspect" => options.inspect = true,
-            "--form" if options.form.is_none() => {
-                options.form = Some(
-                    serde_json::from_value(serde_json::Value::String(value()?.to_string_lossy().into_owned()))
-                        .map_err(|e| e.to_string())?,
-                )
+            "--part-id" if o.part_id.is_none() => {
+                o.part_id = Some(take_str(&mut args, &flag)?.parse().map_err(|_| "Expected a numeric attachment ID")?)
             }
-            "--schema" => options.schema = true,
-            "--list-parts" => options.list = true,
-            "--search" if options.query.is_none() => {
-                options.list = true;
-                options.query = Some(value()?.to_string_lossy().into_owned());
+            "--attach" => {
+                o.add.push(parts::Placement { id: take_str(&mut args, &flag)?, socket: None, symmetry: None })
             }
-            "--apply" if options.apply.is_none() => options.apply = Some(value()?.into()),
-            "--dry-run" => {
-                options.inspect = true;
-                options.dry = true;
+            "--at" => o.add.last_mut().ok_or("Use --attach before --at")?.at(&take_str(&mut args, &flag)?)?,
+            "--single" => o.add.last_mut().ok_or("Use --attach before --single")?.symmetry = Some(SymmetryMode::Single),
+            "--pose" if o.pose.is_none() => o.pose = Some(take_json(&mut args, &flag)?),
+            "--time" if o.phase.is_none() => {
+                let s: f32 = take_str(&mut args, &flag)?.parse().map_err(|_| "Expected seconds")?;
+                reject(!(0.0..=86400.).contains(&s), "Time must be between 0 and 86400 seconds")?;
+                o.phase = Some(s);
             }
-            "--library" if options.library.is_none() => options.library = Some(value()?.into()),
-            "--bundle" if options.bundle.is_none() => options.bundle = Some(value()?.into()),
-            "--sheet" if options.sheet.is_none() => options.sheet = Some(value()?.into()),
-            "--as" if options.mode.is_none() => {
-                let mode = value()?.to_string_lossy().into_owned();
-                if !matches!(mode.as_str(), "part" | "creature") {
-                    return Err("--as expects part or creature".into());
-                }
-                options.mode = Some(mode);
-            }
-            "--part-id" if options.part_id.is_none() => {
-                options.part_id =
-                    Some(value()?.to_string_lossy().parse().map_err(|_| "Expected a numeric attachment ID")?)
-            }
-            "--attach" => options.add.push(parts::Placement::new(value()?.to_string_lossy().into_owned())),
-            "--at" => options.add.last_mut().ok_or("Use --attach before --at")?.at(&value()?.to_string_lossy())?,
-            "--single" => {
-                options.add.last_mut().ok_or("Use --attach before --single")?.symmetry = Some(SymmetryMode::Single)
-            }
-            "--pose" if options.pose.is_none() => {
-                options.pose = Some(
-                    serde_json::from_value(serde_json::Value::String(value()?.to_string_lossy().into_owned()))
-                        .map_err(|e| e.to_string())?,
-                )
-            }
-            "--time" if options.phase.is_none() => {
-                let seconds: f32 = value()?.to_string_lossy().parse().map_err(|_| "Expected seconds")?;
-                if !(0.0..=86400.).contains(&seconds) {
-                    return Err("Time must be between 0 and 86400 seconds".into());
-                }
-                options.phase = Some(seconds);
-            }
-            "--view" if options.view.is_none() => {
+            "--view" if o.view.is_none() => {
                 use std::f32::consts::{FRAC_PI_2, PI};
-                options.view = Some(match value()?.to_string_lossy().as_ref() {
+                let v = take_str(&mut args, &flag)?;
+                o.view = Some(match v.as_str() {
                     "front" => PI,
                     "three-quarter" => PI - 0.448,
                     "side" => FRAC_PI_2,
                     "back" => 0.,
-                    text => {
-                        let angle = text
+                    t => {
+                        let a = t
                             .parse::<f32>()
                             .ok()
                             .filter(|v| v.is_finite())
                             .ok_or("Choose front, three-quarter, side, back or a numeric angle in degrees")?;
-                        PI - angle.rem_euclid(360.).to_radians()
+                        PI - a.rem_euclid(360.).to_radians()
                     }
                 });
             }
-            "--size" if options.size.is_none() => {
-                let raw = value()?;
-                let raw = raw.to_string_lossy();
-                let pair = raw.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
-                options.size = Some(
-                    pair.filter(|(w, h)| (480..=4096).contains(w) && (320..=4096).contains(h))
+            "--size" if o.size.is_none() => {
+                let raw = take_str(&mut args, &flag)?;
+                o.size = Some(
+                    raw.split_once('x')
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                        .filter(|(w, h)| (480..=4096).contains(w) && (320..=4096).contains(h))
                         .ok_or("--size expects WIDTHxHEIGHT from 480x320 to 4096x4096")?,
                 );
             }
-            "--rig-view" if options.rig_view.is_none() => {
-                use bevy_ferracotta::editor::RigView;
-                options.rig_view = Some(match value()?.to_string_lossy().as_ref() {
-                    "joints" => RigView::Bones,
-                    "mesh" => RigView::Mesh,
-                    "weights" => RigView::Weights,
-                    "pose" => RigView::Pose,
-                    "finish" => RigView::Finish,
-                    "clips" => RigView::Clips,
-                    "reduce" => RigView::Reduce,
-                    _ => return Err("Use --rig-view joints, mesh, weights, pose, finish, reduce or clips".into()),
-                });
+            "--rig-view" if o.rig_view.is_none() => {
+                use RigView as R;
+                const V: [(&str, R); 7] = [
+                    ("joints", R::Bones),
+                    ("mesh", R::Mesh),
+                    ("weights", R::Weights),
+                    ("pose", R::Pose),
+                    ("finish", R::Finish),
+                    ("clips", R::Clips),
+                    ("reduce", R::Reduce),
+                ];
+                let s = take_str(&mut args, &flag)?;
+                let found = V.iter().find(|&&(k, _)| k == s).map(|&(_, r)| r);
+                o.rig_view = Some(found.ok_or("Use --rig-view joints, mesh, weights, pose, finish, reduce or clips")?);
             }
-            "--clean" => options.clean = true,
-            "--smoke" => options.smoke = true,
-            path if !path.starts_with('-') && options.input.is_none() => options.input = Some(arg.into()),
+            "--clean" => o.clean = true,
+            "--smoke" => o.smoke = true,
+            path if !path.starts_with('-') && o.input.is_none() => o.input = Some(arg.into()),
             _ => return Err(format!("Unexpected argument {flag}")),
         }
     }
-    if options.template.is_some() && !preview_options {
-        return Err("Use --template on its own or with --capture, --view, --smoke or --size".into());
-    }
-    if options.input.is_some() && options.starter.is_some() {
-        return Err("Choose a file or a starter, not both".into());
-    }
-    if options.apply.is_some() && !options.add.is_empty() {
-        return Err("Use attach operations inside the edit program".into());
-    }
-    if options.capture.is_none() && (options.pose.is_some() || options.phase.is_some() || options.view.is_some()) {
-        return Err("Use --capture for view and pose controls".into());
-    }
-    let outputs = [&options.capture, &options.showcase, &options.export, &options.sheet, &options.bundle]
-        .iter()
-        .filter(|p| p.is_some())
-        .count();
-    if options.dry && outputs != 0 {
-        return Err("A dry run does not write output files".into());
-    }
-    let design =
-        [options.list_icons, options.print_theme, options.export_icons.is_some()].into_iter().filter(|x| *x).count();
-    if design > 1
-        || (design == 1
-            && (options.list
-                || options.schema
-                || options.dry
-                || options.starter.is_some()
-                || options.smoke
-                || options.clean
-                || options.size.is_some()))
-        || (options.list_icons && (options.theme.is_some() || options.icons.is_some()))
-    {
-        return Err("Run theme and icon discovery separately".into());
-    }
-    if (options.list || options.schema || design != 0)
-        && (outputs != 0
-            || options.apply.is_some()
-            || !options.add.is_empty()
-            || options.input.is_some()
-            || options.inspect
-            || options.starter.is_some()
-            || options.smoke
-            || options.clean
-            || options.size.is_some()
-            || options.list && options.schema)
-        || ((options.list || options.schema) && (options.theme.is_some() || options.icons.is_some()))
-    {
-        return Err("Run discovery commands separately from creature edits".into());
-    }
-    if options.smoke && (outputs != 0 || options.inspect || options.dry || options.plan_out.is_some()) {
-        return Err("Run --smoke without file exports, captures, or dry-run inspection".into());
-    }
-    import::validate(&options, outputs)?;
-    let no_window = options.list
-        || options.schema
+    let outputs = o.outputs().into_iter().flatten().count();
+    let design = [o.list_icons, o.print_theme, o.export_icons.is_some()].into_iter().filter(|x| *x).count();
+    let (styled, disc) = (o.theme.is_some() || o.icons.is_some(), o.list || o.schema);
+    let common = o.starter.is_some() || o.smoke || o.clean || o.size.is_some();
+    let (scripted, is_part) = (o.apply.is_some() || !o.add.is_empty(), o.mode.as_deref() == Some("part"));
+    let bad_tpl = o.template.is_some() && !preview_options;
+    reject(bad_tpl, "Use --template on its own or with --capture, --view, --smoke or --size")?;
+    reject(o.input.is_some() && o.starter.is_some(), "Choose a file or a starter, not both")?;
+    reject(o.apply.is_some() && !o.add.is_empty(), "Use attach operations inside the edit program")?;
+    let cap_ctl = o.capture.is_none() && (o.pose.is_some() || o.phase.is_some() || o.view.is_some());
+    reject(cap_ctl, "Use --capture for view and pose controls")?;
+    reject(o.dry && outputs != 0, "A dry run does not write output files")?;
+    let bad_design = design > 1 || (design == 1 && (disc || o.dry || common)) || (o.list_icons && styled);
+    reject(bad_design, "Run theme and icon discovery separately")?;
+    let edit_mix = outputs != 0 || scripted || o.input.is_some() || o.inspect || common || o.list && o.schema;
+    reject(
+        (disc || design != 0) && edit_mix || (disc && styled),
+        "Run discovery commands separately from creature edits",
+    )?;
+    let bad_smoke = o.smoke && (outputs != 0 || o.inspect || o.dry || o.plan_out.is_some());
+    reject(bad_smoke, "Run --smoke without file exports, captures, or dry-run inspection")?;
+    import::validate(&o, outputs)?;
+    let no_win = disc
         || design != 0
-        || options.plan_out.is_some()
-        || options.export.is_some()
-        || options.sheet.is_some()
-        || options.bundle.is_some()
-        || ((options.inspect || options.dry) && options.capture.is_none() && options.showcase.is_none());
-    if options.rig_view.is_some()
-        && (no_window
-            || options.clean
-            || options.review
-            || options.showcase.is_some()
-            || options.pose.is_some()
-            || options.phase.is_some())
-    {
-        return Err("--rig-view requires Studio controls or a Studio capture".into());
-    }
-    if no_window && (options.clean || options.size.is_some()) {
-        return Err("--clean and --size apply only when opening a window or capture".into());
-    }
-    if options.form.is_some()
-        && (options.apply.is_some()
-            || options.review
-            || options.plan_out.is_some()
-            || options.list
-            || options.schema
-            || options.mode.as_deref() == Some("part")
-            || options.showcase.is_some()
-            || (outputs == 0 && !options.inspect && options.add.is_empty()))
-    {
-        return Err("Use --form for inspection, attachment or output. Put form inside an edit program.".into());
-    }
-    if let Some(p) = options.export.as_deref() {
+        || o.plan_out.is_some()
+        || o.export.is_some()
+        || o.sheet.is_some()
+        || o.bundle.is_some()
+        || ((o.inspect || o.dry) && o.capture.is_none() && o.showcase.is_none());
+    let bad_rig = o.rig_view.is_some()
+        && (no_win || o.clean || o.review || o.showcase.is_some() || o.pose.is_some() || o.phase.is_some());
+    reject(bad_rig, "--rig-view requires Studio controls or a Studio capture")?;
+    reject(no_win && (o.clean || o.size.is_some()), "--clean and --size apply only when opening a window or capture")?;
+    let bad_form = o.form.is_some()
+        && (o.apply.is_some()
+            || o.review
+            || o.plan_out.is_some()
+            || disc
+            || is_part
+            || o.showcase.is_some()
+            || (outputs == 0 && !o.inspect && o.add.is_empty()));
+    reject(bad_form, "Use --form for inspection, attachment or output. Put form inside an edit program.")?;
+    for p in [&o.export, &o.capture, &o.sheet].into_iter().flatten() {
         parts::validate_output_name(p, false)?;
-        if !matches!(parts::suffix(p).as_str(), "json" | "png" | "fpart" | "glb" | "blend") {
-            return Err("Choose .json, .png, .fpart, .glb or .blend for export".into());
-        }
     }
-    if let Some(p) = options.bundle.as_deref() {
+    for p in [&o.bundle, &o.showcase, &o.export_icons].into_iter().flatten() {
         parts::validate_output_name(p, true)?;
     }
-    if let Some(p) = options.showcase.as_deref() {
-        parts::validate_output_name(p, true)?;
-    }
-    if let Some(p) = options.export_icons.as_deref() {
-        parts::validate_output_name(p, true)?;
-    }
-    if let Some(path) = options.capture.as_ref() {
-        parts::validate_output_name(path, false)?;
-        if path.parent().is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
-            return Err("Choose an existing screenshot directory".into());
-        }
-    }
-    if let Some(path) = options.sheet.as_ref() {
-        parts::validate_output_name(path, false)?;
-    }
-    let part_output = options.export.as_ref().is_some_and(|p| parts::suffix(p) == "fpart");
-    if options.part_id.is_some() && !part_output {
-        return Err("Use --part-id with --export NAME.fpart".into());
-    }
-    if !options.review
-        && options.mode.as_deref() == Some("part")
-        && (outputs > 0 && !part_output
-            || !options.add.is_empty()
-            || options.apply.is_some()
-            || options.part_id.is_some())
-    {
-        return Err("A model imported as a part can be exported to .fpart".into());
-    }
-    if outputs > 1 {
-        return Err("Choose one output per run".into());
-    }
-    if let Some(path) = options.capture.as_ref().or(options.sheet.as_ref()) {
-        if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")) {
-            return Err("Use .png for a screenshot".into());
-        }
-    }
-    Ok(options)
+    let part_out = o.export.as_ref().is_some_and(|p| parts::suffix(p) == "fpart");
+    let bad_exp = o
+        .export
+        .as_deref()
+        .is_some_and(|p| !matches!(parts::suffix(p).as_str(), "json" | "png" | "fpart" | "glb" | "blend"));
+    reject(bad_exp, "Choose .json, .png, .fpart, .glb or .blend for export")?;
+    let bad_cap_dir =
+        o.capture.as_ref().is_some_and(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty() && !d.is_dir()));
+    reject(bad_cap_dir, "Choose an existing screenshot directory")?;
+    reject(o.part_id.is_some() && !part_out, "Use --part-id with --export NAME.fpart")?;
+    let bad_part = !o.review && is_part && (outputs > 0 && !part_out || scripted || o.part_id.is_some());
+    reject(bad_part, "A model imported as a part can be exported to .fpart")?;
+    reject(outputs > 1, "Choose one output per run")?;
+    let bad_png = o
+        .capture
+        .as_ref()
+        .or(o.sheet.as_ref())
+        .is_some_and(|p| !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")));
+    reject(bad_png, "Use .png for a screenshot")?;
+    Ok(o)
 }
 
 fn help_or_version_arg(args: &[std::ffi::OsString]) -> Option<&'static str> {
@@ -494,7 +435,6 @@ pub fn run(desktop: bool, dialogs: bool) -> AppExit {
 
 fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
     if let Some(folder) = &options.template {
-        use bevy_ferracotta::{StudioSession, StudioTemplate};
         let mut template = StudioTemplate::from_directory(folder)?;
         if let Some(yaw) = options.view {
             template.rules.initial_view_degrees = Some((std::f32::consts::PI - yaw).to_degrees());
@@ -513,47 +453,36 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
         return Ok(AppExit::Success);
     }
     let style = if options.list || options.schema {
-        bevy_ferracotta::StudioTheme::default()
+        StudioTheme::default()
     } else {
         appearance::theme(&options, &parts::validated_root(options.library.clone(), desktop)?)?
     };
-    let (initial_blueprint, save_path, queued, proposal, form, receipt) =
-        match parts::prepare(&options, desktop, &style)? {
-            parts::Launch::Start { family, save, queued, form, receipt } => {
-                (*family, save, queued, None, form, receipt)
-            }
-            parts::Launch::Review(save, draft) => {
-                (CreatureBlueprint::default(), save, None, Some(draft), CreatureFormId::AdultFemale, None)
-            }
-            parts::Launch::Done => return Ok(AppExit::Success),
-        };
+    let Some(start) = parts::prepare(&options, desktop, &style)? else {
+        return Ok(AppExit::Success);
+    };
     if let Some(dir) = &options.showcase {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        if std::fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some() {
-            return Err("Choose an empty showcase folder".into());
-        }
+        reject(std::fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some(), "Choose an empty showcase folder")?;
     }
     let mut app = window(&options, "Ferracotta Studio");
-    app.insert_resource(samples());
-    app.add_plugins(FerracottaEditorPlugin { initial_blueprint, save_path });
+    app.insert_resource(samples())
+        .add_plugins(FerracottaEditorPlugin { initial_blueprint: *start.family, save_path: start.save });
     if interactive(&options) {
-        app.add_plugins(bevy_ferracotta::editor::StudioCloseGuard);
+        app.add_plugins(StudioCloseGuard);
     }
     appearance::install(&mut app, &options, desktop, style)?;
-    // Keep the standalone window icon out of embedded/white-label sessions.
     #[cfg(windows)]
     if style.icons == bevy_ferracotta::IconSet::Kilnivore && options.icons.is_none() {
         app.add_systems(Startup, studio_window_icon);
     }
-    app.world_mut().resource_mut::<StudioFormBank>().active_form = form;
-
+    app.world_mut().resource_mut::<StudioFormBank>().active_form = start.form;
     {
         let mut state = app.world_mut().resource_mut::<StudioState>();
-        if let Some(path) = queued {
+        if let Some(path) = start.queued {
             state.queue_open(path);
         }
         if options.starter.as_deref() == Some("blank") {
-            state.select_tool(bevy_ferracotta::StudioTool::Body);
+            state.select_tool(StudioTool::Body);
         }
         if options.input.is_some() || options.starter.is_some() {
             state.frame_subject();
@@ -565,13 +494,13 @@ fn launch(options: Options, desktop: bool) -> Result<AppExit, String> {
             state.open_rig(view);
         }
     }
-    if let Some(proposal) = proposal {
+    if let Some(proposal) = start.proposal {
         let (draft, plan) = *proposal;
-        app.world_mut().resource_mut::<bevy_ferracotta::editor::ImportReview>().open(draft, Some(plan))?;
+        app.world_mut().resource_mut::<ImportReview>().open(draft, Some(plan))?;
     }
     let exit = run_window(app, options)?;
     if exit.is_success() {
-        if let Some(report) = receipt {
+        if let Some(report) = start.receipt {
             println!("{report}");
         }
     }
@@ -607,18 +536,14 @@ fn interactive(options: &Options) -> bool {
 
 fn window(options: &Options, title: &str) -> App {
     let smoke = options.smoke || options.capture.is_some();
-    let mut app = App::new();
     let visible = !smoke && options.showcase.is_none();
+    let mut app = App::new();
     if visible {
-        // Stay responsive to focus and file-dialog events without running a
-        // full-rate animated preview behind the player's game.
         app.insert_resource(bevy::winit::WinitSettings {
             unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(250)),
             ..default()
         });
     }
-    // Automated runs can reach the first screenshot (or exit) before async
-    // mesh pipelines are ready, especially with a cold driver cache.
     let plugins = DefaultPlugins.set(bevy::render::RenderPlugin {
         synchronous_pipeline_compilation: smoke || options.showcase.is_some(),
         ..default()
@@ -643,126 +568,115 @@ fn window(options: &Options, title: &str) -> App {
 }
 
 fn run_window(mut app: App, options: Options) -> Result<AppExit, String> {
-    let Options { smoke, view, pose, phase, .. } = options;
-    let output = options.capture.clone();
-    let showcase_out = options.showcase.clone();
-    // A window can exit successfully even when a material failed to compile.
-    // Carry permanent errors back from the render thread for automated runs.
+    let Options { smoke, view, pose, phase, capture, showcase, .. } = options;
+    let (output, showcase_out) = (capture.clone(), showcase.clone());
     let shader_error = std::sync::Arc::new(std::sync::OnceLock::new());
     if smoke || output.is_some() || showcase_out.is_some() {
-        use bevy::render::{
-            render_resource::{CachedPipelineState, PipelineCache},
-            Render, RenderApp, RenderSystems,
+        use bevy::{
+            render::{
+                render_resource::{CachedPipelineState, PipelineCache},
+                Render, RenderApp, RenderSystems,
+            },
+            shader::ShaderCacheError as Err,
         };
-        use bevy::shader::ShaderCacheError;
-
         let failure = shader_error.clone();
         let check = move |cache: Res<PipelineCache>| {
-            for pipeline in cache.pipelines() {
-                if let CachedPipelineState::Err(
-                    err @ (ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_)),
-                ) = &pipeline.state
-                {
-                    failure.get_or_init(|| err.to_string());
-                    break;
-                }
+            if let Some(err) = cache.pipelines().find_map(|p| match &p.state {
+                CachedPipelineState::Err(e @ (Err::ProcessShaderError(_) | Err::CreateShaderModule(_))) => Some(e),
+                _ => None,
+            }) {
+                failure.get_or_init(|| err.to_string());
             }
         };
         app.sub_app_mut(RenderApp).add_systems(Render, check.in_set(RenderSystems::Cleanup));
     }
-    if let Some(path) = options.capture {
+    if let Some(path) = capture {
         if let Some(yaw) = view {
             app.world_mut().resource_mut::<StudioOrbitCamera>().yaw = yaw;
         }
-        // Use an exact pose for reproducible captures regardless of GPU startup time.
-        app.add_systems(PreUpdate, move |mut driver: Query<&mut CreatureAnimationDriver, With<StudioCreatureRoot>>| {
-            if let Ok(mut d) = driver.single_mut() {
-                d.paused = true;
-                d.time_sec = phase.unwrap_or(0.24);
-                d.activity = pose.unwrap_or_default();
+        app.add_systems(PreUpdate, move |mut q: Query<&mut CreatureAnimationDriver, With<StudioCreatureRoot>>| {
+            if let Ok(mut d) = q.single_mut() {
+                (d.paused, d.time_sec, d.activity) = (true, phase.unwrap_or(0.24), pose.unwrap_or_default());
             }
-        });
-        app.insert_resource(CaptureGuard {
-            path,
-            warmup_frames: 16,
-            timeout_frames: 240,
-            requested: false,
-            captured: false,
-            post_frames: 4,
         })
-        .add_systems(
-            Update,
-            |mut commands: Commands,
-             mut guard: ResMut<CaptureGuard>,
-             subject: Query<&CreatureBlueprintComponent, With<StudioCreatureRoot>>,
-             mut exit: MessageWriter<AppExit>| {
-                if guard.timeout_frames == 0 {
-                    exit.write(AppExit::error());
-                    return;
-                }
-                guard.timeout_frames -= 1;
-                if guard.captured {
-                    if guard.post_frames == 0 || is_valid_png(&guard.path) {
-                        exit.write(AppExit::Success);
-                    } else {
-                        guard.post_frames -= 1;
-                    }
-                    return;
-                }
-                if guard.requested {
-                    return;
-                }
-                if subject.single().is_ok_and(|bp| bp.dirty) {
-                    return;
-                }
-                if guard.warmup_frames > 0 {
-                    guard.warmup_frames -= 1;
-                    return;
-                }
-                guard.requested = true;
-                let dest = guard.path.clone();
-                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dest)).observe(
-                    |_: On<ScreenshotCaptured>, mut g: ResMut<CaptureGuard>| {
-                        g.captured = true;
-                    },
-                );
-            },
-        );
-    } else if let Some(dir) = options.showcase {
+        .insert_resource(CaptureGuard { path, warmup_frames: 16, timeout_frames: 240, post_frames: 4, ..default() })
+        .add_systems(Update, capture_step);
+    } else if let Some(dir) = showcase {
         app.insert_resource(ShowcaseRunner { out_dir: dir, step: 0, wait_frames: 8, ready_wait: 300 })
             .add_systems(Update, run_showcase_capture);
     } else if smoke {
-        app.insert_resource(SmokeGuard { frames_remaining: 6 }).add_systems(Update, smoke_exit);
+        app.insert_resource(SmokeGuard(6)).add_systems(
+            Update,
+            |mut g: ResMut<SmokeGuard>, mut exit: MessageWriter<AppExit>| {
+                if g.0 == 0 {
+                    exit.write(AppExit::Success);
+                } else {
+                    g.0 -= 1;
+                }
+            },
+        );
     }
-
     let exit = app.run();
     if let Some(err) = shader_error.get() {
         return Err(err.clone());
     }
     if exit.is_success() {
         if let Some(path) = output {
-            if !is_valid_png(&path) {
-                return Err(format!("Could not save screenshot to {}", path.display()));
-            }
+            reject(!is_valid_png(&path), &format!("Could not save screenshot to {}", path.display()))?;
         }
         if let Some(dir) = showcase_out {
-            for name in SHOWCASE_FILES {
+            for (_, _, name) in SHOWCASE_SHOTS {
                 let file = dir.join(name);
-                if !is_valid_png(&file) {
-                    return Err(format!("Missing or incomplete showcase screenshot {}", file.display()));
-                }
+                reject(!is_valid_png(&file), &format!("Missing or incomplete showcase screenshot {}", file.display()))?;
             }
         }
     }
     Ok(exit)
 }
 
-fn smoke_exit(mut guard: ResMut<SmokeGuard>, mut exit: MessageWriter<AppExit>) {
-    if guard.frames_remaining == 0 {
-        exit.write(AppExit::Success);
-    } else {
-        guard.frames_remaining -= 1;
+fn capture_step(
+    mut cmds: Commands,
+    mut g: ResMut<CaptureGuard>,
+    sub: Query<&CreatureBlueprintComponent, With<StudioCreatureRoot>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if g.timeout_frames == 0 {
+        exit.write(AppExit::error());
+        return;
     }
+    g.timeout_frames -= 1;
+    if g.captured {
+        if g.post_frames == 0 || is_valid_png(&g.path) {
+            exit.write(AppExit::Success);
+        } else {
+            g.post_frames -= 1;
+        }
+    } else if !g.requested && !sub.single().is_ok_and(|bp| bp.dirty) {
+        if g.warmup_frames > 0 {
+            g.warmup_frames -= 1;
+        } else {
+            g.requested = true;
+            cmds.spawn(Screenshot::primary_window())
+                .observe(save_to_disk(g.path.clone()))
+                .observe(|_: On<ScreenshotCaptured>, mut g: ResMut<CaptureGuard>| g.captured = true);
+        }
+    }
+}
+
+fn add_ornament(bp: &mut CreatureBlueprint, part: &str, at: (u8, f32, [f32; 3]), sym: SymmetryMode, scale: [f32; 3]) {
+    let id = bp.next_attachment_id();
+    let (spine_segment, t, radial_dir) = at;
+    bp.attachments.push(ModularAttachment {
+        design: Default::default(),
+        id,
+        part_id: part.into(),
+        role: PartRole::ArmorOrOrnament,
+        anchor: AttachmentAnchor::SdfSurface { spine_segment, t, radial_dir, embed_depth: 0.03 },
+        symmetry: sym,
+        scale,
+        rotation_xyz: [0.0; 3],
+        limb_chain: None,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,381 +690,181 @@ fn run_showcase_capture(
     mut creature_q: Query<(&mut CreatureBlueprintComponent, &mut CreatureAnimationDriver), With<StudioCreatureRoot>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Ok((mut bp_comp, mut driver)) = creature_q.single_mut() else {
-        return;
-    };
-
+    use AnimationActivity as A;
+    use CreatureFormId as F;
+    use StudioTab as T;
+    let Ok((mut bp_comp, mut driver)) = creature_q.single_mut() else { return };
     if bp_comp.dirty {
         return;
     }
     if runner.step == 27 && !state.sculptiary_ready() {
         if runner.ready_wait == 0 {
             exit.write(AppExit::error());
-            return;
+        } else {
+            runner.ready_wait -= 1;
         }
-        runner.ready_wait -= 1;
         return;
     }
     if runner.wait_frames > 0 {
         runner.wait_frames -= 1;
         return;
     }
-
-    match runner.step {
-        // Use the same cards and gestures that ship in the Sculptiary.
-        0 => {
-            let bp = samples().open("pip").expect("bundled Pip card");
-            bank.load_from_blueprint(bp);
-            bp_comp.blueprint = bank.get_form(CreatureFormId::AdultFemale);
-            bp_comp.mark_dirty();
-            state.select_tool(bevy_ferracotta::StudioTool::Body);
-            state.selected_attachment = Some(4);
-            state.frame_subject();
-            driver.activity = AnimationActivity::Idle;
-            driver.time_sec = 0.0;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 0.52;
-            orbit.pitch = 0.055;
-            orbit.distance = 2.94;
-            orbit.target = Vec3::new(0.04, 0.64, 0.07);
-            runner.wait_frames = 10;
-            runner.step = 1;
-        }
-        1 => {
-            let path = runner.out_dir.join("01_sculpt_sdf_fur.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 8;
-            runner.step = 2;
-        }
-        // Stage 2: Setup Shot 2 — Paint Mode (Panda Kin with thick 12-layer 3D volumetric fur!)
-        2 => {
-            let mut bp = samples().open("pip").expect("bundled Pip card");
-            bp.name = "Panda Kin".into();
-            bp.coat = COAT_THEMES[1].coat; // Panda Kin Fur + Mask + 85% fluff
-            bank.load_from_blueprint(bp);
-            bp_comp.blueprint = bank.get_form(CreatureFormId::AdultFemale);
-            bp_comp.mark_dirty();
-            state.active_tab = StudioTab::Paint;
-            state.status_message = "Paint Mode: 20-layer combed 3D fur shells + White Belly + 10 skin textures".into();
-            driver.activity = AnimationActivity::Curious;
-            driver.time_sec = 0.4;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 0.38;
-            orbit.pitch = 0.055;
-            orbit.distance = 2.98;
-            orbit.target = Vec3::new(0.0, 0.65, 0.0);
-            runner.wait_frames = 10;
-            runner.step = 3;
-        }
-        3 => {
-            let path = runner.out_dir.join("02_paint_panda_fur.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 8;
-            runner.step = 4;
-        }
-        // Stage 4: Setup Shot 3 — Paint Mode (Jungle Viper quadruped with glossy triplanar scales & dorsal crest!)
-        4 => {
-            let mut bp = CreatureBlueprint::preset_quadruped();
-            bp.name = "Jungle Viper".into();
-            bp.coat = COAT_THEMES[3].coat; // Jungle Viper glossy scales + spotted
-            let crest_id = bp.next_attachment_id();
-            bp.attachments.push(ModularAttachment {
-                design: Default::default(),
-                id: crest_id,
-                part_id: "crest-dorsal".into(),
-                role: PartRole::ArmorOrOrnament,
-                anchor: AttachmentAnchor::SdfSurface {
-                    spine_segment: 1,
-                    t: 0.55,
-                    radial_dir: [0.0, 1.0, 0.0],
-                    embed_depth: 0.03,
-                },
-                symmetry: SymmetryMode::Centerline,
-                scale: [1.1, 1.25, 1.35],
-                rotation_xyz: [0.0; 3],
-                limb_chain: None,
-            });
-            bank.load_from_blueprint(bp);
-            bp_comp.blueprint = bank.get_form(CreatureFormId::AdultFemale);
-            bp_comp.mark_dirty();
-            state.active_tab = StudioTab::Paint;
-            state.status_message = "Paint Mode: Triplanar hexagonal Scales + Spotted coat + dorsal crest".into();
-            driver.activity = AnimationActivity::Moving;
-            driver.time_sec = 0.35;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 0.92;
-            orbit.pitch = 0.22;
-            orbit.distance = 2.85;
-            orbit.target = Vec3::new(0.0, 0.48, -0.06);
-            runner.wait_frames = 10;
-            runner.step = 5;
-        }
-        5 => {
-            let path = runner.out_dir.join("03_paint_viper_scales.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 8;
-            runner.step = 6;
-        }
-        // Stage 6: Setup Shot 4 — Auto-Generated Pregnant Form (side-3/4 view showing rounded gravid belly!)
-        6 => {
-            let bp = samples().open("pip").expect("bundled Pip card");
-            bank.load_from_blueprint(bp);
-            bank.active_form = CreatureFormId::Pregnant;
-            bp_comp.blueprint = bank.get_form(CreatureFormId::Pregnant);
-            bp_comp.mark_dirty();
-            state.active_tab = StudioTab::TestDrive;
-            state.status_message = "Auto-Generated Pregnant Form (editable in Sculpt & Paint!)".into();
-            driver.activity = AnimationActivity::Idle;
-            driver.time_sec = 0.2;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 1.08;
-            orbit.pitch = 0.12;
-            orbit.distance = 2.95;
-            orbit.target = Vec3::new(0.0, 0.64, 0.0);
-            runner.wait_frames = 10;
-            runner.step = 7;
-        }
-        7 => {
-            let path = runner.out_dir.join("04_form_pregnant_fur.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 8;
-            runner.step = 8;
-        }
-        // Stage 8: Setup Shot 5 — Auto-Generated Baby Form (big head & eyes, fluffy down!)
-        8 => {
-            bank.active_form = CreatureFormId::Baby;
-            bp_comp.blueprint = bank.get_form(CreatureFormId::Baby);
-            bp_comp.mark_dirty();
-            state.active_tab = StudioTab::TestDrive;
-            state.status_message =
-                "Auto-Generated Baby Form: neotenic big head & eyes, shorter limbs, extra-fluffy down".into();
-            driver.activity = AnimationActivity::Signaling;
-            driver.time_sec = 0.25;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 0.42;
-            orbit.pitch = 0.14;
-            orbit.distance = 2.30;
-            orbit.target = Vec3::new(0.0, 0.44, 0.0);
-            runner.wait_frames = 10;
-            runner.step = 9;
-        }
-        9 => {
-            let path = runner.out_dir.join("05_form_baby_fur.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 8;
-            runner.step = 10;
-        }
-        // Stage 10: Setup Shot 6 — Auto-Generated Elder Male / Elder Form (silvered coat, mature horns, Test Drive Walk!)
-        10 => {
-            let mut bp = samples().open("pip").expect("bundled Pip card");
-            let horn_id = bp.next_attachment_id();
-            bp.attachments.push(ModularAttachment {
-                design: Default::default(),
-                id: horn_id,
-                part_id: "horn-curved".into(),
-                role: PartRole::ArmorOrOrnament,
-                anchor: AttachmentAnchor::SdfSurface {
-                    spine_segment: 3,
-                    t: 0.92,
-                    radial_dir: [0.42, 0.85, -0.30],
-                    embed_depth: 0.03,
-                },
-                symmetry: SymmetryMode::BilateralX,
-                scale: [0.95, 0.95, 0.95],
-                rotation_xyz: [0.0; 3],
-                limb_chain: None,
-            });
-            bank.load_from_blueprint(bp);
-            bank.active_form = CreatureFormId::Elder;
-            bp_comp.blueprint = bank.get_form(CreatureFormId::Elder);
-            bp_comp.mark_dirty();
-            state.active_tab = StudioTab::TestDrive;
-            state.status_message =
-                "Auto-Generated Elder Form: dignified silvering, larger mature horns & gentle stoop".into();
-            driver.activity = AnimationActivity::Moving;
-            driver.speed = 0.85;
-            driver.time_sec = 0.35;
-            driver.paused = true;
-            orbit.yaw = std::f32::consts::PI - 0.58;
-            orbit.pitch = 0.14;
-            orbit.distance = 2.95;
-            orbit.target = Vec3::new(0.0, 0.64, 0.0);
-            runner.wait_frames = 10;
-            runner.step = 11;
-        }
-        11 => {
-            let path = runner.out_dir.join("06_form_elder_fur.png");
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 14;
-            runner.step = 12;
-        }
-        // Same lens and pose across the blink sequence, without UI selection rings.
-        12 | 14 | 16 | 18 => {
-            if runner.step == 12 {
-                let bp = samples().open("pip").expect("bundled Pip card");
+    if let Some(&(_, wait, file)) = SHOWCASE_SHOTS.iter().find(|&&(s, ..)| s == runner.step) {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join(file)));
+        (runner.wait_frames, runner.step) = (wait, runner.step + 1);
+        return;
+    }
+    let set_bp =
+        |bank: &mut StudioFormBank, bp_comp: &mut CreatureBlueprintComponent, bp: Option<CreatureBlueprint>, form| {
+            if let Some(bp) = bp {
                 bank.load_from_blueprint(bp);
-                bank.active_form = CreatureFormId::Baby;
-                bp_comp.blueprint = bank.get_form(bank.active_form);
-                bp_comp.mark_dirty();
-                driver.activity = AnimationActivity::Signaling;
-                orbit.yaw = std::f32::consts::PI - 0.17;
-                orbit.pitch = 0.045;
-                orbit.distance = 1.31;
-                orbit.target = Vec3::new(0.064, 0.702, -0.065);
-                state.status_message = "Face and hand detail".into();
-            } else if runner.step == 14 {
-                bank.active_form = CreatureFormId::AdultFemale;
-                bp_comp.blueprint = bank.get_form(bank.active_form);
-                bp_comp.mark_dirty();
-                driver.activity = AnimationActivity::Idle;
-                orbit.yaw = std::f32::consts::PI - 0.27;
-                orbit.distance = 1.32;
-                orbit.target = Vec3::new(0.0, 1.10, -0.10);
-                state.status_message = "Eyelid detail".into();
             }
-            driver.time_sec = match runner.step {
-                12 => 0.25,
-                14 => 2.34,
-                16 => 2.39,
-                _ => 2.57,
+            (bank.active_form, bp_comp.blueprint) = (form, bank.get_form(form));
+            bp_comp.mark_dirty();
+        };
+    let cam = |orbit: &mut StudioOrbitCamera, yaw_off: f32, pitch: f32, dist: f32, tgt: [f32; 3]| {
+        (orbit.yaw, orbit.pitch, orbit.distance, orbit.target) =
+            (std::f32::consts::PI - yaw_off, pitch, dist, Vec3::from(tgt));
+    };
+    let pip = || samples().open("pip").expect("bundled Pip card");
+
+    type IntroShot = (F, Option<T>, A, f32, f32, f32, f32, [f32; 3]);
+    const INTRO: [IntroShot; 6] = [
+        (F::AdultFemale, None, A::Idle, 0.0, 0.52, 0.055, 2.94, [0.04, 0.64, 0.07]),
+        (F::AdultFemale, Some(T::Paint), A::Curious, 0.4, 0.38, 0.055, 2.98, [0.0, 0.65, 0.0]),
+        (F::AdultFemale, Some(T::Paint), A::Moving, 0.35, 0.92, 0.22, 2.85, [0.0, 0.48, -0.06]),
+        (F::Pregnant, Some(T::TestDrive), A::Idle, 0.2, 1.08, 0.12, 2.95, [0.0, 0.64, 0.0]),
+        (F::Baby, Some(T::TestDrive), A::Signaling, 0.25, 0.42, 0.14, 2.30, [0.0, 0.44, 0.0]),
+        (F::Elder, Some(T::TestDrive), A::Moving, 0.35, 0.58, 0.14, 2.95, [0.0, 0.64, 0.0]),
+    ];
+    runner.wait_frames = match runner.step {
+        12..=18 => 6,
+        20..=28 | 36..=39 => 12,
+        30 | 32 => 20,
+        _ => 10,
+    };
+    match runner.step {
+        s @ (0 | 2 | 4 | 6 | 8 | 10) => {
+            let (form, tab, act, t, yaw, pitch, dist, tgt) = INTRO[s / 2];
+            let bp = match s {
+                0 | 6 => Some(pip()),
+                2 => {
+                    let mut bp = pip();
+                    (bp.name, bp.coat) = ("Panda Kin".into(), COAT_THEMES[1].coat);
+                    Some(bp)
+                }
+                4 => {
+                    let mut bp = CreatureBlueprint::preset_quadruped();
+                    (bp.name, bp.coat) = ("Jungle Viper".into(), COAT_THEMES[3].coat);
+                    add_ornament(
+                        &mut bp,
+                        "crest-dorsal",
+                        (1, 0.55, [0., 1., 0.]),
+                        SymmetryMode::Centerline,
+                        [1.1, 1.25, 1.35],
+                    );
+                    Some(bp)
+                }
+                8 => None,
+                _ => {
+                    let mut bp = pip();
+                    add_ornament(
+                        &mut bp,
+                        "horn-curved",
+                        (3, 0.92, [0.42, 0.85, -0.30]),
+                        SymmetryMode::BilateralX,
+                        [0.95; 3],
+                    );
+                    driver.speed = 0.85;
+                    Some(bp)
+                }
             };
-            runner.wait_frames = 6;
-            runner.step += 1;
-        }
-        13 | 15 | 17 | 19 => {
-            let names = ["07_wave_detail.png", "08_half_blink.png", "09_closed_lids.png", "10_portrait.png"];
-            let path = runner.out_dir.join(names[(runner.step - 13) / 2]);
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 9;
-            runner.step += 1;
-        }
-        20 | 22 | 24 | 26 | 28 => {
-            use bevy_ferracotta::StudioTool;
-            if runner.step == 20 {
-                *orbit = StudioOrbitCamera::default();
-                state.selected_attachment = Some(9);
-                state.select_tool(StudioTool::Rotate);
-                state.frame_subject();
-                driver.time_sec = 0.25;
-            } else if runner.step == 22 {
-                state.select_tool(StudioTool::Morph);
-            } else if runner.step == 24 {
+            set_bp(&mut bank, &mut bp_comp, bp, form);
+            if s == 0 {
                 state.select_tool(StudioTool::Body);
-            } else if runner.step == 26 {
-                bank.load_from_blueprint(CreatureBlueprint::preset_kilnivore());
-                bp_comp.blueprint = bank.female.clone();
-                bp_comp.mark_dirty();
-                state.select_tool(StudioTool::Move);
+                state.selected_attachment = Some(4);
                 state.frame_subject();
-                state.open_sculptiary(true);
-            } else {
-                state.test_drive(true, true);
-                orbit.yaw = std::f32::consts::PI - 0.25;
-                driver.activity = AnimationActivity::Signaling;
             }
-            runner.wait_frames = 12;
-            runner.step += 1;
+            if let Some(tab) = tab {
+                state.active_tab = tab;
+            }
+            (driver.activity, driver.time_sec, driver.paused) = (act, t, true);
+            cam(&mut orbit, yaw, pitch, dist, tgt);
         }
-        21 | 23 | 25 | 27 | 29 => {
-            let names = ["11_rotate.png", "12_morph.png", "13_spine.png", "14_sculptiary.png", "15_drive.png"];
-            let path = runner.out_dir.join(names[(runner.step - 21) / 2]);
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-            runner.wait_frames = 9;
-            runner.step += 1;
+        12 => {
+            set_bp(&mut bank, &mut bp_comp, Some(pip()), F::Baby);
+            (driver.activity, driver.time_sec) = (A::Signaling, 0.25);
+            cam(&mut orbit, 0.17, 0.045, 1.31, [0.064, 0.702, -0.065]);
+        }
+        14 => {
+            set_bp(&mut bank, &mut bp_comp, None, F::AdultFemale);
+            (driver.activity, driver.time_sec) = (A::Idle, 2.34);
+            let pitch = orbit.pitch;
+            cam(&mut orbit, 0.27, pitch, 1.32, [0.0, 1.10, -0.10]);
+        }
+        16 | 18 => driver.time_sec = if runner.step == 16 { 2.39 } else { 2.57 },
+        20 => {
+            (*orbit, state.selected_attachment, driver.time_sec) = (StudioOrbitCamera::default(), Some(9), 0.25);
+            state.select_tool(StudioTool::Rotate);
+            state.frame_subject();
+        }
+        22 => state.select_tool(StudioTool::Morph),
+        24 => state.select_tool(StudioTool::Body),
+        26 => {
+            set_bp(&mut bank, &mut bp_comp, Some(CreatureBlueprint::preset_kilnivore()), F::AdultFemale);
+            state.select_tool(StudioTool::Move);
+            state.frame_subject();
+            state.open_sculptiary(true);
+        }
+        28 => {
+            state.test_drive(true, true);
+            (orbit.yaw, driver.activity) = (std::f32::consts::PI - 0.25, A::Signaling);
         }
         30 | 32 => {
             if runner.step == 30 {
-                bank.load_from_blueprint(CreatureBlueprint::preset_kilnivore());
-                bank.active_form = CreatureFormId::AdultFemale;
-                bp_comp.blueprint = bank.female.clone();
-                bp_comp.mark_dirty();
+                set_bp(&mut bank, &mut bp_comp, Some(CreatureBlueprint::preset_kilnivore()), F::AdultFemale);
                 state.test_drive(false, false);
-                state.select_tool(bevy_ferracotta::StudioTool::Move);
-                state.selected_attachment = None;
-                state.active_part_category = "Hands".into();
-                *orbit = StudioOrbitCamera::default();
-                orbit.yaw = std::f32::consts::PI - 0.448;
-                *driver = CreatureAnimationDriver::default();
-                driver.activity = AnimationActivity::Idle;
+                state.select_tool(StudioTool::Move);
+                (state.selected_attachment, state.active_part_category) = (None, "Hands".into());
+                *orbit = StudioOrbitCamera { yaw: std::f32::consts::PI - 0.448, ..default() };
+                *driver = CreatureAnimationDriver { activity: A::Idle, ..default() };
             } else {
                 state.show_controls(false);
-                orbit.yaw = std::f32::consts::PI;
-                driver.activity = AnimationActivity::Inspecting;
+                (orbit.yaw, driver.activity) = (std::f32::consts::PI, A::Inspecting);
             }
             state.frame_subject();
-            driver.paused = true;
-            driver.time_sec = 0.24;
-            runner.wait_frames = 20;
-            runner.step += 1;
+            (driver.paused, driver.time_sec) = (true, 0.24);
         }
         34 => {
             state.show_controls(true);
             state.show_shortcuts(true);
-            driver.activity = AnimationActivity::Idle;
-            runner.wait_frames = 10;
-            runner.step += 1;
-        }
-        31 | 33 | 35 => {
-            let name = match runner.step {
-                31 => "16_kilnivore.png",
-                33 => "17_palms_up.png",
-                _ => "18_controls.png",
-            };
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join(name)));
-            runner.wait_frames = 10;
-            runner.step += 1;
+            driver.activity = A::Idle;
         }
         36 => {
             state.show_shortcuts(false);
-            state.select_tool(bevy_ferracotta::StudioTool::Move);
-            bank.load_from_blueprint(CreatureBlueprint::preset_serpent());
-            bp_comp.blueprint = bank.female.clone();
-            bp_comp.mark_dirty();
-            state.active_part_category = "Ears".into();
-            orbit.yaw = std::f32::consts::PI - 0.64;
-            orbit.pitch = 0.23;
-            orbit.distance = 2.65;
-            orbit.target = Vec3::new(0., 0.23, -0.11);
-            driver.time_sec = 0.;
-            runner.step += 1;
-            runner.wait_frames = 12;
+            state.select_tool(StudioTool::Move);
+            set_bp(&mut bank, &mut bp_comp, Some(CreatureBlueprint::preset_serpent()), F::AdultFemale);
+            (state.active_part_category, driver.time_sec) = ("Ears".into(), 0.);
+            cam(&mut orbit, 0.64, 0.23, 2.65, [0., 0.23, -0.11]);
         }
         37 | 39 => {
-            // Exercise the real placement path without sending desktop
-            // input or committing a specimen to the user's library.
             let Ok((camera, view)) = camera.single() else { return };
-            let (category, part, p) = if runner.step == 37 {
+            let (cat, part, p) = if runner.step == 37 {
                 ("Ears", "ear-fennec", Vec3::new(0.06, 0.52, -0.77))
             } else {
                 ("Legs", "leg-stout", Vec3::new(0.05, 0.19, -0.29))
             };
-            state.active_part_category = category.into();
-            state.placing_part_id = Some(part.into());
+            (state.active_part_category, state.placing_part_id) = (cat.into(), Some(part.into()));
             state.virtual_pointer = camera.world_to_viewport(view, p).ok();
-            runner.wait_frames = 12;
-            runner.step += 1;
-        }
-        38 | 40 => {
-            let name = if runner.step == 38 { "19_preview.png" } else { "20_legs.png" };
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join(name)));
-            runner.wait_frames = 10;
-            runner.step += 1;
         }
         41 => {
-            state.virtual_pointer = None;
-            state.placing_part_id = None;
-            state.select_tool(bevy_ferracotta::StudioTool::Move);
-            runner.wait_frames = 10;
-            runner.step += 1;
-        }
-        42 => {
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(runner.out_dir.join("21_cancel.png")));
-            runner.wait_frames = 10;
-            runner.step += 1;
+            (state.virtual_pointer, state.placing_part_id) = (None, None);
+            state.select_tool(StudioTool::Move);
         }
         _ => {
             exit.write(AppExit::Success);
+            return;
         }
     }
+    runner.step += 1;
 }
-

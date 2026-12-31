@@ -3,7 +3,6 @@ use super::*;
 use alife_world::orchard::{OrchardGesture, OrchardStage};
 mod chart;
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) use chart::overview;
 
 #[derive(Default, Resource)]
@@ -12,17 +11,14 @@ pub(super) struct Survey {
     index: usize,
     next_ready: Option<(usize, OrchardGesture)>,
     soil: Option<VoxelTileCoord>,
-    #[cfg(feature = "gpu-runtime")]
     arrival: Option<Destination>,
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Copy)]
 enum Destination {
     Bed(VoxelTileCoord),
     Soil(VoxelTileCoord),
 }
-#[cfg(feature = "gpu-runtime")]
 impl Destination {
     fn resolve(self, world: &alife_world::HeadlessWorld) -> Option<VoxelTileCoord> {
         let tile = match self {
@@ -49,7 +45,6 @@ impl Survey {
             _ => "Check the bed",
         }
     }
-    #[cfg(any(feature = "gpu-runtime", test))]
     fn hint(&self, tile: VoxelTileCoord, world: &alife_world::HeadlessWorld) -> Option<String> {
         let i = self.plots.iter().position(|&(t, _)| t == tile)?;
         let stage = self.plots[i].1;
@@ -260,15 +255,12 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
         });
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn arrive(world: &mut World, destination: Destination) {
-    let Some(tile) =
-        world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| destination.resolve(r.runtime.world()))
-    else {
+    let Some(tile) = world.get_non_send::<BrainRuntime>().and_then(|r| destination.resolve(r.runtime.world())) else {
         return;
     };
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(orchard::selected_soil(tile));
-    world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
+    world.resource_mut::<VoxelSelection>().selected = Some(orchard::selected_soil(tile));
+    world.resource_mut::<CreatureFollow>().enabled = false;
     let mut dock = world.resource_mut::<care_dock::State>();
     dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
     dock.bed_notice(tile, orchard::BedCue::Visit);
@@ -304,13 +296,11 @@ fn show_hover(world: &mut World, hit: Option<chart::Hit>) {
     if world.get_resource::<HoveredBed>().map(|h| h.0) == hit {
         return;
     }
-    #[cfg(feature = "gpu-runtime")]
     let hint = hit.and_then(|hit| {
-        let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?.runtime.world();
+        let live = world.get_non_send::<BrainRuntime>()?.runtime.world();
         world.resource::<Survey>().hint(hit.tile, live)
     });
-    #[cfg(not(feature = "gpu-runtime"))]
-    let hint = None::<String>;
+
     set_hover(world, hit.zip(hint));
 }
 
@@ -348,10 +338,8 @@ fn set_hover(world: &mut World, preview: Option<(chart::Hit, String)>) {
 
 pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: bool) {
     let screen = world.resource::<MenuState>().screen;
-    #[cfg(feature = "gpu-runtime")]
     let captured = world.resource::<MenuState>().captured;
     let action = world.resource_mut::<MenuState>().garden_action.take();
-    #[cfg(feature = "gpu-runtime")]
     if let Some(mut state) = world.get_resource_mut::<Survey>() {
         if !focused || screen != Screen::Closed {
             state.arrival = None;
@@ -425,11 +413,8 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
         if action == Action::NextReadyBed && !s.available(action) {
             return;
         }
-        #[cfg(feature = "gpu-runtime")]
-        let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
-        #[cfg(not(feature = "gpu-runtime"))]
-        let live = None::<&alife_world::HeadlessWorld>;
-        #[cfg(feature = "gpu-runtime")]
+        let live = world.get_non_send::<BrainRuntime>().map(|r| r.runtime.world());
+
         if let Some(dest) = match action {
             Action::VisitBed => s.selected().map(|r| Destination::Bed(r.0)),
             Action::FindSoil => s.soil.map(Destination::Soil),
@@ -441,9 +426,8 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
             outcome.resume = Some(world.resource_mut::<MenuState>().close(false));
             return;
         }
-        #[cfg(not(feature = "gpu-runtime"))]
-        let _ = &outcome;
-        let picked = world.get_resource::<Fvr03ProductionVoxelSelectionResource>().and_then(|s| s.selected);
+
+        let picked = world.get_resource::<VoxelSelection>().and_then(|s| s.selected);
         let preferred = if action == Action::Garden {
             pointed.or_else(|| picked.and_then(|r| r.tile))
         } else {
@@ -451,7 +435,6 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
         };
         if let Some(live) = live {
             s.read(live, preferred, action);
-            #[cfg(feature = "gpu-runtime")]
             {
                 s.soil = orchard::starting_soil(live, s.selected().map(|r| orchard::selected_soil(r.0)).or(picked));
             }
@@ -513,4 +496,3 @@ fn display(world: &mut World, s: &Survey, drawn: Image, caption: &str) {
         img.image = specimen.clone();
     }
 }
-

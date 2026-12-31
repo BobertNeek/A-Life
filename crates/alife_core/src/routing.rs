@@ -2,85 +2,28 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LobeKind, LobeLayout, ScaffoldContractError, UpdateCadence};
+use crate::{ContractError, LobeKind, LobeLayout, UpdateCadence};
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ProjectionType {
-    FeedForward = 0,
-    Feedback = 1,
-    Recurrent = 2,
-    Modulatory = 3,
-    MotorProposal = 4,
-    Homeostatic = 5,
-    LateralInhibition = 6,
-}
-
-impl ProjectionType {
-    pub const fn raw(self) -> u8 {
-        self as u8
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::FeedForward),
-            1 => Ok(Self::Feedback),
-            2 => Ok(Self::Recurrent),
-            3 => Ok(Self::Modulatory),
-            4 => Ok(Self::MotorProposal),
-            5 => Ok(Self::Homeostatic),
-            6 => Ok(Self::LateralInhibition),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
+macro_rules! raw_u8_enum {
+    ($name:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
+        #[repr(u8)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name { $($variant = $val,)+ }
+        impl $name {
+            pub const fn raw(self) -> u8 { self as u8 }
+            pub fn try_from_raw(raw: u8) -> Result<Self, ContractError> {
+                match raw { $($val => Ok(Self::$variant),)+ _ => Err(ContractError::PhenotypeCompile) }
+            }
         }
-    }
+    };
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ActiveTilePolicy {
-    EssentialReservation = 0,
-    SalienceGated = 1,
-    Decimated = 2,
-    SleepQueued = 3,
-}
-
-impl ActiveTilePolicy {
-    pub const fn raw(self) -> u8 {
-        self as u8
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::EssentialReservation),
-            1 => Ok(Self::SalienceGated),
-            2 => Ok(Self::Decimated),
-            3 => Ok(Self::SleepQueued),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum BiologicalPriority {
-    Essential = 0,
-    High = 1,
-    Normal = 2,
-    NonEssential = 3,
-}
-
-impl BiologicalPriority {
-    pub const fn raw(self) -> u8 {
-        self as u8
-    }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Essential),
-            1 => Ok(Self::High),
-            2 => Ok(Self::Normal),
-            3 => Ok(Self::NonEssential),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
-}
+raw_u8_enum!(ProjectionType {
+    FeedForward = 0, Feedback = 1, Recurrent = 2, Modulatory = 3,
+    MotorProposal = 4, Homeostatic = 5, LateralInhibition = 6,
+});
+raw_u8_enum!(ActiveTilePolicy { EssentialReservation = 0, SalienceGated = 1, Decimated = 2, SleepQueued = 3 });
+raw_u8_enum!(BiologicalPriority { Essential = 0, High = 1, Normal = 2, NonEssential = 3 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoutingMask {
@@ -112,18 +55,14 @@ pub struct RoutingMatrix {
 
 impl RoutingMatrix {
     pub fn canonical_for_layout(layout: &LobeLayout) -> Self {
-        let routes = CANONICAL_ROUTING_MASKS
-            .iter()
-            .copied()
-            .filter(|mask| {
-                layout.region(mask.source_lobe).is_some_and(|region| region.enabled)
-                    && layout.region(mask.target_lobe).is_some_and(|region| region.enabled)
-            })
-            .collect();
-        Self { routes }
-    }
-    pub fn from_masks(routes: Vec<RoutingMask>) -> Self {
-        Self { routes }
+        let enabled = |lobe| layout.region(lobe).is_some_and(|r| r.enabled);
+        Self {
+            routes: CANONICAL_ROUTING_MASKS
+                .iter()
+                .copied()
+                .filter(|m| enabled(m.source_lobe) && enabled(m.target_lobe))
+                .collect(),
+        }
     }
     pub fn masks(&self) -> &[RoutingMask] {
         &self.routes
@@ -132,141 +71,57 @@ impl RoutingMatrix {
         self.routes.push(mask);
     }
     pub fn route(&self, source_lobe: LobeKind, target_lobe: LobeKind) -> Option<&RoutingMask> {
-        self.routes.iter().find(|mask| mask.source_lobe == source_lobe && mask.target_lobe == target_lobe)
+        self.routes.iter().find(|m| m.source_lobe == source_lobe && m.target_lobe == target_lobe)
     }
     pub fn iter(&self) -> impl Iterator<Item = &RoutingMask> {
         self.routes.iter()
     }
-    pub fn validate_for_layout(&self, layout: &LobeLayout) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_layout(&self, layout: &LobeLayout) -> crate::ContractResult<()> {
         for (index, mask) in self.routes.iter().enumerate() {
-            let source_enabled = layout.region(mask.source_lobe).is_some_and(|region| region.enabled);
-            let target_enabled = layout.region(mask.target_lobe).is_some_and(|region| region.enabled);
-            if !source_enabled || !target_enabled {
-                return Err(ScaffoldContractError::RoutingReferencesDisabledLobe);
-            }
-            if self.routes[index + 1..].iter().any(|other| {
-                other.source_lobe == mask.source_lobe
-                    && other.target_lobe == mask.target_lobe
-                    && other.projection_type == mask.projection_type
-            }) {
-                return Err(ScaffoldContractError::RoutingDuplicateMask);
-            }
+            bail_if!(
+                !layout.region(mask.source_lobe).is_some_and(|r| r.enabled)
+                    || !layout.region(mask.target_lobe).is_some_and(|r| r.enabled),
+                ContractError::RoutingReferencesDisabledLobe
+            );
+            bail_if!(
+                self.routes[index + 1..].iter().any(|o| {
+                    o.source_lobe == mask.source_lobe
+                        && o.target_lobe == mask.target_lobe
+                        && o.projection_type == mask.projection_type
+                }),
+                ContractError::RoutingDuplicateMask
+            );
         }
         Ok(())
     }
 }
 
+macro_rules! mask {
+    ($src:ident => $dst:ident, $proj:ident, $tile:ident, $cad:ident, $pri:ident) => {
+        RoutingMask::new(
+            LobeKind::$src,
+            LobeKind::$dst,
+            ProjectionType::$proj,
+            ActiveTilePolicy::$tile,
+            UpdateCadence::$cad,
+            BiologicalPriority::$pri,
+        )
+    };
+}
+
 const CANONICAL_ROUTING_MASKS: &[RoutingMask] = &[
-    RoutingMask::new(
-        LobeKind::PerceptualIntegration,
-        LobeKind::TemporalPredictive,
-        ProjectionType::FeedForward,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot60Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::InteroceptiveMotivational,
-        LobeKind::FlexibleReserve,
-        ProjectionType::Homeostatic,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::InteroceptiveMotivational,
-        LobeKind::TemporalPredictive,
-        ProjectionType::Modulatory,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::SocialCommunication,
-        LobeKind::MultimodalAssociation,
-        ProjectionType::FeedForward,
-        ActiveTilePolicy::SalienceGated,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::High,
-    ),
-    RoutingMask::new(
-        LobeKind::MultimodalAssociation,
-        LobeKind::TemporalPredictive,
-        ProjectionType::Modulatory,
-        ActiveTilePolicy::SalienceGated,
-        UpdateCadence::Hot5To15Hz,
-        BiologicalPriority::Normal,
-    ),
-    RoutingMask::new(
-        LobeKind::TemporalPredictive,
-        LobeKind::MemoryInterface,
-        ProjectionType::FeedForward,
-        ActiveTilePolicy::SalienceGated,
-        UpdateCadence::Hot5To15Hz,
-        BiologicalPriority::NonEssential,
-    ),
-    RoutingMask::new(
-        LobeKind::MemoryInterface,
-        LobeKind::TemporalPredictive,
-        ProjectionType::Feedback,
-        ActiveTilePolicy::SalienceGated,
-        UpdateCadence::Hot5To15Hz,
-        BiologicalPriority::NonEssential,
-    ),
-    RoutingMask::new(
-        LobeKind::TemporalPredictive,
-        LobeKind::WorkingContextExecutive,
-        ProjectionType::Recurrent,
-        ActiveTilePolicy::Decimated,
-        UpdateCadence::Hot15To60Hz,
-        BiologicalPriority::High,
-    ),
-    RoutingMask::new(
-        LobeKind::WorkingContextExecutive,
-        LobeKind::ActionPlanning,
-        ProjectionType::MotorProposal,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot60Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::TemporalPredictive,
-        LobeKind::ActionPlanning,
-        ProjectionType::MotorProposal,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot60Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::ActionPlanning,
-        LobeKind::ActionPlanning,
-        ProjectionType::LateralInhibition,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot60Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::ActionPlanning,
-        LobeKind::FlexibleReserve,
-        ProjectionType::Feedback,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::FlexibleReserve,
-        LobeKind::InteroceptiveMotivational,
-        ProjectionType::Homeostatic,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::Essential,
-    ),
-    RoutingMask::new(
-        LobeKind::FlexibleReserve,
-        LobeKind::TemporalPredictive,
-        ProjectionType::Modulatory,
-        ActiveTilePolicy::EssentialReservation,
-        UpdateCadence::Hot10To30Hz,
-        BiologicalPriority::Essential,
-    ),
+    mask!(PerceptualIntegration => TemporalPredictive, FeedForward, EssentialReservation, Hot60Hz, Essential),
+    mask!(InteroceptiveMotivational => FlexibleReserve, Homeostatic, EssentialReservation, Hot10To30Hz, Essential),
+    mask!(InteroceptiveMotivational => TemporalPredictive, Modulatory, EssentialReservation, Hot10To30Hz, Essential),
+    mask!(SocialCommunication => MultimodalAssociation, FeedForward, SalienceGated, Hot10To30Hz, High),
+    mask!(MultimodalAssociation => TemporalPredictive, Modulatory, SalienceGated, Hot5To15Hz, Normal),
+    mask!(TemporalPredictive => MemoryInterface, FeedForward, SalienceGated, Hot5To15Hz, NonEssential),
+    mask!(MemoryInterface => TemporalPredictive, Feedback, SalienceGated, Hot5To15Hz, NonEssential),
+    mask!(TemporalPredictive => WorkingContextExecutive, Recurrent, Decimated, Hot15To60Hz, High),
+    mask!(WorkingContextExecutive => ActionPlanning, MotorProposal, EssentialReservation, Hot60Hz, Essential),
+    mask!(TemporalPredictive => ActionPlanning, MotorProposal, EssentialReservation, Hot60Hz, Essential),
+    mask!(ActionPlanning => ActionPlanning, LateralInhibition, EssentialReservation, Hot60Hz, Essential),
+    mask!(ActionPlanning => FlexibleReserve, Feedback, EssentialReservation, Hot10To30Hz, Essential),
+    mask!(FlexibleReserve => InteroceptiveMotivational, Homeostatic, EssentialReservation, Hot10To30Hz, Essential),
+    mask!(FlexibleReserve => TemporalPredictive, Modulatory, EssentialReservation, Hot10To30Hz, Essential),
 ];

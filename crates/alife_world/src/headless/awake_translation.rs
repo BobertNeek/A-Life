@@ -1,9 +1,9 @@
-//! Explicit shared-time contact actuator factor. No ordinary caller activation.
+//! Explicit shared-time contact actuator factor.
 use super::translation_budget::TranslationIntervalBudget;
 use super::*;
+use alife_core::ContractError::InvalidDecisionEvidence;
+use alife_core::ContractResult;
 
-/// Matches the existing actuator geometry without changing terrain walking.
-/// Receipt path lengths remain spatial even when elapsed walking time is planar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TranslationTimeMetric {
     #[default]
@@ -12,16 +12,14 @@ pub enum TranslationTimeMetric {
 }
 
 impl TranslationTimeMetric {
-    pub(super) fn path_length(self, displacement: Vec3f) -> f32 {
+    pub(super) fn path_length(self, d: Vec3f) -> f32 {
         match self {
-            Self::Spatial => distance(Vec3f::ZERO, displacement),
-            Self::GroundPlane => displacement.x.hypot(displacement.z),
+            Self::Spatial => distance(Vec3f::ZERO, d),
+            Self::GroundPlane => d.x.hypot(d.z),
         }
     }
 }
 
-/// Ephemeral provenance for actual voluntary actuator time, never inferred
-/// from rounded final world-coordinate subtraction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VoluntaryTimeProvenance {
     #[default]
@@ -51,19 +49,15 @@ impl PlannedTranslationTime {
         if speed <= 0.0 {
             return Self::full(speed);
         }
-        let length = metric.path_length(relative);
-        if length >= speed {
+        let len = metric.path_length(relative);
+        if len >= speed {
             Self::full(speed)
         } else {
-            Self { duration: length / speed, provenance: VoluntaryTimeProvenance::GoalArrival }
+            Self { duration: len / speed, provenance: VoluntaryTimeProvenance::GoalArrival }
         }
     }
 }
 
-/// The voluntary receipt retains selected intent and actual per-channel motion.
-/// Its body event/biology include the reflex once; `actual_displacement` also
-/// includes the separately identified involuntary movement. This wrapper is not
-/// an ordinary sealed learning receipt and must not be silently treated as one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AwakeTranslationIntervalReceipt {
     pub voluntary: HeadlessMotorTransactionReceipt,
@@ -76,11 +70,7 @@ pub struct AwakeTranslationIntervalReceipt {
     pub voluntary_time_provenance: VoluntaryTimeProvenance,
     pub reflex_time_allocated: f32,
     pub reflex_budget_exhausted: bool,
-    /// Only a late zero-time/effort/motion response with the same normalized
-    /// body event as ordinary execution qualifies. Initial/swept responses do not.
     pub exhausted_late_no_effect: bool,
-    /// Monotonic: candidate-only preemption, clipping or rejection occurred.
-    /// This remains true even if no withdrawal could be executed.
     pub voluntary_execution_altered: bool,
     pub reflex_path: f32,
     pub voluntary_path: f32,
@@ -112,7 +102,17 @@ pub(super) struct SweptContactPlan {
     duration: f32,
 }
 
+fn is_translation_action(command: &ActionCommand) -> bool {
+    matches!(
+        classify_action(command),
+        HeadlessAction::StepForward | HeadlessAction::Move | HeadlessAction::Approach | HeadlessAction::Flee
+    )
+}
+
 impl AwakeTranslationState {
+    fn reflex_speed(&self) -> f32 {
+        MOVE_STEP * self.capacity.unwrap_or(1.0).clamp(0.0, 1.0) * self.gain
+    }
     pub(super) fn begin(
         &mut self,
         world: &mut HeadlessWorld,
@@ -120,7 +120,7 @@ impl AwakeTranslationState {
         entity: WorldEntityId,
         capacity: Option<f32>,
         embodiment: &EmbodimentState,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         let physical_capacity = capacity.unwrap_or(1.0).clamp(0.0, 1.0);
         let gain = embodiment.effector_gain(EffectorCapability::Translation).clamp(0.0, 1.0);
         self.time_metric =
@@ -133,13 +133,7 @@ impl AwakeTranslationState {
             self.voluntary_execution_altered = true;
             self.voluntary_time_provenance = VoluntaryTimeProvenance::InitialPreemption;
             self.reflex_time = 1.0;
-            // Even a blocked protective attempt owns this interval. A voluntary
-            // translation cannot undo the response or receive a second allowance.
-            budget.consume(
-                MOVE_STEP * physical_capacity * gain,
-                1.0,
-                self.time_metric.path_length(reflex.displacement),
-            )?;
+            budget.consume(self.reflex_speed(), 1.0, self.time_metric.path_length(reflex.displacement))?;
         }
         self.budget = Some(budget);
         Ok(())
@@ -151,23 +145,18 @@ impl AwakeTranslationState {
         own: WorldEntityId,
         start: Vec3f,
         end: Vec3f,
-    ) -> Result<Option<SweptContactPlan>, ScaffoldContractError> {
+    ) -> ContractResult<Option<SweptContactPlan>> {
         let Some(terrain) = &world.terrain else {
             return Ok(self.linear_swept_contact_plan(world, command, own, start, end));
         };
-        // Existing old/editor poses can start above or below sampled ground.
-        // Preserve their exact legacy route; do not invent zero-time grounding.
         if terrain.surface().height(start.x, start.z) != Some(start.y) {
             return Ok(self.linear_swept_contact_plan(world, command, own, start, end));
         }
-        let segments =
-            terrain.grounded_move_segments(start, end).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        // Preserve the existing flat route's exact scalar arithmetic.
-        if segments.iter().all(|segment| segment.start[1] == f64::from(start.y) && segment.end[1] == f64::from(start.y))
-        {
+        let segments = terrain.grounded_move_segments(start, end).ok_or(InvalidDecisionEvidence)?;
+        if segments.iter().all(|s| s.start[1] == f64::from(start.y) && s.end[1] == f64::from(start.y)) {
             return Ok(self.linear_swept_contact_plan(world, command, own, start, end));
         }
-        let hazards = world
+        let hazards: Vec<_> = world
             .objects
             .values()
             .filter(|o| {
@@ -177,88 +166,66 @@ impl AwakeTranslationState {
                     && o.kind == WorldObjectKind::Hazard
                     && o.hazard_pain > 0.0
             })
-            .collect::<Vec<_>>();
+            .collect();
         let mut contacts = Vec::new();
-        for segment in &segments {
-            for hazard in &hazards {
-                if let Some(local) = super::grounded_path::grounded_segment_sphere_entry(
-                    segment.start,
-                    segment.end,
-                    hazard.position,
-                    hazard.radius,
-                ) {
-                    contacts.push((segment.from + (segment.to - segment.from) * local, hazard.id));
+        for seg in &segments {
+            for h in &hazards {
+                if let Some(local) =
+                    super::grounded_path::grounded_segment_sphere_entry(seg.start, seg.end, h.position, h.radius)
+                {
+                    contacts.push((seg.from + (seg.to - seg.from) * local, h.id));
                 }
             }
         }
         contacts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())));
-        let Some((fraction, _)) = contacts.first() else {
-            return Ok(None);
-        };
-        let geometric_fraction = (*fraction).clamp(0.0, 1.0);
-        let planned = self.planned_time.ok_or(ScaffoldContractError::InvalidDecisionEvidence)?.duration;
-        let speed = self.planned_step;
-        let point_at = |fraction: f64| {
+        let Some(&(first_fraction, _)) = contacts.first() else { return Ok(None) };
+        let geometric_fraction = first_fraction.clamp(0.0, 1.0);
+        let planned = self.planned_time.ok_or(InvalidDecisionEvidence)?.duration;
+        let point_at = |f: f64| {
             Vec3f::new(
-                (f64::from(start.x) + (f64::from(end.x) - f64::from(start.x)) * fraction) as f32,
+                (f64::from(start.x) + (f64::from(end.x) - f64::from(start.x)) * f) as f32,
                 start.y,
-                (f64::from(start.z) + (f64::from(end.z) - f64::from(start.z)) * fraction) as f32,
+                (f64::from(start.z) + (f64::from(end.z) - f64::from(start.z)) * f) as f32,
             )
         };
         let first = point_at(geometric_fraction);
         let mut fractions = vec![geometric_fraction];
-        // A finite stencil of forward f32-coordinate centers on this SAME plan.
-        // Each axis contributes its next eight representable values. This avoids
-        // starving a coarse translated axis behind thousands of fine-axis ULPs.
-        // No spatial nudge toward a source and no endpoint/time allowance added.
-        for (from, to, coordinate) in [(start.x, end.x, first.x), (start.z, end.z, first.z)] {
+        for (from, to, coord) in [(start.x, end.x, first.x), (start.z, end.z, first.z)] {
             let delta = f64::from(to) - f64::from(from);
             if delta == 0.0 {
                 continue;
             }
-            let mut next = coordinate;
+            let mut next = coord;
             for _ in 0..8 {
                 next = if delta > 0.0 { next.next_up() } else { next.next_down() };
-                let progress = (f64::from(next) - f64::from(from)) / delta;
-                if progress.is_finite() && progress > geometric_fraction && progress <= 1.0 {
-                    fractions.push(progress);
+                let p = (f64::from(next) - f64::from(from)) / delta;
+                if p.is_finite() && p > geometric_fraction && p <= 1.0 {
+                    fractions.push(p);
                 }
             }
         }
         fractions.sort_by(f64::total_cmp);
         fractions.dedup();
         for fraction in fractions {
-            let proposed = point_at(fraction);
-            let position =
-                terrain.resolve_move(start, proposed).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-            // The represented full endpoint always consumes the full planned
-            // interval, never a residue inferred from rounded displacement.
-            let accepted_fraction = if position == end { 1.0 } else { fraction };
-            let duration = if position == end { planned } else { planned * accepted_fraction as f32 };
-            let path = self.time_metric.path_length(subtract(position, start));
-            if path > speed * duration + 1e-6 {
+            let position = terrain.resolve_move(start, point_at(fraction)).ok_or(InvalidDecisionEvidence)?;
+            let accepted = if position == end { 1.0 } else { fraction };
+            let duration = if position == end { planned } else { planned * accepted as f32 };
+            if self.time_metric.path_length(subtract(position, start)) > self.planned_step * duration + 1e-6 {
                 continue;
-            } // Exact existing budget guard.
-            let sources = hazards
+            }
+            let sources: Vec<_> = hazards
                 .iter()
-                .filter(|object| {
-                    contacts.iter().any(|(entry, id)| *id == object.id && *entry <= accepted_fraction)
-                        && distance(object.position, position) <= object.radius + 1e-5
+                .filter(|o| {
+                    contacts.iter().any(|(e, id)| *id == o.id && *e <= accepted)
+                        && distance(o.position, position) <= o.radius + 1e-5
                 })
-                .map(|object| object.id)
-                .collect::<Vec<_>>();
-            if sources.is_empty() {
-                continue;
+                .map(|o| o.id)
+                .collect();
+            if !sources.is_empty() {
+                return Ok(Some(SweptContactPlan { position, sources, duration }));
             }
-            #[cfg(test)]
-            if accepted_fraction > geometric_fraction {
-                eprintln!("GROUNDED_REPRESENTED_CONTACT geometric={geometric_fraction} accepted={accepted_fraction} planar={path} time={duration}");
-            }
-            return Ok(Some(SweptContactPlan { position, sources, duration }));
         }
-        // No admitted point in the explicit bounded representable stencil.
-        // Do not invent source membership, route motion or extra actuator time.
-        Err(ScaffoldContractError::InvalidDecisionEvidence)
+        Err(InvalidDecisionEvidence)
     }
     fn linear_swept_contact_plan(
         &self,
@@ -268,12 +235,11 @@ impl AwakeTranslationState {
         start: Vec3f,
         end: Vec3f,
     ) -> Option<SweptContactPlan> {
-        let speed = self.planned_step;
         let delta = subtract(end, start);
-        if speed <= 0.0 || self.time_metric.path_length(delta) <= 0.0 {
+        if self.planned_step <= 0.0 || self.time_metric.path_length(delta) <= 0.0 {
             return None;
         }
-        let contacts = world
+        let contacts: Vec<_> = world
             .objects
             .values()
             .filter(|o| {
@@ -284,25 +250,21 @@ impl AwakeTranslationState {
                     && o.hazard_pain > 0.0
             })
             .filter_map(|o| motion_sphere_entry(start, end, o.position, o.radius).map(|t| (o.id, t)))
-            .collect::<Vec<_>>();
-        let earliest = contacts.iter().map(|(_, t)| *t).min_by(f64::total_cmp)?;
-        // Resolve the f64 sphere boundary onto f32 physical positions. The
-        // contact kernel admits only actual surfaces within its tiny tolerance.
-        let fraction = earliest as f32;
+            .collect();
+        let fraction = contacts.iter().map(|(_, t)| *t).min_by(f64::total_cmp)? as f32;
         let position = add(start, Vec3f::new(delta.x * fraction, delta.y * fraction, delta.z * fraction));
-        let sources = contacts
+        let sources: Vec<_> = contacts
             .into_iter()
             .filter(|(id, _)| {
-                let object = &world.objects[&id.raw()];
-                distance(object.position, position) <= object.radius + 1e-5
+                let o = &world.objects[&id.raw()];
+                distance(o.position, position) <= o.radius + 1e-5
             })
             .map(|(id, _)| id)
-            .collect::<Vec<_>>();
+            .collect();
         if sources.is_empty() {
             return None;
         }
-        let duration = self.planned_time?.duration * fraction.clamp(0.0, 1.0);
-        Some(SweptContactPlan { position, sources, duration })
+        Some(SweptContactPlan { position, sources, duration: self.planned_time?.duration * fraction.clamp(0.0, 1.0) })
     }
     pub(super) fn finish_swept_contact(
         &mut self,
@@ -311,12 +273,11 @@ impl AwakeTranslationState {
         own: WorldEntityId,
         result: &mut HeadlessActionResult,
         plan: SweptContactPlan,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         let displacement = result.execution.physical.displacement;
-        let budget = self.budget.as_mut().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let reflex_speed = self.reflex_speed();
+        let budget = self.budget.as_mut().ok_or(InvalidDecisionEvidence)?;
         budget.consume(self.planned_step, plan.duration, self.time_metric.path_length(displacement))?;
-        // This candidate allocates the existing full-interval effort profile by
-        // actual elapsed time. Injury dose remains physical and is never scaled.
         result.body_event.energy *= plan.duration;
         result.execution.physical.energy_cost =
             NormalizedScalar::new(result.execution.physical.energy_cost.raw() * plan.duration)?;
@@ -338,11 +299,7 @@ impl AwakeTranslationState {
             Some(&plan.sources),
         )?;
         if let Some(reflex) = &self.withdrawal {
-            budget.consume(
-                MOVE_STEP * self.capacity.unwrap_or(1.0).clamp(0.0, 1.0) * self.gain,
-                remaining,
-                self.time_metric.path_length(reflex.displacement),
-            )?;
+            budget.consume(reflex_speed, remaining, self.time_metric.path_length(reflex.displacement))?;
         }
         Ok(())
     }
@@ -353,11 +310,12 @@ impl AwakeTranslationState {
         own: WorldEntityId,
         acute_damage: f32,
         voluntary_displacement: Vec3f,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         if self.withdrawal.is_some() {
             return Ok(());
         }
-        let budget = self.budget.as_mut().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let reflex_speed = self.reflex_speed();
+        let budget = self.budget.as_mut().ok_or(InvalidDecisionEvidence)?;
         let remaining = 1.0 - budget.spent_time;
         let carried = world.carried_interval_positions(organism, None);
         self.withdrawal = world.apply_contact_withdrawal_for_interval(
@@ -372,11 +330,7 @@ impl AwakeTranslationState {
         if let Some(reflex) = &self.withdrawal {
             self.late_response = true;
             self.reflex_time = remaining;
-            budget.consume(
-                MOVE_STEP * self.capacity.unwrap_or(1.0).clamp(0.0, 1.0) * self.gain,
-                remaining,
-                self.time_metric.path_length(reflex.displacement),
-            )?;
+            budget.consume(reflex_speed, remaining, self.time_metric.path_length(reflex.displacement))?;
             world.commit_current_interval_velocity(organism, add(voluntary_displacement, reflex.displacement))?;
             world.commit_carried_interval_velocity(organism, &carried);
         }
@@ -390,12 +344,14 @@ impl AwakeTranslationState {
         self.voluntary_execution_altered = true;
     }
     pub(super) fn bind_ordinary_body_equivalence(&mut self, ordinary: BodyEventDelta, actual: BodyEventDelta) {
-        self.exhausted_late_no_effect = self.late_response && !self.voluntary_execution_altered
-            && self.reflex_time == 0.0 && self.withdrawal.as_ref().is_some_and(|r| {
-                r.blocked && r.displacement == Vec3f::ZERO && r.energy_cost == 0.0
-            }) && ordinary == actual
-            // Only these fields can change above the normalization boundary.
-            // Do not call signed-zero changes byte-exact equivalence.
+        self.exhausted_late_no_effect = self.late_response
+            && !self.voluntary_execution_altered
+            && self.reflex_time == 0.0
+            && self
+                .withdrawal
+                .as_ref()
+                .is_some_and(|r| r.blocked && r.displacement == Vec3f::ZERO && r.energy_cost == 0.0)
+            && ordinary == actual
             && ordinary.energy.to_bits() == actual.energy.to_bits()
             && ordinary.damage.to_bits() == actual.damage.to_bits()
             && ordinary.sleep_recovery.to_bits() == actual.sleep_recovery.to_bits();
@@ -404,41 +360,30 @@ impl AwakeTranslationState {
         &mut self,
         command: &ActionCommand,
         result: &HeadlessActionResult,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.withdrawal.is_some()
-            || !matches!(
-                classify_action(command),
-                HeadlessAction::StepForward | HeadlessAction::Move | HeadlessAction::Approach | HeadlessAction::Flee
-            )
-        {
+    ) -> ContractResult<()> {
+        if self.withdrawal.is_some() || !is_translation_action(command) {
             return Ok(());
         }
         let displacement = result.execution.physical.displacement;
         let path = self.time_metric.path_length(displacement);
-        let speed = self.planned_step;
         let time = if !result.execution.succeeded {
             self.voluntary_time_provenance = VoluntaryTimeProvenance::BlockedAttempt;
             1.0
         } else {
-            let planned = self.planned_time.ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+            let planned = self.planned_time.ok_or(InvalidDecisionEvidence)?;
             self.voluntary_time_provenance = planned.provenance;
             planned.duration
         };
-        self.budget.as_mut().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?.consume(speed, time, path)?;
+        self.budget.as_mut().ok_or(InvalidDecisionEvidence)?.consume(self.planned_step, time, path)?;
         self.voluntary_time = time;
         self.voluntary_path += distance(Vec3f::ZERO, displacement);
-        // A pivot pays the turn cost in biology, with no translation effort.
         if self.voluntary_time_provenance != VoluntaryTimeProvenance::ZeroSpeed {
             self.voluntary_translation_energy += result.body_event.energy;
         }
         Ok(())
     }
     pub(super) fn preempts(&self, command: &ActionCommand) -> bool {
-        self.withdrawal.is_some()
-            && matches!(
-                classify_action(command),
-                HeadlessAction::StepForward | HeadlessAction::Move | HeadlessAction::Approach | HeadlessAction::Flee
-            )
+        self.withdrawal.is_some() && is_translation_action(command)
     }
 }
 
@@ -447,7 +392,7 @@ impl HeadlessWorld {
         &mut self,
         command: &ActionCommand,
         state: &mut AwakeTranslationState,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let own = self.agent_entity_id(command.organism_id)?;
         let positions = self.carried_interval_positions(command.organism_id, None);
         let intent = match classify_action(command) {
@@ -455,7 +400,7 @@ impl HeadlessWorld {
             HeadlessAction::Move => MoveIntent::Absolute,
             HeadlessAction::Approach => MoveIntent::Approach,
             HeadlessAction::Flee => MoveIntent::Flee,
-            _ => return Err(ScaffoldContractError::InvalidActionDecision),
+            _ => return Err(ContractError::InvalidActionDecision),
         };
         let result = self.execute_move_with_interval(*command, own, intent, Some(state))?;
         let actual = state.withdrawal.as_ref().map_or(result.execution.physical.displacement, |r| {
@@ -466,49 +411,14 @@ impl HeadlessWorld {
         Ok(result)
     }
 
-    /// Candidate initial/swept contact and fresh late-action damage priority.
-    /// Ordinary sealed CPU/GPU credit is not integrated by this world API.
-    /// Existing ordinary APIs and physical defaults are unchanged.
     pub fn apply_registered_motor_bundle_with_shared_contact_priority(
         &mut self,
         bundle: &MotorCommandBundle,
         entity: WorldEntityId,
     ) -> Result<AwakeTranslationIntervalReceipt, HeadlessMotorTransactionError> {
-        self.apply_shared_contact_bundle(bundle, entity, None, None)
-    }
-
-    /// Explicit staged-host variant preserving ordinary neural emissions and
-    /// perceived novelty. The enclosing host owns its whole-state commit.
-    pub fn apply_registered_motor_bundle_with_shared_contact_priority_and_perceived_novelty(
-        &mut self,
-        bundle: &MotorCommandBundle,
-        entity: WorldEntityId,
-        neural: &NeuralEmissionFrame,
-        novelty: f32,
-        object_novelty: &[(WorldEntityId, f32)],
-    ) -> Result<AwakeTranslationIntervalReceipt, HeadlessMotorTransactionError> {
-        if !novelty.is_finite()
-            || !(0.0..=1.0).contains(&novelty)
-            || object_novelty.len() > bundle.channels.len()
-            || object_novelty
-                .iter()
-                .any(|(id, value)| id.raw() == 0 || !value.is_finite() || !(0.0..=1.0).contains(value))
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange.into());
-        }
-        self.apply_shared_contact_bundle(bundle, entity, Some(neural), Some((novelty, object_novelty)))
-    }
-    fn apply_shared_contact_bundle(
-        &mut self,
-        bundle: &MotorCommandBundle,
-        entity: WorldEntityId,
-        neural: Option<&NeuralEmissionFrame>,
-        novelty: Option<(f32, &[(WorldEntityId, f32)])>,
-    ) -> Result<AwakeTranslationIntervalReceipt, HeadlessMotorTransactionError> {
         let before = self.clone();
         let mut state = AwakeTranslationState::default();
-        let result = self.apply_registered_motor_bundle_inner(bundle, entity, neural, novelty, Some(&mut state));
-        match result {
+        match self.apply_registered_motor_bundle_inner(bundle, entity, None, None, Some(&mut state)) {
             Err(error) => {
                 *self = before;
                 Err(error)

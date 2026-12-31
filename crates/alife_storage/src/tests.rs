@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::Barrier;
 
 #[test]
 fn prepared_write_distinguishes_writer_conflict_from_quota_exhaustion() {
@@ -80,4 +79,3 @@ fn write_new_atomic_refuses_overwrite_and_leaves_no_partial_file_on_error() {
     assert_eq!(fs::read(&other).unwrap(), b"first");
     assert_eq!(fs::read_dir(unbudgeted.path()).unwrap().count(), 1);
 }
-

@@ -21,10 +21,6 @@ pub(in crate::editor) fn begin_session(world: &mut World) -> Entity {
     world.spawn((Owned, StudioCreatureRoot, CreatureBlueprintComponent::new(draft))).id()
 }
 
-pub(in crate::editor) fn finish_session(world: &mut World) {
-    world.run_system_once(finish).unwrap();
-}
-
 #[test]
 fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads() {
     use bevy::window::FileDragAndDrop;
@@ -202,4 +198,3 @@ fn accept_cancel_and_reopen_are_isolated_from_host_assets_and_each_other() {
     assert!(w.resource::<StudioHistory>().undo_stack.is_empty());
     assert_eq!(w.get::<CreatureBlueprintComponent>(player).unwrap().blueprint.name, "Kilnivore");
 }
-

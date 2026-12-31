@@ -7,13 +7,7 @@ mod transfer;
 pub(super) use transfer::fit;
 
 pub(super) fn bounds(points: impl Iterator<Item = V>) -> (V, V) {
-    points.fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(mut lo, mut hi), p| {
-        for i in 0..3 {
-            lo[i] = lo[i].min(p[i]);
-            hi[i] = hi[i].max(p[i]);
-        }
-        (lo, hi)
-    })
+    points.fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), p| (min3(lo, p), max3(hi, p)))
 }
 
 fn closed(tris: &[[u32; 3]]) -> bool {
@@ -109,13 +103,15 @@ impl Grid {
         Ok(grid)
     }
 
-    // A surface net has one vertex per cell. Two sheets meeting only at
-    // an edge would share four faces there. Two sheets meeting only at a
-    // corner would pinch into one vertex. Bias ties toward keeping a gap,
-    // so grazing fingers never acquire a bridge through this repair.
+    fn offsets(&self) -> [usize; 8] {
+        let [nx, ny, _] = self.dims;
+        [0, 1, nx, nx + 1, nx * ny, nx * ny + 1, nx * ny + nx, nx * ny + nx + 1]
+    }
+
+    // Bias ambiguous edge/corner contacts toward keeping a gap so grazing fingers never fuse.
     fn separate_corners(&mut self) {
         let [nx, ny, nz] = self.dims;
-        let offsets = [0, 1, nx, nx + 1, nx * ny, nx * ny + 1, nx * ny + nx, nx * ny + nx + 1];
+        let offsets = self.offsets();
         let ambiguous: [u8; 256] = std::array::from_fn(|mask| {
             let mask = mask as u8;
             // Opposite corners of each face, in 4*z + 2*y + x order.
@@ -171,7 +167,7 @@ impl Grid {
         let mut ids = vec![u32::MAX; self.field.len()];
         let mut points = Vec::new();
         let mut faces = Vec::new();
-        let offsets = [0, 1, nx, nx + 1, nx * ny, nx * ny + 1, nx * ny + nx, nx * ny + nx + 1];
+        let offsets = self.offsets();
         for z in 0..nz - 1 {
             for y in 0..ny - 1 {
                 for x in 0..nx - 1 {
@@ -298,4 +294,3 @@ fn remesh(s: &mut SourceMesh, r: &mut Rig, detail: u16, smooth: f32) -> Result<(
     s.triangles = faces;
     Ok(())
 }
-

@@ -284,8 +284,8 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
         New { shape } => return new_shape(bp, shape),
         _ => {}
     }
-    let src = bp.design.source.as_mut().ok_or("Bind the form or start a new rig first")?;
-    let rig = bp.design.rig.as_mut().ok_or("Bind the form or start a new rig first")?;
+    let err = "Bind the form or start a new rig first";
+    let (src, rig) = (bp.design.source.as_mut().ok_or(err)?, bp.design.rig.as_mut().ok_or(err)?);
     match change {
         Bind { .. } | New { .. } => unreachable!(),
         Reduce { fraction } => reduce::reduce(Arc::make_mut(src), Arc::make_mut(rig), *fraction)?,
@@ -322,7 +322,7 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
                 *rgb,
                 *strength,
                 via,
-            )
+            );
         }
         Key { name, time } | DeleteKey { name, time } => {
             return Arc::make_mut(rig).key(name, *time, matches!(change, DeleteKey { .. }))
@@ -362,9 +362,7 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
                     contacts: Vec::new(),
                 });
                 let r = Arc::make_mut(rig);
-                r.skin = Arc::default();
-                r.surfaces = Arc::default();
-                r.emission = Arc::default();
+                (r.skin, r.surfaces, r.emission) = Default::default();
             }
             let first = src.vertices.len();
             mesh::primitive(Arc::make_mut(src), Arc::make_mut(rig), *shape, id, *center, *size)?;
@@ -557,10 +555,8 @@ fn bind(bp: &mut CreatureBlueprint, body_only: bool) -> Result<(), String> {
     let (mut source, mut rig) = crate::glb::capture(&input)?;
     if !rig.surfaces.is_empty() {
         let surfaces = Arc::make_mut(&mut rig.surfaces);
-        for f in surfaces.iter_mut() {
-            if *f == Some(input.coat.surface) {
-                *f = None;
-            }
+        for f in surfaces.iter_mut().filter(|f| **f == Some(input.coat.surface)) {
+            *f = None;
         }
         if surfaces.iter().all(Option::is_none) {
             surfaces.clear();

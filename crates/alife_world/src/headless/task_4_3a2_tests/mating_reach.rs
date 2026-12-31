@@ -21,16 +21,12 @@ fn blocked_world(kind: u8) -> (HeadlessWorld, Tick) {
     let (mut world, next_tick) = prepared_world(Vec3f::new(0.9, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
     if kind < 2 {
         let rock = world
-            .editor_spawn_object(WorldEditorSpawnSpec {
-                label: "blocking-rock".into(),
-                kind: WorldObjectKind::Obstacle,
-                organism_id: None,
-                position: Vec3f::new(0.45, 0.0, 0.7),
-                nutrition: 0.0,
-                hazard_pain: 0.0,
-                radius: 0.75,
-                token_id: None,
-            })
+            .editor_spawn_object(WorldEditorSpawnSpec::simple(
+                "blocking-rock",
+                WorldObjectKind::Obstacle,
+                Vec3f::new(0.45, 0.0, 0.7),
+                0.75,
+            ))
             .unwrap();
         world.editor_set_optical_opacity(rock, f32::from(kind)).unwrap();
         for id in [MATERNAL_ID, PATERNAL_ID] {
@@ -40,7 +36,6 @@ fn blocked_world(kind: u8) -> (HeadlessWorld, Tick) {
         world.terrain = Some(terrain(vec![[0.35, -0.2, 0.55, 0.2, 0.0, 2.0]]));
     } else {
         world.terrain = Some(terrain(vec![[4.0, 4.0, 6.0, 6.0, 0.0, 2.0]]));
-        // Preserve #280's actual player-reachable solid-crossing fixture.
         for (id, position) in [(MATERNAL_ID, Vec3f::new(3.79, 0.0, 4.25)), (PATERNAL_ID, Vec3f::new(4.25, 0.0, 3.79))] {
             let entity = world.agent_entity_id(id).unwrap();
             world.begin_player_hold(entity).unwrap();
@@ -49,14 +44,12 @@ fn blocked_world(kind: u8) -> (HeadlessWorld, Tick) {
             assert_eq!(world.entity(entity).unwrap().position, position);
         }
     }
-    let a = world.agent_for(MATERNAL_ID).unwrap().position;
-    let b = world.agent_for(PATERNAL_ID).unwrap().position;
-    assert!(distance(a, b) < HEADLESS_MATING_RADIUS);
-    assert!(!world.solid_segment_clear(a, b));
-    assert!(!world.solid_segment_clear(b, a));
+    let (a, b) = (world.agent_for(MATERNAL_ID).unwrap().position, world.agent_for(PATERNAL_ID).unwrap().position);
+    assert!(
+        distance(a, b) < HEADLESS_MATING_RADIUS && !world.solid_segment_clear(a, b) && !world.solid_segment_clear(b, a)
+    );
     if let Some(terrain) = world.terrain() {
-        assert!(terrain.walkable(a.x, a.z));
-        assert!(terrain.walkable(b.x, b.z));
+        assert!(terrain.walkable(a.x, a.z) && terrain.walkable(b.x, b.z));
     }
     (world, next_tick)
 }
@@ -102,34 +95,6 @@ pub(super) fn set_pair_sexes(world: &mut HeadlessWorld, first: crate::Appearance
             .find(|look| look.sex() == sex);
     }
     world.replace_organism_registry_exact(pair).unwrap();
-}
-
-fn hold_gaze_bundle(organism: OrganismId, tick: Tick, seq: u64) -> MotorCommandBundle {
-    let gaze =
-        HeadlessWorldCommand::structured(organism, HeadlessActionIds::HOLD_GAZE, ActionKind::Look, None, None).unwrap();
-    MotorCommandBundle::new(
-        organism,
-        alife_core::ExperienceSequenceId::new(seq).unwrap(),
-        tick,
-        vec![alife_core::channel_command_for_action(MotorChannel::Orientation, &gaze).unwrap()],
-    )
-    .unwrap()
-}
-
-fn approach_and_push_bundle(
-    organism: OrganismId,
-    target: WorldEntityId,
-    tick: Tick,
-    seq: u64,
-    push: bool,
-) -> MotorCommandBundle {
-    let approach = HeadlessWorldCommand::approach(organism, target).unwrap();
-    let mut channels = vec![alife_core::channel_command_for_action(MotorChannel::Locomotion, &approach).unwrap()];
-    if push {
-        let play = HeadlessWorldCommand::push(organism, target).unwrap();
-        channels.push(alife_core::channel_command_for_action(MotorChannel::Manipulation, &play).unwrap());
-    }
-    MotorCommandBundle::new(organism, alife_core::ExperienceSequenceId::new(seq).unwrap(), tick, channels).unwrap()
 }
 
 fn two_pair_world(positions: [Vec3f; 4]) -> (HeadlessWorld, [OrganismId; 4], Tick) {
@@ -199,4 +164,3 @@ fn two_independent_adult_pairs_conceive_in_same_tick_deterministically() {
     assert_eq!(world.organism_registry().len(), 6);
     assert_eq!(world.canonical_signature_digest().unwrap(), replay.canonical_signature_digest().unwrap());
 }
-

@@ -271,4 +271,3 @@ pub(super) fn partition(
     m.triangles = torso;
     out
 }
-

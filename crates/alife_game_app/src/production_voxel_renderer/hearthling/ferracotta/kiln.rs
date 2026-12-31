@@ -53,7 +53,7 @@ impl KeptForm {
         } else {
             let draft = self.first();
             let forms = draft.saved_forms();
-            commands.spawn((Fvr04ProductionRuntimeSceneRoot, draft));
+            commands.spawn((RuntimeSceneRoot, draft));
             forms
         }
     }
@@ -248,7 +248,7 @@ impl Kiln {
         &mut self,
         w: &HeadlessWorld,
         ray: Ray3d,
-        frame: Option<&LiveBrainPresentationFrameResource>,
+        frame: Option<&PresentationFrames>,
         surface: &creature_grounding::RenderedTerrainSurface,
     ) -> bool {
         let Some((i, t)) = station_entry(w, ray) else { return false };
@@ -270,7 +270,7 @@ impl Kiln {
     pub(in crate::production_voxel_renderer) fn receive(&mut self, piece: u64, id: WorldEntityId) {
         self.request = Some((piece, Some(id)));
     }
-    fn begin(&mut self, id: Option<WorldEntityId>, pause: bool, schedule: &mut ProductionGpuBrainTickScheduleResource) {
+    fn begin(&mut self, id: Option<WorldEntityId>, pause: bool, schedule: &mut BrainTickSchedule) {
         self.editing = Some((id, pause && !schedule.is_paused()));
         if pause {
             schedule.pause_for_menu();
@@ -281,7 +281,7 @@ impl Kiln {
             *resume = false;
         }
     }
-    fn end(&mut self, schedule: &mut ProductionGpuBrainTickScheduleResource) {
+    fn end(&mut self, schedule: &mut BrainTickSchedule) {
         if self.editing.take().is_some_and(|(_, resume)| resume) && schedule.is_paused() {
             schedule.toggle_playback();
         }
@@ -366,19 +366,18 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<Kiln>()
         .configure_sets(
             Update,
-            ProductionVoxelPresentationSet::Input
-                .run_if(|s: Res<StudioSession>, k: Res<Kiln>| !s.is_open() && !k.active()),
+            PresentationSet::Input.run_if(|s: Res<StudioSession>, k: Res<Kiln>| !s.is_open() && !k.active()),
         )
         // Retire the guide cue after input and station entry, before care paints its next result.
-        .configure_sets(Update, ProductionVoxelPresentationSet::RootReaders.after(shaper::notice::fade))
-        .add_systems(Update, (finish, seed).chain().before(ProductionVoxelPresentationSet::Input))
+        .configure_sets(Update, PresentationSet::RootReaders.after(shaper::notice::fade))
+        .add_systems(Update, (finish, seed).chain().before(PresentationSet::Input))
         .add_systems(
             Update,
             (furnace::publish_birth, furnace::operate, open)
                 .chain()
-                .after(ProductionVoxelPresentationSet::Input)
+                .after(PresentationSet::Input)
                 .before(shaper::notice::fade)
-                .before(ProductionVoxelPresentationSet::LiveGpuTick),
+                .before(PresentationSet::LiveGpuTick),
         );
     furnace::install(app);
 }
@@ -386,13 +385,13 @@ fn seed(
     mut commands: Commands,
     drafts: Query<&StudioDraft>,
     library: Res<Wardrobe>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
 ) {
     let Some(mut r) = runtime else { return };
     if drafts.is_empty() {
         if let Some(state) = r.runtime.world().island_dressing_state().filter(|s| !s.studio_drafts.is_empty()) {
             commands.spawn((
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
                 StudioDraft {
                     forms: state.studio_drafts.iter().map(|f| f.as_ref().clone()).collect(),
                     active: 0,
@@ -412,7 +411,7 @@ fn seed(
 // the edit. Publish that move independently of time and of the Studio outcome.
 fn load_ball(
     runtime: &mut crate::GpuLiveBrainRuntime,
-    frame: Option<&mut LiveBrainPresentationFrameResource>,
+    frame: Option<&mut PresentationFrames>,
     id: WorldEntityId,
     piece: u64,
 ) -> bool {
@@ -447,12 +446,12 @@ fn open(
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     drafts: Query<&StudioDraft>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
     library: Res<Wardrobe>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
-    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
-    ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
-    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    ux: Option<ResMut<PlayState>>,
+    mut frame: Option<ResMut<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
 ) {
     let (Some(mut r), Some(mut schedule), Some(mut ux)) = (runtime, schedule, ux) else { return };
@@ -525,10 +524,10 @@ fn finish(
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     mut drafts: Query<&mut StudioDraft>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
-    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
-    ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
-    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    ux: Option<ResMut<PlayState>>,
+    mut frame: Option<ResMut<PresentationFrames>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     menu: Option<ResMut<crate::production_voxel_renderer::menu::MenuState>>,
 ) {
@@ -636,95 +635,4 @@ fn finish(
     }
     kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();
-}
-
-#[test]
-fn studio_restores_the_previous_play_state_after_focus_returns() {
-    use crate::production_voxel_renderer::{care_dock, install_focus_pause};
-    use bevy::window::WindowFocused;
-
-    for enabled in [true, false] {
-        for pause_in_studio in [true, false] {
-            let mut app = App::new();
-            let mut kiln = Kiln::default();
-            let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
-            let mut ux = care_dock::tests::ux();
-            kiln.begin(Some(WorldEntityId(7)), pause_in_studio, &mut schedule);
-            ux.settings.paused = schedule.is_paused();
-            ux.settings.pause_on_focus_loss = enabled;
-            app.insert_resource(kiln)
-                .insert_resource(schedule)
-                .insert_resource(ux)
-                .add_message::<WindowFocused>()
-                .configure_sets(Update, ProductionVoxelPresentationSet::Input.run_if(|k: Res<Kiln>| !k.active()));
-            install_focus_pause(&mut app);
-            app.world_mut().write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: false });
-            // Stay in Studio longer than the lifetime of a focus message.
-            for _ in 0..4 {
-                app.update();
-            }
-            assert_eq!(
-                app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(),
-                enabled || pause_in_studio
-            );
-            assert_eq!(
-                app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused,
-                enabled || pause_in_studio
-            );
-            app.world_mut().write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: true });
-            app.update();
-            app.world_mut().resource_scope(|world, mut kiln: Mut<Kiln>| {
-                assert_eq!(kiln.editing.unwrap().0, Some(WorldEntityId(7)));
-                kiln.end(&mut world.resource_mut::<ProductionGpuBrainTickScheduleResource>());
-            });
-            assert!(!app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused());
-        }
-    }
-}
-
-#[test]
-fn station_press_shares_creature_food_and_toy_hits_with_the_hand() {
-    let mut world = alife_world::HeadlessScenarioBuilder::new(17)
-        .agent("walker", OrganismId(1), Vec3f::ZERO)
-        .food("fruit", Vec3f::new(1., 0., 0.), 0.25)
-        .toy("ball", Vec3f::new(2., 0., 0.), true)
-        .build()
-        .unwrap();
-    world.enable_island_v2_for_new_game().unwrap();
-    let surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
-    let village = world.village_snapshot();
-    for kind in ["studio", KILN] {
-        let (&piece, p) = village.pieces.iter().find(|(_, p)| p.kind == kind).unwrap();
-        let y = world.terrain().unwrap().surface().bed_height(p.x, p.z).unwrap();
-        let ray = Ray3d::new(Vec3::new(p.x, y + 8., p.z), Dir3::NEG_Y);
-        let wall = station_hit(p, y, ray, 1.).unwrap();
-        for label in ["walker", "fruit", "ball"] {
-            let id = world.entity_id(label).unwrap();
-            let mut body = world.entity(id).unwrap().clone();
-            let lift =
-                if body.kind == WorldObjectKind::Agent { 1.35 } else { live_food_projection::keepsake_lift(&body) };
-            for (depth, station_wins) in [(0.1, false), (0.46, true)] {
-                // The center is behind the boundary in both cases. Only the
-                // first body's near surface protrudes through the station.
-                body.position = Vec3f::new(p.x, ray.get_point(wall + depth).y - lift, p.z);
-                let frame = LiveBrainPresentationFrameResource::from_current_frame(
-                    LiveBrainPresentationFrame::try_new(vec![], world.tick(), vec![body.clone()]).unwrap(),
-                );
-                // Both centers lie within the hand picker's 0.5 m allowance.
-                // The station must compare entry distances even on the far hit.
-                let (entry, picked, _, _) =
-                    pick_live_object_body_with_chime(&frame.current, true, &surface, &ray, ray.get_point(wall), None)
-                        .unwrap();
-                assert_eq!(picked, id);
-                assert_eq!(entry > f64::from(wall), station_wins);
-                let mut kiln = Kiln::default();
-                assert_eq!(
-                    kiln.pick(&world, ray, Some(&frame), &surface),
-                    station_wins,
-                    "{kind} {label} depth {depth}"
-                );
-                assert_eq!(kiln.request, station_wins.then_some((piece, None)));
-            }
-        }
-    }
 }

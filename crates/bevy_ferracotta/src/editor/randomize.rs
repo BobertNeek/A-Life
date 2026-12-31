@@ -127,4 +127,3 @@ fn fits(before: &[Landmark], after: &[Landmark]) -> bool {
                 })
         })
 }
-

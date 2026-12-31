@@ -9,8 +9,8 @@ impl HeadlessWorld {
         outcome_tick: Tick,
         mut event: BodyEventDelta,
         unlocalized_damage: f32,
-    ) -> Result<(BodyEventDelta, Option<BodyOnlyContactResponse>), ScaffoldContractError> {
-        let record = self.organism_registry.get(organism).ok_or(ScaffoldContractError::InvalidId)?;
+    ) -> alife_core::ContractResult<(BodyEventDelta, Option<BodyOnlyContactResponse>)> {
+        let record = self.organism_registry.get(organism).ok_or(ContractError::InvalidId)?;
         let biology = record.biochemistry();
         let phenotype = record.phenotype();
         let capacity = biology.graph_state().locomotor_capacity(&phenotype.chemistry.biochemical)?.map(|chemical| {
@@ -64,7 +64,7 @@ impl HeadlessWorld {
         locomotor_capacity: Option<f32>,
         effector_gain: f32,
         acute_damage: f32,
-    ) -> Result<Option<ContactWithdrawalReceipt>, ScaffoldContractError> {
+    ) -> alife_core::ContractResult<Option<ContactWithdrawalReceipt>> {
         self.apply_contact_withdrawal_for_interval(
             organism,
             own,
@@ -85,11 +85,11 @@ impl HeadlessWorld {
         acute_damage: f32,
         interval_fraction: f32,
         swept_sources: Option<&[WorldEntityId]>,
-    ) -> Result<Option<ContactWithdrawalReceipt>, ScaffoldContractError> {
+    ) -> alife_core::ContractResult<Option<ContactWithdrawalReceipt>> {
         if !interval_fraction.is_finite() || !(0.0..=1.0).contains(&interval_fraction) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+            return Err(ContractError::ScalarOutOfRange);
         }
-        let body = self.objects.get(&own.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let body = self.objects.get(&own.raw()).ok_or(ContractError::InvalidId)?;
         let start = body.position;
         let yaw = body.body_yaw;
         let mut sources = self
@@ -107,25 +107,23 @@ impl HeadlessWorld {
             .collect::<Vec<_>>();
         if let Some(swept) = swept_sources {
             for id in swept {
-                let object = self.objects.get(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-                if object.id == own
-                    || object.consumed
-                    || object.carried_by == Some(organism)
-                    || object.kind != WorldObjectKind::Hazard
-                    || object.hazard_pain <= 0.0
-                    || distance(object.position, start) > object.radius + 1e-5
-                {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
+                let object = self.objects.get(&id.raw()).ok_or(ContractError::InvalidId)?;
+                bail_if!(
+                    object.id == own
+                        || object.consumed
+                        || object.carried_by == Some(organism)
+                        || object.kind != WorldObjectKind::Hazard
+                        || object.hazard_pain <= 0.0
+                        || distance(object.position, start) > object.radius + 1e-5,
+                    ContractError::InvalidDecisionEvidence
+                );
                 if !sources.contains(id) {
                     sources.push(*id);
                 }
             }
             sources.sort_unstable_by_key(|id| id.raw());
         }
-        if sources.len() > ContactWithdrawalReceipt::MAX_SOURCES {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        bail_if!(sources.len() > ContactWithdrawalReceipt::MAX_SOURCES, ContractError::InvalidDecisionEvidence);
         if sources.is_empty() && acute_damage <= 0.0 {
             return Ok(None);
         }
@@ -223,7 +221,7 @@ impl HeadlessWorld {
                 }
             }
         }
-        self.objects.get_mut(&own.raw()).ok_or(ScaffoldContractError::InvalidId)?.position = destination;
+        self.objects.get_mut(&own.raw()).ok_or(ContractError::InvalidId)?.position = destination;
         self.sync_carried_pose(organism)?;
         receipt.displacement = subtract(destination, start);
         receipt.blocked = false;

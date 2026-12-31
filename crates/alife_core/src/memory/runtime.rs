@@ -2,6 +2,7 @@
 //! A living creature resumes its cached values. Decision queries are always fresh.
 use super::candidate_recall::{recall_family_channel_with_budget, recall_target_channel_with_budget};
 use super::*;
+use crate::ContractResult;
 
 mod checkpoint;
 pub use checkpoint::RuntimeCognitionCheckpoint;
@@ -15,7 +16,7 @@ pub(super) fn retain_observed_social_recognition(
     query: &CandidateMemoryQueryV2,
     emission: Option<crate::NeuralEmission>,
     recognition: &mut std::collections::BTreeMap<crate::TrackedObjectId, crate::NeuralEmission>,
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     if let (Some(tracked), Some(emission), crate::CandidateObservationRef::ObjectSlot(slot)) =
         (query.tracked_object_id(), emission, candidate.observation)
     {
@@ -92,7 +93,7 @@ impl RuntimeMemoryRecallCache {
         owner: u64,
         profile: crate::SensorProfileIdentity,
         rows: impl ExactSizeIterator<Item = CachedCandidate>,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let mut entries = Vec::with_capacity(rows.len());
         let mut attention = Vec::with_capacity(rows.len());
         for entry in rows {
@@ -108,17 +109,16 @@ impl RuntimeMemoryRecallCache {
 }
 
 impl PreparedMemoryRecall {
-    pub(super) fn validate_runtime_binding(&self, draft: &PerceptionFrameDraft) -> Result<(), ScaffoldContractError> {
-        if self.receipt.organism_id_raw != draft.organism_id().raw()
-            || self.context.tick != draft.tick()
-            || self.context.profile != draft.profile_provenance().identity()
-            || self.base_frame_digest != draft.base_digest()
-            || self.candidate_queries.len() != draft.candidates().len()
-            || self.context.candidates.len() != draft.candidates().len()
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+    pub(super) fn validate_runtime_binding(&self, draft: &PerceptionFrameDraft) -> ContractResult<()> {
+        crate::reject_if(
+            self.receipt.organism_id_raw != draft.organism_id().raw()
+                || self.context.tick != draft.tick()
+                || self.context.profile != draft.profile_provenance().identity()
+                || self.base_frame_digest != draft.base_digest()
+                || self.candidate_queries.len() != draft.candidates().len()
+                || self.context.candidates.len() != draft.candidates().len(),
+            ContractError::InvalidMemoryQuery,
+        )
     }
 }
 
@@ -134,7 +134,7 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+    ) -> ContractResult<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>)> {
         draft.validate_contract()?;
         let (mut prepared, next) = self.recall_frame_runtime(draft, cache, refresh)?;
         self.populate_execution_evidence(&mut prepared)?;
@@ -148,7 +148,7 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+    ) -> ContractResult<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>)> {
         let profile = draft.profile_provenance().identity();
         let owner = draft.organism_id().raw();
         let refresh = refresh || cache.owner != owner || cache.profile != Some(profile);

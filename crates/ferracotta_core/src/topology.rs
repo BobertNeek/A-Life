@@ -4,21 +4,19 @@ use crate::blueprint::{MAX_ATTACHMENTS, MAX_LIMB_SEGMENTS, MAX_SPINE_NODES, MIN_
 use crate::{
     math, AttachmentAnchor, BodyCore, CreatureBlueprint, EndEffectorKind, ModularAttachment, SpineNode, SymmetryMode,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Change<T> = Result<T, &'static str>;
 
 pub fn mirror(anchor: &mut AttachmentAnchor) {
+    use AttachmentAnchor::*;
     match anchor {
-        AttachmentAnchor::SdfSurface { radial_dir, .. } => radial_dir[0] *= -1.,
-        AttachmentAnchor::Cage { offset, normal, .. } => {
-            offset[0] *= -1.;
-            normal[0] *= -1.;
-        }
-        AttachmentAnchor::BoneSocket { local_offset, .. } => local_offset[0] *= -1.,
-        AttachmentAnchor::LimbJoint { parent_mirrored, .. } => *parent_mirrored = !*parent_mirrored,
-        AttachmentAnchor::PartSurface { local_offset, local_normal, .. } => {
-            local_offset[0] *= -1.;
-            local_normal[0] *= -1.;
+        SdfSurface { radial_dir, .. } => radial_dir[0] *= -1.,
+        Cage { offset, normal, .. } => (offset[0], normal[0]) = (-offset[0], -normal[0]),
+        BoneSocket { local_offset, .. } => local_offset[0] *= -1.,
+        LimbJoint { parent_mirrored, .. } => *parent_mirrored = !*parent_mirrored,
+        PartSurface { local_offset, local_normal, .. } => {
+            (local_offset[0], local_normal[0]) = (-local_offset[0], -local_normal[0])
         }
     }
 }
@@ -43,7 +41,7 @@ pub fn delete(bp: &mut CreatureBlueprint, id: u32) {
     bp.attachments.retain(|a| a.id != id);
     loop {
         let before = bp.attachments.len();
-        let valid: std::collections::BTreeSet<u32> = bp.attachments.iter().map(|a| a.id).collect();
+        let valid: BTreeSet<u32> = bp.attachments.iter().map(|a| a.id).collect();
         bp.attachments.retain(|a| CreatureBlueprint::attachment_parent_id(a).is_none_or(|pid| valid.contains(&pid)));
         if bp.attachments.len() == before {
             for layer in 0..4 {
@@ -70,9 +68,28 @@ fn reflect_part(part: &mut ModularAttachment) {
     }
 }
 
+fn mounted_parent_mut(a: &mut AttachmentAnchor) -> Option<(&mut u32, &mut bool)> {
+    match a {
+        AttachmentAnchor::LimbJoint { parent_attachment_id, parent_mirrored, .. }
+        | AttachmentAnchor::PartSurface { parent_attachment_id, parent_mirrored, .. } => {
+            Some((parent_attachment_id, parent_mirrored))
+        }
+        _ => None,
+    }
+}
+
+fn mirror_mounted_local(a: &mut AttachmentAnchor) {
+    match a {
+        AttachmentAnchor::LimbJoint { radial_dir, .. } => radial_dir[0] *= -1.,
+        AttachmentAnchor::PartSurface { local_offset, local_normal, .. } => {
+            local_offset[0] *= -1.;
+            local_normal[0] *= -1.;
+        }
+        _ => {}
+    }
+}
+
 /// Realize the two sides of a mirror pair as independently editable parts.
-/// A single ornament belongs only to its original arm. A mirrored ornament
-/// becomes two children, each on the matching side of the new assembly.
 pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32> {
     let i = bp.attachments.iter().position(|a| a.id == id).ok_or("Select a pair")?;
     if bp.attachments[i].symmetry != SymmetryMode::BilateralX {
@@ -107,32 +124,14 @@ pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32
     right.id = next;
     right.symmetry = SymmetryMode::Single;
     bp.attachments[i].symmetry = SymmetryMode::Single;
-    if let AttachmentAnchor::LimbJoint { parent_attachment_id, parent_mirrored, radial_dir, .. } = &mut right.anchor {
-        let pair = bp.attachments.iter().any(|p| p.id == *parent_attachment_id && bp.resolved_instance_count(p) == 2);
-        if let AttachmentAnchor::LimbJoint { parent_mirrored, .. } = &mut bp.attachments[i].anchor {
-            *parent_mirrored = false;
+    if let Some((pid, side)) = mounted_parent_mut(&mut right.anchor) {
+        let pair = bp.attachments.iter().any(|p| p.id == *pid && bp.resolved_instance_count(p) == 2);
+        if let Some((_, left_side)) = mounted_parent_mut(&mut bp.attachments[i].anchor) {
+            *left_side = false;
         }
-        *parent_mirrored = pair;
+        *side = pair;
         if !pair {
-            radial_dir[0] *= -1.;
-            reflect_part(&mut right);
-        }
-    } else if let AttachmentAnchor::PartSurface {
-        parent_attachment_id,
-        parent_mirrored,
-        local_offset,
-        local_normal,
-        ..
-    } = &mut right.anchor
-    {
-        let pair = bp.attachments.iter().any(|p| p.id == *parent_attachment_id && bp.resolved_instance_count(p) == 2);
-        if let AttachmentAnchor::PartSurface { parent_mirrored, .. } = &mut bp.attachments[i].anchor {
-            *parent_mirrored = false;
-        }
-        *parent_mirrored = pair;
-        if !pair {
-            local_offset[0] *= -1.;
-            local_normal[0] *= -1.;
+            mirror_mounted_local(&mut right.anchor);
             reflect_part(&mut right);
         }
     } else {
@@ -140,7 +139,7 @@ pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32
         reflect_part(&mut right);
     }
     bp.attachments.push(right);
-    let mut copies = std::collections::BTreeMap::from([(id, next)]);
+    let mut copies = BTreeMap::from([(id, next)]);
     for parent in split {
         let other = copies[&parent];
         for idx in 0..original_count {
@@ -149,24 +148,8 @@ pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32
             }
             let mut child = bp.attachments[idx].clone();
             let paired = child.symmetry != SymmetryMode::Single;
-            let (pid, side) = match &mut child.anchor {
-                AttachmentAnchor::LimbJoint { parent_attachment_id, parent_mirrored, radial_dir, .. } => {
-                    radial_dir[0] *= -1.;
-                    (parent_attachment_id, parent_mirrored)
-                }
-                AttachmentAnchor::PartSurface {
-                    parent_attachment_id,
-                    parent_mirrored,
-                    local_offset,
-                    local_normal,
-                    ..
-                } => {
-                    local_offset[0] *= -1.;
-                    local_normal[0] *= -1.;
-                    (parent_attachment_id, parent_mirrored)
-                }
-                _ => unreachable!(),
-            };
+            mirror_mounted_local(&mut child.anchor);
+            let (pid, side) = mounted_parent_mut(&mut child.anchor).unwrap();
             if !paired && !*side {
                 continue;
             }
@@ -175,11 +158,7 @@ pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32
             reflect_part(&mut child);
             if paired {
                 bp.attachments[idx].symmetry = SymmetryMode::Single;
-                match &mut bp.attachments[idx].anchor {
-                    AttachmentAnchor::LimbJoint { parent_mirrored, .. }
-                    | AttachmentAnchor::PartSurface { parent_mirrored, .. } => *parent_mirrored = false,
-                    _ => unreachable!(),
-                }
+                *mounted_parent_mut(&mut bp.attachments[idx].anchor).unwrap().1 = false;
                 let new_id = bp.next_attachment_id();
                 copies.insert(child.id, new_id);
                 child.symmetry = SymmetryMode::Single;
@@ -193,15 +172,13 @@ pub fn unpair(bp: &mut CreatureBlueprint, id: u32, mirrored: bool) -> Change<u32
     Ok(if mirrored { next } else { id })
 }
 
-/// Duplicate the assembly including mounted ornaments. Leave it on the same
-/// socket for Alt-drag so a quick click cannot cause a jump.
+/// Duplicate the assembly including mounted ornaments (no jump on Alt-drag when `nudge` is false).
 pub fn duplicate(bp: &mut CreatureBlueprint, id: u32, nudge: bool) -> Change<u32> {
     let mut copy = bp.attachments.iter().find(|a| a.id == id).cloned().ok_or("Select a part to duplicate")?;
     bp.design.detach(&mut copy)?;
-    // Collect all LimbJoint and PartSurface descendants in topological order (parents before children).
     let mut extras = Vec::new();
     let mut frontier = vec![id];
-    let mut seen = std::collections::BTreeSet::from([id]);
+    let mut seen = BTreeSet::from([id]);
     while let Some(pid) = frontier.pop() {
         for att in &bp.attachments {
             if CreatureBlueprint::attachment_parent_id(att) == Some(pid) && seen.insert(att.id) {
@@ -214,25 +191,17 @@ pub fn duplicate(bp: &mut CreatureBlueprint, id: u32, nudge: bool) -> Change<u32
         return Err("The copy would exceed 32 parts");
     }
     if nudge {
+        use AttachmentAnchor::*;
+        let ext = crate::blueprint::MAX_COORD_EXTENT;
         match &mut copy.anchor {
-            AttachmentAnchor::SdfSurface { t, .. } | AttachmentAnchor::LimbJoint { t, .. } => {
-                *t += if *t > 0.80 { -0.19 } else { 0.19 }
-            }
-            AttachmentAnchor::BoneSocket { local_offset, .. } => {
-                local_offset[1] = (local_offset[1] + 0.06)
-                    .clamp(-crate::blueprint::MAX_COORD_EXTENT, crate::blueprint::MAX_COORD_EXTENT);
-            }
-            AttachmentAnchor::PartSurface { local_offset, .. } => {
-                local_offset[1] = (local_offset[1] + 0.04)
-                    .clamp(-crate::blueprint::MAX_COORD_EXTENT, crate::blueprint::MAX_COORD_EXTENT);
-            }
-            AttachmentAnchor::Cage { offset, .. } => {
-                offset[1] = (offset[1] + 0.32).clamp(-256.0, 256.0);
-            }
+            SdfSurface { t, .. } | LimbJoint { t, .. } => *t += if *t > 0.80 { -0.19 } else { 0.19 },
+            BoneSocket { local_offset, .. } => local_offset[1] = (local_offset[1] + 0.06).clamp(-ext, ext),
+            PartSurface { local_offset, .. } => local_offset[1] = (local_offset[1] + 0.04).clamp(-ext, ext),
+            Cage { offset, .. } => offset[1] = (offset[1] + 0.32).clamp(-256.0, 256.0),
         }
     }
     let new_id = bp.next_attachment_id();
-    let mut old_to_new = std::collections::BTreeMap::from([(id, new_id)]);
+    let mut old_to_new = BTreeMap::from([(id, new_id)]);
     copy.id = new_id;
     bp.attachments.push(copy);
     for mut child in extras {
@@ -240,14 +209,10 @@ pub fn duplicate(bp: &mut CreatureBlueprint, id: u32, nudge: bool) -> Change<u32
         let child_new_id = bp.next_attachment_id();
         child.id = child_new_id;
         old_to_new.insert(old_child_id, child_new_id);
-        match &mut child.anchor {
-            AttachmentAnchor::LimbJoint { parent_attachment_id, .. }
-            | AttachmentAnchor::PartSurface { parent_attachment_id, .. } => {
-                if let Some(&mapped) = old_to_new.get(parent_attachment_id) {
-                    *parent_attachment_id = mapped;
-                }
+        if let Some((pid, _)) = mounted_parent_mut(&mut child.anchor) {
+            if let Some(&mapped) = old_to_new.get(pid) {
+                *pid = mapped;
             }
-            _ => {}
         }
         bp.attachments.push(child);
     }
@@ -291,11 +256,11 @@ pub fn transplant(bp: &mut CreatureBlueprint, id: u32, index: usize, drop: Attac
                     .map(|l| l.joints.as_slice())
                     .ok_or("Cannot pose this joint")
             };
-            let [x, y, z, w] = math::quat_from_euler_xyz(target.rotation_xyz);
+            let inv = math::quat_conj(math::quat_from_euler_xyz(target.rotation_xyz));
             let dirs: Vec<_> = joints(other)?
                 .windows(2)
                 .chain(joints(id)?.windows(2).skip(index))
-                .map(|p| math::normalize_or(math::quat_rotate([-x, -y, -z, w], math::sub(p[1], p[0])), [0., -1., 0.]))
+                .map(|p| math::normalize_or(math::quat_rotate(inv, math::sub(p[1], p[0])), [0., -1., 0.]))
                 .collect();
             if dirs.len() != offset + chain.segments.len() {
                 return Err("This limb changed during the drag");
@@ -349,7 +314,6 @@ pub fn transplant(bp: &mut CreatureBlueprint, id: u32, index: usize, drop: Attac
 }
 
 /// Map coordinate on the pre-edit polyline to the post-edit polyline.
-/// Inserting a point between two existing points should not move the eyes.
 fn remap(x: f32, index: usize, adding: bool) -> f32 {
     let k = index as f32;
     if adding {
@@ -493,4 +457,3 @@ pub fn tip_for(desc: &crate::PartDescriptor) -> Option<EndEffectorKind> {
         _ => return None,
     })
 }
-

@@ -40,6 +40,7 @@ pub(super) enum Gesture {
     Place(Primitive),
     Reshape,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
     Name,
@@ -431,21 +432,12 @@ impl Workspace {
         })
     }
     pub fn cancel(&mut self) {
-        self.picking = false;
-        self.focus = false;
-        self.drag = None;
-        self.slider = None;
-        self.hover = None;
-        self.face = None;
-        self.vertex = None;
-        self.wheel = None;
+        (self.picking, self.focus, self.drag, self.slider) = (false, false, None, None);
+        (self.hover, self.face, self.vertex, self.wheel) = (None, None, None, None);
     }
     pub fn close(&mut self, driver: &mut CreatureAnimationDriver) {
         if let Some((activity, paused, time, grip)) = self.restore.take() {
-            driver.activity = activity;
-            driver.paused = paused;
-            driver.time_sec = time;
-            driver.grip = grip;
+            (driver.activity, driver.paused, driver.time_sec, driver.grip) = (activity, paused, time, grip);
         }
         *self = default();
     }
@@ -466,25 +458,19 @@ impl Workspace {
             }
         }
     }
-    // The generated origin usually has no skin. Start direct Pose or Weights
-    // views on an authored bend, or a joint that visibly affects the model.
     fn preview_joint(&mut self, rig: &rig::Rig) {
         let bent = rig.bones.iter().position(|b| b.flex != [0.; 3]);
         let painted = || rig.skin.iter().find_map(|w| w.iter().next().map(|(i, _)| usize::from(i)));
         self.select(bent.or_else(painted).unwrap_or(0));
     }
     pub fn select(&mut self, idx: usize) {
-        self.picking = false;
-        self.selected = idx;
-        self.page = idx / PAGE;
-        self.field = None;
-        self.wheel = None;
+        (self.picking, self.selected, self.page, self.field, self.wheel) = (false, idx, idx / PAGE, None, None);
     }
     pub fn brush(&self) -> f32 {
-        if self.point
+        let single = self.point
             && (matches!(self.mode, Mode::Mesh | Mode::Weights)
-                || self.mode == Mode::Finish && self.scope == Scope::Brush)
-        {
+                || self.mode == Mode::Finish && self.scope == Scope::Brush);
+        if single {
             0.
         } else {
             self.radius
@@ -498,8 +484,7 @@ impl Workspace {
         if cfg!(target_arch = "wasm32") || pool.thread_num() == 0 {
             return false;
         }
-        let mut result = bp.clone();
-        let change = edit.clone();
+        let (mut result, change) = (bp.clone(), edit.clone());
         self.prompt = Some(edit.clone());
         self.rebuild = Some(Rebuild {
             before: bp.clone(),
@@ -512,15 +497,14 @@ impl Workspace {
     }
     fn after_topology_change(&mut self, mode: Mode) {
         self.select(0);
-        self.mode = mode;
-        self.last_face = None;
-        self.shell = None;
-        self.gesture = Gesture::Move;
-        self.last = None;
+        (self.mode, self.last_face, self.shell, self.gesture, self.last) = (mode, None, None, Gesture::Move, None);
         self.pieces.clear();
     }
     fn targets_piece(&self) -> bool {
         self.mode == Mode::Weights && self.whole_piece
+    }
+    fn shape_change(&self, shape: Primitive, bone: String, center: [f32; 3], replace: bool) -> Change {
+        Change::Shape { shape, bone, replace, center, size: self.size, scale: self.stretch, rotation: self.rotation }
     }
     fn weight_edit(&self, vertex: usize, bone: &rig::Bone) -> Change {
         if self.gesture == Gesture::Smooth {
@@ -620,13 +604,10 @@ impl Workspace {
             fit: self.fit,
         })
     }
-
     pub fn preview_error(&self) -> Option<&str> {
         self.preview.as_ref()?.error.as_deref()
     }
 
-    // Keep pending transforms, clip holds and the weight overlay out of history,
-    // the form bank, exports and the game's accepted result.
     fn update_preview(&mut self, bp: &CreatureBlueprint) {
         let edit = if self.holding() {
             self.prompt.clone()
@@ -769,8 +750,6 @@ fn commit_path(
     via: &[usize],
 ) -> bool {
     if let Change::Soften { radius: None, passes, .. } = &edit {
-        // Keep individual brush strokes immediate. A whole model can
-        // require millions of blends and should leave Cancel available.
         if bp.blueprint.design.source.as_ref().is_some_and(|s| s.vertices.len() * usize::from(*passes) > 200_000)
             && tools.rig.begin_rebuild(&bp.blueprint, &edit)
         {
@@ -800,6 +779,7 @@ pub(super) fn change_field(
     value: f32,
     first: bool,
 ) -> bool {
+    use Field as F;
     let w = &mut tools.rig;
     let (min, max) = Workspace::range(field);
     if !(min..=max).contains(&value) {
@@ -807,33 +787,22 @@ pub(super) fn change_field(
         return false;
     }
     match field {
-        Field::Name | Field::ClipName => return false,
-        Field::Stretch(i) => w.stretch[i] = value,
-        Field::Turn(i) => w.rotation[i] = value,
-        Field::Retain => w.retain = value,
-        Field::Detail => w.detail = value.round() as u16,
-        Field::Softness => w.softness = value,
-        Field::Channel(i) => {
-            w.channels[i] = value.round() as u8;
-            w.tint = true;
-        }
-        Field::Seconds => {
-            w.seconds = value;
-            w.span = w.span.max(value.ceil());
-            w.playing = false;
-            w.preview_clip = true;
-        }
-        Field::VertexId | Field::FaceId => {
-            let Some(s) = bp.blueprint.design.source.as_deref() else {
-                return false;
-            };
-            if value.fract() != 0.
-                || value as usize >= if field == Field::VertexId { s.vertices.len() } else { s.triangles.len() }
-            {
+        F::Name | F::ClipName => return false,
+        F::Stretch(i) => w.stretch[i] = value,
+        F::Turn(i) => w.rotation[i] = value,
+        F::Retain => w.retain = value,
+        F::Detail => w.detail = value.round() as u16,
+        F::Softness => w.softness = value,
+        F::Channel(i) => (w.channels[i], w.tint) = (value.round() as u8, true),
+        F::Seconds => (w.seconds, w.span, w.playing, w.preview_clip) = (value, w.span.max(value.ceil()), false, true),
+        F::VertexId | F::FaceId => {
+            let Some(s) = bp.blueprint.design.source.as_deref() else { return false };
+            let limit = if field == F::VertexId { s.vertices.len() } else { s.triangles.len() };
+            if value.fract() != 0. || value as usize >= limit {
                 tools.notice = Some("Choose an existing index".into());
                 return false;
             }
-            if field == Field::VertexId {
+            if field == F::VertexId {
                 w.last = Some(value as usize);
                 if w.scope == Scope::Shell && (w.flood || w.shell.is_none()) {
                     w.shell = w.last;
@@ -842,7 +811,7 @@ pub(super) fn change_field(
                 w.last_face = Some(value as usize);
             }
         }
-        Field::Vertex(i) => {
+        F::Vertex(i) => {
             let Some(vertex) = w.last else {
                 tools.notice = Some("Pick a point on the clay first".into());
                 return false;
@@ -852,14 +821,14 @@ pub(super) fn change_field(
             };
             let mut delta = [0.; 3];
             delta[i] = value - p[i];
-            let change = Change::Sculpt { vertex, delta, radius: w.brush() };
-            return commit(tools, history, bp, change, first);
+            let radius = w.brush();
+            return commit(tools, history, bp, Change::Sculpt { vertex, delta, radius }, first);
         }
-        Field::Pivot(i) | Field::Bend(i) => {
+        F::Pivot(i) | F::Bend(i) => {
             let Some(bone) = bp.blueprint.design.rig.as_ref().and_then(|r| r.bones.get(w.selected)) else {
                 return false;
             };
-            let edit = if matches!(field, Field::Bend(_)) {
+            let edit = if matches!(field, F::Bend(_)) {
                 w.axis = i;
                 let mut degrees = w.angles(bone);
                 degrees[i] = value;
@@ -871,18 +840,14 @@ pub(super) fn change_field(
             };
             return commit(tools, history, bp, edit, first);
         }
-        Field::Radius => {
-            w.radius = value;
-            w.point = false;
-            w.whole_piece = false;
-        }
-        Field::Passes => w.passes = value.round() as u8,
-        Field::Strength => w.strength = value,
-        Field::Weight => w.weight = value,
-        Field::Grip => w.grip = value,
-        Field::Size => w.size = value,
-        Field::Center(axis) => w.shape_center[axis] = value,
-        Field::Extrusion => w.extrusion = value,
+        F::Radius => (w.radius, w.point, w.whole_piece) = (value, false, false),
+        F::Passes => w.passes = value.round() as u8,
+        F::Strength => w.strength = value,
+        F::Weight => w.weight = value,
+        F::Grip => w.grip = value,
+        F::Size => w.size = value,
+        F::Center(axis) => w.shape_center[axis] = value,
+        F::Extrusion => w.extrusion = value,
     }
     true
 }
@@ -894,27 +859,27 @@ pub(super) fn action(
     bp: &mut CreatureBlueprintComponent,
     driver: &mut CreatureAnimationDriver,
 ) {
-    if a == Action::Toggle {
+    use Action as A;
+    use Field as F;
+    use Gesture as G;
+    use Mode as M;
+    if a == A::Toggle {
         state.cancel_gesture();
-        state.placing_part_id = None;
-        state.selected_attachment = None;
-        state.selected_node = None;
-        state.hovered_attachment = None;
-        state.hovered_node = None;
-        state.tools.extras = false;
-        state.tools.category_open = false;
-        state.tools.manual_view = false;
-        state.tools.frame = true;
+        (
+            state.placing_part_id,
+            state.selected_attachment,
+            state.selected_node,
+            state.hovered_attachment,
+            state.hovered_node,
+        ) = (None, None, None, None, None);
+        (state.tools.extras, state.tools.category_open, state.tools.manual_view, state.tools.frame) =
+            (false, false, false, true);
         let w = &mut state.tools.rig;
         if w.open {
             w.close(driver);
         } else {
-            w.open = true;
-            w.restore = Some((driver.activity, driver.paused, driver.time_sec, driver.grip));
-            driver.activity = AnimationActivity::Idle;
-            driver.time_sec = 0.;
-            driver.grip = 0.;
-            driver.paused = true;
+            (w.open, w.restore) = (true, Some((driver.activity, driver.paused, driver.time_sec, driver.grip)));
+            (driver.activity, driver.time_sec, driver.grip, driver.paused) = (AnimationActivity::Idle, 0., 0., true);
         }
         return;
     }
@@ -924,9 +889,8 @@ pub(super) fn action(
         return;
     }
     if w.working() {
-        if a == Action::Cancel {
-            w.rebuild = None;
-            w.prompt = None;
+        if a == A::Cancel {
+            (w.rebuild, w.prompt) = (None, None);
         }
         return;
     }
@@ -936,66 +900,57 @@ pub(super) fn action(
     let bone = rig.and_then(|r| r.bones.get(w.selected));
     let mut edit = None;
     match a {
-        Action::Toggle | Action::Slide(_) => {}
-        Action::Pick => {
+        A::Toggle | A::Slide(_) => {}
+        A::Pick => {
             w.picking = !was_picking;
-            if w.gesture == Gesture::Reparent {
-                w.gesture = Gesture::Move;
+            if w.gesture == G::Reparent {
+                w.gesture = G::Move;
             }
         }
-        Action::Focus => w.focus = true,
-        Action::Bind(body_only) => w.prompt = Some(Change::Bind { body_only }),
-        Action::New(shape) => w.prompt = Some(Change::New { shape }),
-        Action::Cancel => {
+        A::Focus => w.focus = true,
+        A::Bind(body_only) => w.prompt = Some(Change::Bind { body_only }),
+        A::New(shape) => w.prompt = Some(Change::New { shape }),
+        A::Cancel => {
             if w.holding() {
                 w.playing = false;
             }
-            w.field = None;
-            w.prompt = None;
-            w.gesture = Gesture::Move;
+            (w.field, w.prompt, w.gesture) = (None, None, G::Move);
         }
-        Action::Hold(branch) => w.preview_hold(&bp.blueprint, branch),
-        Action::Original(original) => w.hold.original = original,
-        Action::Confirm if w.holding() => {
+        A::Hold(branch) => w.preview_hold(&bp.blueprint, branch),
+        A::Original(original) => w.hold.original = original,
+        A::Confirm if w.holding() => {
             if w.preview_error().is_some() {
                 return;
             }
-            w.playing = false;
             edit = w.prompt.take();
-            w.mode = Mode::Clips;
-            w.seconds = w.hold.seconds;
-            w.preview_clip = true;
+            (w.playing, w.mode, w.seconds, w.preview_clip) = (false, M::Clips, w.hold.seconds, true);
         }
-        Action::Confirm => {
+        A::Confirm => {
             if let Some(pending) = w.prompt.take() {
                 let rebuild = matches!(pending, Change::Reduce { .. } | Change::Fuse { .. });
                 if rebuild && w.begin_rebuild(&bp.blueprint, &pending) {
                     return;
                 }
                 let mesh = rebuild || matches!(pending, Change::Shape { .. });
-                w.after_topology_change(if mesh { Mode::Mesh } else { Mode::Bones });
+                w.after_topology_change(if mesh { M::Mesh } else { M::Bones });
                 t.frame = true;
                 edit = Some(pending);
             } else if let Some(field) = w.field.take() {
-                if field.field == Field::ClipName {
+                if field.field == F::ClipName {
                     let name = field.buffer.trim();
                     if name.is_empty()
                         || name.len() > 64
                         || ["walk", "greet", "flex"].iter().any(|n| n.eq_ignore_ascii_case(name))
                     {
-                        t.notice = Some("Use 1–64 bytes. Walk, Greet and Flex are reserved.".into());
-                        w.field = Some(field);
+                        (t.notice, w.field) =
+                            (Some("Use 1–64 bytes. Walk, Greet and Flex are reserved.".into()), Some(field));
                         return;
                     }
                     if w.clip_name != name {
-                        w.key_page = 0;
-                        w.seconds = 0.;
-                        w.span = 1.;
+                        (w.key_page, w.seconds, w.span) = (0, 0., 1.);
                     }
-                    w.clip_name = name.into();
-                    w.preview_clip = false;
-                    w.playing = false;
-                } else if field.field == Field::Name {
+                    (w.clip_name, w.preview_clip, w.playing) = (name.into(), false, false);
+                } else if field.field == F::Name {
                     if let Some(bone) = bone {
                         edit = Some(Change::Rename { bone: bone.name.clone(), name: field.buffer.trim().to_string() });
                     }
@@ -1003,84 +958,58 @@ pub(super) fn action(
                     change_field(t, history, bp, field.field, value, true);
                     return;
                 } else {
-                    t.notice = Some("Enter a number".into());
-                    w.field = Some(field);
+                    (t.notice, w.field) = (Some("Enter a number".into()), Some(field));
                 }
             }
         }
-        Action::Mode(mode) => {
-            w.mode = mode;
-            w.whole_piece = false;
-            w.orienting = false;
-            w.playing = false;
-            w.preview_clip = false;
-            if mode == Mode::Clips && w.clip_name.is_empty() {
+        A::Mode(mode) => {
+            (w.mode, w.whole_piece, w.orienting, w.playing, w.preview_clip) = (mode, false, false, false, false);
+            if mode == M::Clips && w.clip_name.is_empty() {
                 w.clip_name =
                     rig.and_then(|r| r.animations.first()).map_or_else(|| "Clip 1".into(), |c| c.name.clone());
             }
-            w.gesture = Gesture::Move;
-            w.field = None;
-            w.prompt = None;
-            driver.grip = if mode == Mode::Pose { w.grip } else { 0. };
+            (w.gesture, w.field, w.prompt) = (G::Move, None, None);
+            driver.grip = if mode == M::Pose { w.grip } else { 0. };
         }
-        Action::Weld(weld) => w.weld = weld,
-        Action::Fit => w.fit = !w.fit,
-        Action::Fuse(fusing) => w.fusing = fusing,
-        Action::ClearPieces => w.pieces.clear(),
-        Action::Orient(orienting) => {
-            w.orienting = orienting;
-            driver.grip = if orienting { 0. } else { w.grip };
-        }
-        Action::Transform(i) => w.transform = i,
-        Action::Mask(scope) => {
-            w.scope = scope;
-            w.shell = None;
-            w.flood = scope != Scope::Brush;
-        }
-        Action::Material(surface) => {
-            w.coat = true;
-            w.material = surface;
+        A::Weld(weld) => w.weld = weld,
+        A::Fit => w.fit = !w.fit,
+        A::Fuse(fusing) => w.fusing = fusing,
+        A::ClearPieces => w.pieces.clear(),
+        A::Orient(orienting) => (w.orienting, driver.grip) = (orienting, if orienting { 0. } else { w.grip }),
+        A::Transform(i) => w.transform = i,
+        A::Mask(scope) => (w.scope, w.shell, w.flood) = (scope, None, scope != Scope::Brush),
+        A::Material(surface) => {
+            (w.coat, w.material) = (true, surface);
             if surface.is_none() {
                 w.tint = false;
             }
         }
-        Action::Coat => {
+        A::Coat => {
             w.coat = !w.coat;
-            if !w.coat {
-                w.tint = true;
-            }
+            w.tint |= !w.coat;
         }
-        Action::Tint => {
+        A::Tint => {
             w.tint = !w.tint;
-            if !w.tint {
-                w.coat = true;
-            }
+            w.coat |= !w.tint;
         }
-        Action::Flood => w.flood = !w.flood,
-        Action::NewClip => {
+        A::Flood => w.flood = !w.flood,
+        A::NewClip => {
             let id = (1..)
                 .find(|i| !rig.is_some_and(|r| r.animations.iter().any(|c| c.name == format!("Clip {i}"))))
                 .unwrap();
-            w.field = Some(entry::TextEntry::selected(Field::ClipName, format!("Clip {id}")));
-            w.playing = false;
-            w.preview_clip = false;
+            (w.field, w.playing, w.preview_clip) =
+                (Some(entry::TextEntry::selected(F::ClipName, format!("Clip {id}"))), false, false);
         }
-        Action::ShowPose => {
-            w.preview_clip = false;
-            w.playing = false;
-        }
-        Action::Extend => {
+        A::ShowPose => (w.preview_clip, w.playing) = (false, false),
+        A::Extend => {
             let last = w.clip(&bp.blueprint).and_then(|c| c.keys.last()).map_or(0., |k| k.time);
             w.seconds = (w.seconds.max(last) + 1.).min(60.);
-            w.span = w.span.max(w.seconds.ceil());
-            w.playing = false;
-            w.preview_clip = false;
+            (w.span, w.playing, w.preview_clip) = (w.span.max(w.seconds.ceil()), false, false);
         }
-        Action::Play if w.holding() => w.playing = !w.playing,
-        Action::Play => {
+        A::Play if w.holding() => w.playing = !w.playing,
+        A::Play => {
             if let Some(clip) = w.clip(&bp.blueprint) {
-                w.playing = !w.playing;
-                w.preview_clip = true;
+                (w.playing, w.preview_clip) = (!w.playing, true);
                 if w.seconds >= clip.duration() {
                     w.seconds = 0.;
                 }
@@ -1088,31 +1017,25 @@ pub(super) fn action(
                 t.notice = Some("Save a key first".into());
             }
         }
-        Action::StepClip(next) => {
+        A::StepClip(next) => {
             if let Some(clips) = rig.map(|r| &r.animations).filter(|a| !a.is_empty()) {
                 let i = clips.iter().position(|c| c.name == w.clip_name);
-                let index =
+                let idx =
                     i.map_or(0, |i| if next { (i + 1) % clips.len() } else { (i + clips.len() - 1) % clips.len() });
-                w.clip_name = clips[index].name.clone();
-                w.key_page = 0;
-                w.span = 1.;
-                w.seconds = 0.;
-                w.preview_clip = true;
-                w.playing = false;
+                (w.clip_name, w.key_page, w.span, w.seconds, w.preview_clip, w.playing) =
+                    (clips[idx].name.clone(), 0, 1., 0., true, false);
             }
         }
-        Action::KeyPage(delta) => {
-            let count = w.clip(&bp.blueprint).map_or(0, |c| c.keys.len());
-            let last = count.saturating_sub(1) / PAGE;
-            // Browse from the visible page when the requested page no longer exists.
+        A::KeyPage(delta) => {
+            let last = w.clip(&bp.blueprint).map_or(0, |c| c.keys.len()).saturating_sub(1) / PAGE;
             w.key_page = w.key_page.min(last).saturating_add_signed(delta as isize).min(last);
         }
-        Action::GoKey(i) => {
+        A::GoKey(i) => {
             if let Some(k) = w.clip(&bp.blueprint).and_then(|c| c.keys.get(i)) {
                 w.seek(i, k.time);
             }
         }
-        Action::StepKey(next) => {
+        A::StepKey(next) => {
             if let Some(c) = w.clip(&bp.blueprint) {
                 let seconds = if w.holding() { w.hold.seconds } else { w.seconds };
                 let key = if next {
@@ -1122,128 +1045,101 @@ pub(super) fn action(
                 };
                 if let Some(k) = c.keys.get(key) {
                     if w.holding() {
-                        w.hold.seconds = k.time;
-                        w.playing = false;
+                        (w.hold.seconds, w.playing) = (k.time, false);
                     } else {
                         w.seek(key, k.time);
                     }
                 }
             }
         }
-        Action::Eyelids | Action::Walk | Action::Greet => {
+        A::Eyelids | A::Walk | A::Greet => {
             let Some(clip) = w.clip(&bp.blueprint) else {
                 t.notice = Some("Save a pose before assigning a clip".into());
                 return;
             };
-            edit = Some(if a == Action::Walk {
-                Change::Walk { name: (!clip.walk).then(|| clip.name.clone()) }
-            } else if a == Action::Greet {
-                Change::Greet { name: (!clip.greet).then(|| clip.name.clone()) }
-            } else {
-                Change::Eyelids { name: (!clip.eyelids).then(|| clip.name.clone()) }
+            edit = Some(match a {
+                A::Walk => Change::Walk { name: (!clip.walk).then(|| clip.name.clone()) },
+                A::Greet => Change::Greet { name: (!clip.greet).then(|| clip.name.clone()) },
+                _ => Change::Eyelids { name: (!clip.eyelids).then(|| clip.name.clone()) },
             });
         }
-        Action::LoadPose | Action::Record | Action::EraseKey => {
+        A::LoadPose | A::Record | A::EraseKey => {
             w.playing = false;
-            let name = w.clip_name.clone();
-            let time = w.seconds;
+            let (name, time) = (w.clip_name.clone(), w.seconds);
             edit = Some(match a {
-                Action::Record => {
+                A::Record => {
                     w.preview_clip = false;
                     Change::Key { name, time }
                 }
-                Action::EraseKey => Change::DeleteKey { name, time },
+                A::EraseKey => Change::DeleteKey { name, time },
                 _ => {
                     if w.clip(&bp.blueprint).is_none() {
                         t.notice = Some("Select a saved clip".into());
                         return;
                     }
-                    w.mode = Mode::Pose;
-                    w.grip = 1.;
-                    w.preview_clip = false;
+                    (w.mode, w.grip, w.preview_clip) = (M::Pose, 1., false);
                     Change::Recall { name, time }
                 }
             });
         }
-        Action::Axis(axis) => w.axis = axis,
-        Action::Show(visibility) => w.visibility = visibility,
-        Action::Carry(carry) => w.carry = carry,
-        Action::Gesture(op) => {
+        A::Axis(axis) => w.axis = axis,
+        A::Show(visibility) => w.visibility = visibility,
+        A::Carry(carry) => w.carry = carry,
+        A::Gesture(op) => {
             w.whole_piece = false;
-            if op == Gesture::Reshape {
-                w.last = None;
-                w.fit = false;
-                w.shape_center = [0.; 3];
-                w.stretch = [1.; 3];
-                w.rotation = [0.; 3];
-                w.transform = 1;
+            if op == G::Reshape {
+                (w.last, w.fit, w.shape_center, w.stretch, w.rotation, w.transform) =
+                    (None, false, [0.; 3], [1.; 3], [0.; 3], 1);
             }
-            if matches!(op, Gesture::Place(_)) && !matches!(w.gesture, Gesture::Place(_)) {
-                w.shape_center = bone.map_or([0.; 3], |b| b.position);
-                w.stretch = [1.; 3];
-                w.rotation = [0.; 3];
-                w.transform = 0;
+            if matches!(op, G::Place(_)) && !matches!(w.gesture, G::Place(_)) {
+                (w.shape_center, w.stretch, w.rotation, w.transform) =
+                    (bone.map_or([0.; 3], |b| b.position), [1.; 3], [0.; 3], 0);
             }
-            if w.visibility == Visibility::Hidden && w.mode == Mode::Bones {
+            if w.visibility == Visibility::Hidden && w.mode == M::Bones {
                 w.visibility = Visibility::All;
             }
-            w.gesture = if w.gesture == op { Gesture::Move } else { op };
+            w.gesture = if w.gesture == op { G::Move } else { op };
         }
-        Action::Select(i) => {
+        A::Select(i) => {
             if let (Some(b), Some(parent)) = (bone, rig.and_then(|r| r.bones.get(i))) {
-                if w.gesture == Gesture::Reparent {
-                    edit = Some(Change::Parent { bone: b.name.clone(), parent: parent.name.clone() });
-                    w.gesture = Gesture::Move;
+                if w.gesture == G::Reparent {
+                    (edit, w.gesture) =
+                        (Some(Change::Parent { bone: b.name.clone(), parent: parent.name.clone() }), G::Move);
                 } else {
                     w.select(i);
                 }
             }
         }
-        Action::Edit(field) => {
-            let text = if field == Field::ClipName {
-                w.clip_name.clone()
-            } else if field == Field::Name {
-                bone.map(|b| b.name.clone()).unwrap_or_default()
-            } else {
-                w.field_value(&bp.blueprint, field).unwrap_or_default().to_string()
+        A::Edit(field) => {
+            let text = match field {
+                F::ClipName => w.clip_name.clone(),
+                F::Name => bone.map(|b| b.name.clone()).unwrap_or_default(),
+                _ => w.field_value(&bp.blueprint, field).unwrap_or_default().to_string(),
             };
             w.field = Some(entry::TextEntry::selected(field, text));
         }
-        Action::Page(d) => {
+        A::Page(d) => {
             w.page =
                 w.page.saturating_add_signed(d as isize).min(rig.map_or(0, |r| r.bones.len().saturating_sub(1) / PAGE))
         }
-        Action::Remove => {
+        A::Remove => {
             if let Some(b) = bone.filter(|b| b.parent.is_some()) {
                 w.prompt = Some(Change::Remove { bone: b.name.clone() });
             }
         }
-        Action::Reset => {
+        A::Reset => {
             if let Some(b) = bone {
                 edit = Some(w.turn(b.name.clone(), [0.; 3]));
             }
         }
-        Action::Heat => w.heat = !w.heat,
-        Action::Point => {
-            w.whole_piece = false;
-            w.point = !w.point;
-        }
-        Action::WholePiece => {
-            w.point = false;
-            w.whole_piece = !w.whole_piece;
-        }
-        Action::Center | Action::ReplaceClay => {
-            if let (Some(b), Gesture::Place(shape)) = (bone, w.gesture) {
-                let replace = a == Action::ReplaceClay;
-                let change = Change::Shape {
-                    shape,
-                    bone: b.name.clone(),
-                    replace,
-                    center: if replace { w.shape_center } else { b.position },
-                    size: w.size,
-                    scale: w.stretch,
-                    rotation: w.rotation,
-                };
+        A::Heat => w.heat = !w.heat,
+        A::Point => (w.whole_piece, w.point) = (false, !w.point),
+        A::WholePiece => (w.point, w.whole_piece) = (false, !w.whole_piece),
+        A::Center | A::ReplaceClay => {
+            if let (Some(b), G::Place(shape)) = (bone, w.gesture) {
+                let replace = a == A::ReplaceClay;
+                let change =
+                    w.shape_change(shape, b.name.clone(), if replace { w.shape_center } else { b.position }, replace);
                 if replace {
                     w.prompt = Some(change);
                 } else {
@@ -1251,14 +1147,12 @@ pub(super) fn action(
                 }
             }
         }
-        Action::Apply => {
-            // Rebuilding discards point numbers. An unselected point must never silently
-            // target vertex zero when the panel switches back to Mesh.
+        A::Apply => {
             let vertex = w.last.filter(|&i| bp.blueprint.design.source.as_ref().is_some_and(|s| i < s.vertices.len()));
             let face =
                 w.last_face.filter(|&i| bp.blueprint.design.source.as_ref().is_some_and(|s| i < s.triangles.len()));
             edit = match (w.mode, w.gesture) {
-                (Mode::Reduce, _) => {
+                (M::Reduce, _) => {
                     w.prompt = Some(if w.fusing {
                         Change::Fuse { detail: w.detail, smooth: w.softness, pieces: w.pieces.clone() }
                     } else {
@@ -1266,42 +1160,34 @@ pub(super) fn action(
                     });
                     None
                 }
-                (Mode::Finish, _) => {
+                (M::Finish, _) => {
                     let finish = w.finish(&bp.blueprint, vertex);
                     if finish.is_none() {
                         t.notice = Some("Click the clay to choose where to paint".into());
                     }
                     finish
                 }
-                (Mode::Weights, _) | (_, Gesture::Smooth) if vertex.is_none() => {
+                (M::Weights, _) | (_, G::Smooth) if vertex.is_none() => {
                     t.notice = Some("Pick a point on the clay or enter its number".into());
                     None
                 }
-                (Mode::Weights, _) => vertex.zip(bone).map(|(i, b)| w.weight_edit(i, b)),
-                (_, Gesture::Smooth) => {
+                (M::Weights, _) => vertex.zip(bone).map(|(i, b)| w.weight_edit(i, b)),
+                (_, G::Smooth) => {
                     vertex.map(|vertex| Change::Smooth { vertex, radius: w.brush(), strength: w.strength })
                 }
-                (_, Gesture::Split | Gesture::Extrude) if face.is_none() => {
+                (_, G::Split | G::Extrude) if face.is_none() => {
                     t.notice = Some("Click a triangle or enter its number".into());
                     None
                 }
-                (_, Gesture::Split) => face.map(|face| Change::Split { face }),
-                (_, Gesture::Extrude) => face.map(|face| Change::Extrude { face, distance: w.extrusion }),
-                (_, Gesture::Reshape) => {
+                (_, G::Split) => face.map(|face| Change::Split { face }),
+                (_, G::Extrude) => face.map(|face| Change::Extrude { face, distance: w.extrusion }),
+                (_, G::Reshape) => {
                     if w.last.is_none() {
                         t.notice = Some("Click a piece of clay first".into());
                     }
                     w.reshape()
                 }
-                (_, Gesture::Place(shape)) => bone.map(|b| Change::Shape {
-                    shape,
-                    replace: false,
-                    bone: b.name.clone(),
-                    center: w.shape_center,
-                    size: w.size,
-                    scale: w.stretch,
-                    rotation: w.rotation,
-                }),
+                (_, G::Place(shape)) => bone.map(|b| w.shape_change(shape, b.name.clone(), w.shape_center, false)),
                 _ => None,
             }
         }
@@ -1312,12 +1198,9 @@ pub(super) fn action(
             return;
         }
         if reshape {
-            t.rig.gesture = Gesture::Move;
-            t.rig.preview = None;
+            (t.rig.gesture, t.rig.preview) = (G::Move, None);
         }
-        // Keep the requested page on delete. The key list clamps it for display,
-        // so Undo can reveal the restored key even when its page disappeared.
-        if a == Action::Record || (a == Action::Confirm && t.rig.mode == Mode::Clips) {
+        if a == A::Record || (a == A::Confirm && t.rig.mode == M::Clips) {
             let w = &mut t.rig;
             w.key_page = w.clip(&bp.blueprint).map_or(0, |c| {
                 c.keys.partition_point(|k| k.time < w.seconds).min(c.keys.len().saturating_sub(1)) / PAGE
@@ -1330,7 +1213,6 @@ fn finish_rebuild(tools: &mut Tools, history: &mut StudioHistory, bp: &mut Mut<'
     let w = &mut tools.rig;
     let Some(job) = w.rebuild.as_mut() else { return };
     if w.prompt.is_none() {
-        // Switching form or restoring a document invalidates this edit.
         w.rebuild = None;
         return;
     }
@@ -1352,7 +1234,7 @@ fn finish_rebuild(tools: &mut Tools, history: &mut StudioHistory, bp: &mut Mut<'
         return;
     }
     if !smoothing {
-        let faces = |model: &CreatureBlueprint| model.design.source.as_ref().map_or(0, |s| s.triangles.len());
+        let faces = |m: &CreatureBlueprint| m.design.source.as_ref().map_or(0, |s| s.triangles.len());
         tools.notice = Some(format!("{} → {} faces. Undo to compare.", faces(&job.before), faces(&result)));
         w.after_topology_change(Mode::Mesh);
         tools.frame = true;
@@ -1373,9 +1255,7 @@ pub(super) fn update(
         With<StudioCreatureRoot>,
     >,
 ) {
-    let Ok((owner, mut bp, mut driver, playback)) = subject.single_mut() else {
-        return;
-    };
+    let Ok((owner, mut bp, mut driver, playback)) = subject.single_mut() else { return };
     let visible = state.tools.rig.open
         && state.active_tab == StudioTab::Sculpt
         && !state.tools.gallery
@@ -1434,15 +1314,13 @@ pub(super) fn update(
     }
     w.page = w.page.min(n.saturating_sub(1) / PAGE);
     w.update_preview(&bp.blueprint);
-    driver.activity = AnimationActivity::Idle;
-    driver.paused = true;
+    (driver.activity, driver.paused) = (AnimationActivity::Idle, true);
     driver.grip = match w.mode {
         Mode::Clips => 1.,
         Mode::Pose if !w.orienting => w.grip,
         _ => 0.,
     };
     if std::mem::take(&mut w.focus) && viewport::focus(&bp.blueprint, &driver, w.selected, &mut orbit) {
-        state.tools.frame = false;
-        state.tools.manual_view = true;
+        (state.tools.frame, state.tools.manual_view) = (false, true);
     }
 }

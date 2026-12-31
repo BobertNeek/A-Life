@@ -23,33 +23,32 @@ fn pilot_boot(primary: V3, secondary: V3, accent: V3) -> BakedMesh {
     let leather = lerp3(primary, [0.47, 0.20, 0.10], 0.65);
     let trim = lerp3(leather, [0.85, 0.43, 0.13], 0.48);
     let sole = scale(secondary, 0.58);
-    let mut m = bake_curved_tube(
-        &[
-            ([0., 0.034, 0.028], [0.056, 0.092], leather),
-            ([0., 0.034, 0.032], [0.062, 0.097], trim),
-            ([0., 0.034, 0.037], [0.062, 0.097], trim),
-            ([0., 0.034, 0.039], [0.063, 0.098], sole),
-            ([0., 0.034, 0.049], [0.063, 0.098], sole),
-            ([0., 0.034, 0.052], [0.058, 0.093], sole),
-        ],
-        24,
-    );
-    m.append(&bake_ellipsoid([0., 0.039, 0.018], [0.059, 0.089, 0.033], leather, 24, 14));
-    m.append(&bake_curved_tube(
-        &[
-            ([0., 0., -0.092], [0.061, 0.062], secondary),
-            ([0., 0., -0.087], [0.068, 0.069], trim),
-            ([0., 0., -0.065], [0.066, 0.067], leather),
-            ([0., 0., -0.061], [0.058, 0.059], secondary),
-            ([0., 0., -0.039], [0.056, 0.057], leather),
-            ([0., 0., -0.036], [0.059, 0.060], trim),
-            ([0., 0., -0.019], [0.059, 0.060], trim),
-            ([0., 0., -0.016], [0.055, 0.057], leather),
-            ([0., 0., 0.028], [0.056, 0.058], leather),
-        ],
-        20,
-    ));
-    m.append(&bake_ellipsoid([0., 0.06, -0.028], [0.016, 0.007, 0.013], accent, 12, 8));
+    let mut m = BakedMesh::empty();
+    let sole_rings = [
+        (0.028, [0.056, 0.092], leather),
+        (0.032, [0.062, 0.097], trim),
+        (0.037, [0.062, 0.097], trim),
+        (0.039, [0.063, 0.098], sole),
+        (0.049, [0.063, 0.098], sole),
+        (0.052, [0.058, 0.093], sole),
+    ]
+    .map(|(z, r, c)| ([0., 0.034, z], r, c));
+    m.curve(24, &sole_rings);
+    m.ell([0., 0.039, 0.018], [0.059, 0.089, 0.033], leather, 24, 14);
+    let cuff_rings = [
+        (-0.092, [0.061, 0.062], secondary),
+        (-0.087, [0.068, 0.069], trim),
+        (-0.065, [0.066, 0.067], leather),
+        (-0.061, [0.058, 0.059], secondary),
+        (-0.039, [0.056, 0.057], leather),
+        (-0.036, [0.059, 0.060], trim),
+        (-0.019, [0.059, 0.060], trim),
+        (-0.016, [0.055, 0.057], leather),
+        (0.028, [0.056, 0.058], leather),
+    ]
+    .map(|(z, r, c)| ([0., 0., z], r, c));
+    m.curve(20, &cuff_rings);
+    m.ell([0., 0.06, -0.028], [0.016, 0.007, 0.013], accent, 12, 8);
     m
 }
 
@@ -100,7 +99,7 @@ fn lips(shade: V3, lower: bool) -> BakedMesh {
         ([0.093 * u, y + 0.01 * u * u, 0.009 + 0.021 * h], [size * 1.17, size * 0.88], lerp3(shade, clay, h.sqrt()))
     });
     if !lower {
-        m.append(&bake_ellipsoid([0., 0., 0.015], [0.086, 0.017, 0.017], [0.18, 0.04, 0.042], 32, 12));
+        m.ell([0., 0., 0.015], [0.086, 0.017, 0.017], [0.18, 0.04, 0.042], 32, 12);
     }
     m
 }
@@ -235,14 +234,8 @@ fn wing(butterfly: bool, primary: V3, secondary: V3, accent: V3, iris: V3) -> Ba
                 if butterfly {
                     let spot = lerp3(hub, edge(a - 0.21 * side), 0.84);
                     let size = 0.009 + 0.009 * (1. - i as f32 / 4.);
-                    m.append(&bake_ellipsoid(spot, [size, 0.005, size], ink, 16, 8));
-                    m.append(&bake_ellipsoid(
-                        spot,
-                        [size * 0.65, 0.006, size * 0.65],
-                        if i == 1 { iris } else { accent },
-                        16,
-                        8,
-                    ));
+                    m.ell(spot, [size, 0.005, size], ink, 16, 8);
+                    m.ell(spot, [size * 0.65, 0.006, size * 0.65], if i == 1 { iris } else { accent }, 16, 8);
                 }
             }
         }

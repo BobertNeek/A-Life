@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BrainPhenotype, LobeKind, NeuralReceptorClass, NeuralReceptorFrame, ScaffoldContractError, Tick, Validate};
+use crate::{BrainPhenotype, ContractError, LobeKind, NeuralReceptorClass, NeuralReceptorFrame, Tick, Validate};
 
 /// Phenotype-compiled neural expression for each biochemical receptor class.
 /// Chemistry cannot set these gains.
@@ -12,9 +12,9 @@ pub struct NeuralReceptorPhenotype {
 }
 
 impl NeuralReceptorPhenotype {
-    pub fn compile(phenotype: &BrainPhenotype) -> Result<Self, ScaffoldContractError> {
+    pub fn compile(phenotype: &BrainPhenotype) -> crate::ContractResult<Self> {
         if phenotype.neuron_count() == 0 || phenotype.recompute_phenotype_hash()? != phenotype.phenotype_hash() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
+            return Err(ContractError::PhenotypeCompile);
         }
         let neurons = phenotype.neuron_count().max(1) as f32;
         let share = |kind: LobeKind| phenotype.functional_region_len(kind) as f32 / neurons;
@@ -32,7 +32,7 @@ impl NeuralReceptorPhenotype {
             .sum::<f32>()
             / receptor_count;
         let bounded = |value: f32| value.clamp(0.25, 1.0);
-        let value = Self {
+        Self {
             expression: [
                 bounded(0.25 + share(LobeKind::InteroceptiveMotivational) * 3.0),
                 bounded(0.25 + share(LobeKind::FlexibleReserve) * 3.0),
@@ -45,9 +45,8 @@ impl NeuralReceptorPhenotype {
                 bounded(0.25 + share(LobeKind::InteroceptiveMotivational) * 4.0),
                 bounded(0.25 + share(LobeKind::MemoryInterface) * 4.0),
             ],
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
     pub const fn expression(&self) -> &[f32; 10] {
         &self.expression
@@ -55,9 +54,9 @@ impl NeuralReceptorPhenotype {
 }
 
 impl Validate for NeuralReceptorPhenotype {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> crate::ContractResult<()> {
         if self.expression.iter().any(|value| !value.is_finite() || !(0.25..=1.0).contains(value)) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+            return Err(ContractError::ScalarOutOfRange);
         }
         Ok(())
     }
@@ -84,14 +83,11 @@ pub struct NeuralReceptorEffects {
 }
 
 impl NeuralReceptorEffects {
-    pub fn from_frame(
-        frame: &NeuralReceptorFrame,
-        phenotype: &NeuralReceptorPhenotype,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_frame(frame: &NeuralReceptorFrame, phenotype: &NeuralReceptorPhenotype) -> crate::ContractResult<Self> {
         frame.validate_contract()?;
         phenotype.validate_contract()?;
         let signal = |class, index: usize| frame.activation_for(class) * phenotype.expression[index];
-        let value = Self {
+        Self {
             source_tick: frame.source_tick,
             source_chemistry_version: frame.source_chemistry_version,
             interoceptive_gain: 0.5 + signal(NeuralReceptorClass::InteroceptiveInput, 0),
@@ -104,14 +100,13 @@ impl NeuralReceptorEffects {
             structural_growth_gate: signal(NeuralReceptorClass::StructuralGrowth, 7),
             sleep_gate: signal(NeuralReceptorClass::Sleep, 8),
             consolidation_gate: signal(NeuralReceptorClass::Consolidation, 9),
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
 }
 
 impl Validate for NeuralReceptorEffects {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> crate::ContractResult<()> {
         let gains = [self.interoceptive_gain, self.regional_excitability, self.projection_gain, self.attention_gain];
         let unit = [
             self.plasticity_appetitive,
@@ -120,13 +115,12 @@ impl Validate for NeuralReceptorEffects {
             self.sleep_gate,
             self.consolidation_gate,
         ];
-        if gains.iter().any(|value| !value.is_finite() || !(0.5..=1.5).contains(value))
-            || unit.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-            || !self.local_threshold_shift.is_finite()
-            || !(-0.25..=0.25).contains(&self.local_threshold_shift)
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        crate::reject_if(
+            gains.iter().any(|value| !value.is_finite() || !(0.5..=1.5).contains(value))
+                || unit.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+                || !self.local_threshold_shift.is_finite()
+                || !(-0.25..=0.25).contains(&self.local_threshold_shift),
+            ContractError::ScalarOutOfRange,
+        )
     }
 }

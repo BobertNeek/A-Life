@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use alife_core::ScaffoldContractError;
+use alife_core::ContractError;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -14,10 +14,10 @@ pub const CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS: &str = "alife-qwen3-4b-prior";
 pub const CA27_DEFAULT_LLAMA_CPP_SLM_PORT: u16 = 18_081;
 const MAX_LLAMA_CPP_HTTP_RESPONSE_BYTES: u64 = 1_048_576;
 
-pub fn validate_local_llamacpp_host(host: &str) -> Result<(), ScaffoldContractError> {
+pub fn validate_local_llamacpp_host(host: &str) -> alife_core::ContractResult<()> {
     match host.trim() {
         "127.0.0.1" | "localhost" => Ok(()),
-        _ => Err(ScaffoldContractError::ScalarOutOfRange),
+        _ => Err(ContractError::ScalarOutOfRange),
     }
 }
 
@@ -29,18 +29,18 @@ pub(crate) fn validate_llamacpp_base(
     max_timeout_ms: u64,
     num_predict: u16,
     max_predict: u16,
-) -> Result<(), ScaffoldContractError> {
-    if validate_local_llamacpp_host(host).is_err()
-        || port == 0
-        || model.trim().is_empty()
-        || model.contains("http")
-        || timeout_ms == 0
-        || timeout_ms > max_timeout_ms
-        || num_predict == 0
-        || num_predict > max_predict
-    {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
+) -> alife_core::ContractResult<()> {
+    alife_core::bail_if!(
+        validate_local_llamacpp_host(host).is_err()
+            || port == 0
+            || model.trim().is_empty()
+            || model.contains("http")
+            || timeout_ms == 0
+            || timeout_ms > max_timeout_ms
+            || num_predict == 0
+            || num_predict > max_predict,
+        ContractError::ScalarOutOfRange
+    );
     Ok(())
 }
 
@@ -52,9 +52,9 @@ pub struct LlamaCppServerClient {
 }
 
 impl LlamaCppServerClient {
-    pub fn new(host: String, port: u16, timeout_ms: u64) -> Result<Self, ScaffoldContractError> {
+    pub fn new(host: String, port: u16, timeout_ms: u64) -> alife_core::ContractResult<Self> {
         if validate_local_llamacpp_host(&host).is_err() || port == 0 || timeout_ms == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+            return Err(ContractError::ScalarOutOfRange);
         }
         Ok(Self { host, port, timeout_ms })
     }
@@ -158,13 +158,9 @@ pub(crate) fn parse_llamacpp_chat_response(response: &str) -> Result<String, Str
     let trimmed = content.trim();
     let start = trimmed.find('{').ok_or_else(|| "local llama.cpp output did not contain a JSON object".to_string())?;
     let end = trimmed.rfind('}').ok_or_else(|| "local llama.cpp output JSON object was incomplete".to_string())?;
-    if end < start {
-        return Err("local llama.cpp output JSON bounds are invalid".to_string());
-    }
+    alife_core::bail_if!(end < start, "local llama.cpp output JSON bounds are invalid".to_string());
     let json_text = &trimmed[start..=end];
-    if json_text.trim().is_empty() {
-        return Err("local llama.cpp returned empty output".to_string());
-    }
+    alife_core::bail_if!(json_text.trim().is_empty(), "local llama.cpp returned empty output".to_string());
     Ok(json_text.to_string())
 }
 

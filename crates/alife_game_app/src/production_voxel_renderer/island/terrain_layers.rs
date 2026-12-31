@@ -70,7 +70,7 @@ fn bind_layers(
     mut commands: Commands,
     chunks: Query<Entity, (Or<(With<TerrainLod>, With<portrait::Boulder>)>, With<MeshMaterial3d<StandardMaterial>>)>,
 ) {
-    let Some(island) = island.filter(|i| i.v2) else {
+    let Some(island) = island else {
         *cached = None;
         return;
     };

@@ -3,34 +3,58 @@
 /// Fixed simulation clock used by world motion, physiology and lifespan.
 pub const WORLD_TICKS_PER_SECOND: u32 = 20;
 
-// Direct, by-value accessors for immutable protocol fields.
+// Shared accessors for immutable contracts and GPU readback records.
+#[macro_export]
 macro_rules! copy_getters {
-    ($($field:ident: $ty:ty),+ $(,)?) => {
-        $(
-            pub const fn $field(&self) -> $ty {
-                self.$field
-            }
-        )+
+    ($($field:ident: $ty:ty),+ $(,)?) => { $(pub const fn $field(&self) -> $ty { self.$field })+ };
+}
+#[macro_export]
+macro_rules! ref_getters {
+    ($($field:ident: &$ty:ty),+ $(,)?) => { $(pub const fn $field(&self) -> &$ty { &self.$field })+ };
+}
+#[macro_export]
+macro_rules! slice_getters {
+    ($($field:ident: &[$ty:ty]),+ $(,)?) => { $(pub fn $field(&self) -> &[$ty] { &self.$field })+ };
+}
+#[macro_export]
+macro_rules! opt_ref_getters {
+    ($($field:ident: &$ty:ty),+ $(,)?) => { $(pub const fn $field(&self) -> Option<&$ty> { self.$field.as_ref() })+ };
+}
+macro_rules! delegate_getters {
+    ($target:ident => $($method:ident: $ty:ty),+ $(,)?) => { $(pub const fn $method(&self) -> $ty { self.$target.$method() })+ };
+}
+#[macro_export]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
     };
 }
 
 // Keep field order, serde defaults and validation together. The private wire
 // type is never exposed before the record's domain checks succeed.
+#[macro_export]
 macro_rules! validated_record {
     (
+        strict $($record:tt)*
+    ) => { $crate::validated_record!(@wire [#[serde(deny_unknown_fields)]] $($record)*); };
+    (
+        @wire [$($wire:tt)*]
         $(#[$attr:meta])*
-        pub struct $name:ident {
-            $($(#[$field_attr:meta])* $field:ident: $ty:ty,)+
+        $vis:vis struct $name:ident {
+            $($(#[$field_attr:meta])* $fvis:vis $field:ident: $ty:ty,)+
         } => $validate:ident
     ) => {
         $(#[$attr])*
-        pub struct $name {
-            $($(#[$field_attr])* $field: $ty,)+
+        $vis struct $name {
+            $($(#[$field_attr])* $fvis $field: $ty,)+
         }
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 #[derive(Deserialize)]
+                $($wire)*
                 struct Wire {
                     $($(#[$field_attr])* $field: $ty,)+
                 }
@@ -40,6 +64,9 @@ macro_rules! validated_record {
                 Ok(value)
             }
         }
+    };
+    ($(#[$attr:meta])* $vis:vis struct $($record:tt)*) => {
+        $crate::validated_record!(@wire [] $(#[$attr])* $vis struct $($record)*);
     };
 }
 
@@ -81,8 +108,8 @@ mod legacy_nano512_compatibility;
 pub use cognitive_channel::{
     CognitiveChannelExtensionV1, CognitiveChannelPlanV1, COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION,
     COGNITIVE_CHANNEL_FAMILY_COUNT, COGNITIVE_CHANNEL_LANE_COUNT, COGNITIVE_CHANNEL_LANE_END,
-    COGNITIVE_CHANNEL_LANE_START, COGNITIVE_CHANNEL_REPLAY_CAPTURE_LIMIT, COGNITIVE_CHANNEL_TOTAL_SYNAPSES,
-    COGNITIVE_CONTEXT_DECODER_HEAD_RAW, COGNITIVE_DECODER_ROLE_RAW,
+    COGNITIVE_CHANNEL_LANE_START, COGNITIVE_CHANNEL_TOTAL_SYNAPSES, COGNITIVE_CONTEXT_DECODER_HEAD_RAW,
+    COGNITIVE_DECODER_ROLE_RAW,
 };
 pub use factorized_selection::{
     arbitrate_gpu_selected_command_into_factorized_bundle, channel_command_for_action,
@@ -146,14 +173,14 @@ pub use biochemical_graph::{
     MAX_NEURAL_RECEPTOR_ACTIVATIONS,
 };
 pub use biochemistry::{
-    AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BiochemistryStepTrace, BodyEventDelta, BodyState,
-    ChemicalOverrides, DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
-    ReproductionReadiness, ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
+    AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState, ChemicalOverrides,
+    DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy, ReproductionReadiness,
+    ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
 };
 pub use blake3_digest::Blake3Digest;
 pub use brain_class::{BrainClassSpec, BrainComputeBudget, BrainScaleTier};
 pub use canonical_digest::CanonicalDigestBuilder;
-pub use checkpoint::{BrainCheckpointMode, BRAIN_CHECKPOINT_MODE_SCHEMA_VERSION};
+pub use checkpoint::BrainCheckpointMode;
 pub use chemistry::{
     BiologicalValueProfile, ChemistryModulation, DriveDelta, DriveSnapshot, EndocrineDelta, EndocrineProfile,
     EndocrineSnapshot, HomeostaticDelta, HomeostaticParameters, HomeostaticSnapshot, RecoveryAssessment,
@@ -168,10 +195,7 @@ pub use cognitive_context::{
 pub use cognitive_work::{
     CognitiveWorkReceipt, COGNITIVE_WORK_POLICY_VERSION, COGNITIVE_WORK_SCHEMA_VERSION, MAX_COGNITIVE_WORK_COUNTER,
 };
-pub use creature_english_table::{
-    compute_semantic_role_summary_32, CREATURE_ENGLISH_ROLE_MASKS, CREATURE_ENGLISH_SEMANTIC_FEATURES,
-    CREATURE_ENGLISH_VOCABULARY_V2,
-};
+pub use creature_english_table::{CREATURE_ENGLISH_ROLE_MASKS, CREATURE_ENGLISH_VOCABULARY_V2};
 pub use dendritic::{
     apply_dendritic_conjunctions, apply_dendritic_conjunctions_with_policy, DendriticBranch, DendriticBranchSet,
     DendriticInputRef, DendriticWorkReceipt, VNextNeuralConfig, MAX_DENDRITIC_BRANCHES,
@@ -183,11 +207,8 @@ pub use embodiment::{
     EffectorCapability, EffectorPortDescriptor, EmbodimentState, SensorCapability, SensorPortDescriptor,
     EMBODIMENT_STATE_SCHEMA_VERSION, MAX_BODY_SCHEMA_VALUES, MAX_EMBODIMENT_PORTS,
 };
-pub use error::ScaffoldContractError;
-pub use evaluation::{
-    EnvironmentalRegime, MetricReading, PassiveLifeEvent, PassiveLifeStatistics, PassiveMetricKind,
-    PASSIVE_LIFE_STATISTICS_SCHEMA_VERSION,
-};
+pub use error::ContractError;
+pub use evaluation::{EnvironmentalRegime, PassiveLifeEvent, PassiveLifeStatistics};
 pub use evolutionary_genetics::{
     AlleleDominance, AlleleSide, BiochemicalGraphChromosome, BodyChromosome, BodyFrame, BodyPhenotype, BrainChromosome,
     BrainConstructionChromosome, ChemistryChromosome, ChemistryPhenotype, ChromosomeKind,
@@ -213,14 +234,14 @@ pub use foundation::{
 };
 pub use genome::{
     AlphaMask, AlphaStoragePolicy, BrainGenome, CriticalPeriod, CrossoverPolicy, DecoderLifetimeRatePolicyV1,
-    DevelopmentStage, DevelopmentState, DevelopmentalMilestone, DevelopmentalSchedule, DriveThresholdKind,
-    EffectiveWeightSample, EndocrineConstantKind, GenomeSeedSet, HOperational, HShadow, InheritancePolicy,
-    InnatePriorityGenes, LifetimeConsolidationDelta, LobeAlphaOverride, LobeRatioOverride, LobeRatioPlan,
-    LobeRatioRegistryRef, MacroConnectomeMask, MotorAffordanceGene, MotorAffordanceKind, MutationRates,
-    NeuralAllocationV1, PlasticityGenomeParameters, PlasticityMask, ProjectionAlphaOverride, ProjectionKey,
-    ProjectionPlasticityMask, SensorChannelGene, SensorChannelKind, SensorLayoutGene, SparseDensityPrior,
-    SynapseAddress, SynapseAlphaOverride, TileAddress, TileAlphaOverride, WEffective, WGeneticFixed,
-    WLifetimeConsolidated, WeightLayerDescriptor, WeightLayerKind, WeightSplitContract, WeightStorageSemantics,
+    DevelopmentStage, DevelopmentState, DevelopmentalMilestone, DevelopmentalSchedule, EffectiveWeightSample,
+    GenomeSeedSet, HOperational, HShadow, InheritancePolicy, InnatePriorityGenes, LifetimeConsolidationDelta,
+    LobeAlphaOverride, LobeRatioOverride, LobeRatioPlan, LobeRatioRegistryRef, MacroConnectomeMask,
+    MotorAffordanceGene, MotorAffordanceKind, MutationRates, NeuralAllocationV1, PlasticityGenomeParameters,
+    PlasticityMask, ProjectionAlphaOverride, ProjectionKey, ProjectionPlasticityMask, SensorChannelGene,
+    SensorChannelKind, SensorLayoutGene, SparseDensityPrior, SynapseAddress, SynapseAlphaOverride, TileAddress,
+    TileAlphaOverride, WGeneticFixed, WLifetimeConsolidated, WeightLayerDescriptor, WeightLayerKind,
+    WeightSplitContract, WeightStorageSemantics,
 };
 pub use grounding::{
     GroundedObjectSlotV1, SensorProfileId, SensorProfileIdentity, SensorProfileProvenance,
@@ -240,9 +261,8 @@ pub use language::{
     UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
 };
 pub use learning::{
-    validate_outcome_credit_schema, FastWeightSemantics, LearningCommitToken, LearningSequenceGuard,
-    NeuromodulatorSample, NeuromodulatoryFrame, OutcomeCreditPacket, OutcomeCreditReplayKey, PlasticityReceptorProfile,
-    NEUROMODULATORY_LANE_COUNT,
+    validate_outcome_credit_schema, LearningCommitToken, LearningSequenceGuard, NeuromodulatoryFrame,
+    OutcomeCreditPacket, OutcomeCreditReplayKey, PlasticityReceptorProfile, NEUROMODULATORY_LANE_COUNT,
 };
 pub use legacy_nano512_compatibility::{
     FoundationAbiSelection, LegacyFoundationAbiId, LegacyNano512CompatibilityAbiDescriptor,
@@ -250,24 +270,23 @@ pub use legacy_nano512_compatibility::{
     ProductionRuntimeAbiId, ProductionRuntimePath, LEGACY_NANO512_V1_COORDINATE_SEED,
 };
 pub use lobe::{
-    ActivationPolicy, LobeEssentiality, LobeKind, LobeLayout, LobeRegion, LobeThrottlePriority,
-    PlasticityPolicy, UpdateCadence,
+    ActivationPolicy, LobeEssentiality, LobeKind, LobeLayout, LobeRegion, LobeThrottlePriority, PlasticityPolicy,
+    UpdateCadence,
 };
-pub use math::{validate_finite, validate_finite_slice, Aabb, Pose, Quatf, Vec2f, Vec3f, Velocity};
+pub use math::{validate_finite, validate_finite_slice, Aabb, Pose, Quatf, Vec3f, Velocity};
 pub use memory::{
     CandidateMemoryRecallReceipt, FinalizedMemoryRecall, MemoryBank, MemoryBankConfig, MemoryBucketReceiptKey,
     MemoryCompactionCheckpoint, MemoryCompactionIdentity, MemoryCompactionPhase, MemoryCompactionReceipt,
-    MemoryConsolidationBatch, MemoryConsolidator, MemoryExpectancy, MemoryMatch, MemoryOutcomeSummary, MemoryQuery,
-    MemoryRecallChannel, MemoryRecallDegradation, MemoryRecallReceipt, MemoryRecord, MemorySidecarObservationUndo,
+    MemoryRecallChannel, MemoryRecallDegradation, MemoryRecallReceipt, MemorySidecarObservationUndo,
     MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt, PortableMemoryBankAssetV2, PortableMemoryRecordV2,
     PreparedMemoryCompaction, PreparedMemoryRecall, RuntimeCognitionCheckpoint, RuntimeMemoryRecallCache,
-    TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY, MEMORY_FAMILY_SEARCH_CAP, MEMORY_FEATURE_VECTOR_MAX_LEN,
-    MEMORY_MERGE_SIMILARITY, MEMORY_MIN_SIMILARITY, MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K,
-    MEMORY_TARGET_SEARCH_CAP, MEMORY_TOTAL_SEARCH_CAP, RUNTIME_MEMORY_SEARCH_CAP,
+    TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY, MEMORY_FAMILY_SEARCH_CAP, MEMORY_MERGE_SIMILARITY,
+    MEMORY_MIN_SIMILARITY, MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K, MEMORY_TARGET_SEARCH_CAP,
+    MEMORY_TOTAL_SEARCH_CAP, RUNTIME_MEMORY_SEARCH_CAP,
 };
 pub use memory_query::{
-    finalized_memory_attention_evidence, CandidateMemoryContextV1, CandidateMemoryQueryV2, EpisodicDecisionKeyV2,
-    EpisodicRetrievalContextV1, FinalizedMemoryAttentionEvidence, MemoryQueryEncoderV2, MemoryQueryVersion,
+    CandidateMemoryContextV1, CandidateMemoryQueryV2, EpisodicDecisionKeyV2, EpisodicRetrievalContextV1,
+    FinalizedMemoryAttentionEvidence, MemoryQueryEncoderV2, MemoryQueryVersion,
     EPISODIC_RETRIEVAL_CONTEXT_SCHEMA_VERSION, MEMORY_ACTION_FAMILY_RANGE, MEMORY_ACTION_KIND_RANGE, MEMORY_BODY_RANGE,
     MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE, MEMORY_CONTEXT_V1_MAX_SOURCES, MEMORY_DRIVE_RANGE, MEMORY_HORMONE_RANGE,
     MEMORY_LATENT_V1_COUNT, MEMORY_PROFILE_RANGE, MEMORY_QUERY_V2_FEATURE_COUNT, MEMORY_RESERVED_RANGE,
@@ -290,31 +309,28 @@ pub use perception::{
     PolicyBackend, SensorProfile, CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
 };
 pub use phenotype::{
-    validate_n2048_weight_edits, weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto, LobeKindDto,
-    ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, SynapseWeightEdit, WeightEditGuardrails,
-    WeightEditScope, WeightEditValidationError,
-};
-pub use phenotype::{
     validate_weight_only_policy_successor, AuxiliaryDecoderPlan, BrainCapacityClass, BrainExecutionBudget,
     BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan, CompiledBudgets, CompiledProjection,
     CompiledSynapse, CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate, FoundationWeightApplication,
     GeneticWeightSignPolicy, GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, N2048LivePolicyProvenanceV1,
-    N2048LivePolicyTransition, N512FounderFoundationProjection, N512FounderProjectionReceipt,
-    N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap, PersistentDecoderAddress, PersistentDecoderAddressEntry,
+    N2048LivePolicyTransition, N512FounderFoundationProjection, N512FounderProjectionReceipt, N512FrozenAbiRecipe,
+    NeuronDynamics, PersistentAddressMap, PersistentDecoderAddress, PersistentDecoderAddressEntry,
     PersistentNeuronAddress, PersistentNeuronAddressEntry, PersistentProjectionAddress,
     PersistentProjectionAddressEntry, PersistentProjectionRole, PersistentSynapseAddress,
-    PersistentSynapseAddressEntry, PhenotypeCompiler, PhenotypeCompilerInputs,
-    PhenotypeHash, PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt,
-    SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
-    MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
+    PersistentSynapseAddressEntry, PhenotypeCompiler, PhenotypeCompilerInputs, PhenotypeHash, PlasticityReceptorPlan,
+    ReplayCapturePlan, RouteBudgetReceipt, SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup,
+    SleepConsolidationPlan, MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
+};
+pub use phenotype::{
+    weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto, LobeKindDto, ProjectionTypeDto, SignPolicyDto,
+    SynapseAddressInfo, SynapseKindDto,
 };
 pub use predictive::{
     GroundedSuccessorPredictor, JointMotorCondition, MotorChannelFactor, PredictionCategoryCoverage,
-    PredictionTargetFamily, PredictionTargetReceipt, PreparedSuccessorSource, SemanticStateVector,
-    GROUNDED_PREDICTOR_ABI_VERSION, JOINT_MOTOR_CONDITION_ABI_V1, JOINT_MOTOR_CONDITION_ABI_V2,
-    JOINT_MOTOR_CONDITION_SCHEMA_VERSION, MAX_PREDICTOR_CATEGORIES, MAX_SEMANTIC_STATE_VALUES, MAX_SUCCESSOR_FEATURES,
-    PREDICTION_TARGET_SCHEMA_VERSION, SEMANTIC_STATE_VECTOR_ABI_V1, SEMANTIC_STATE_VECTOR_SCHEMA_VERSION,
-    SUCCESSOR_FEATURE_ABI_V1,
+    PredictionTargetReceipt, PreparedSuccessorSource, SemanticStateVector, GROUNDED_PREDICTOR_ABI_VERSION,
+    JOINT_MOTOR_CONDITION_ABI_V2, JOINT_MOTOR_CONDITION_SCHEMA_VERSION, MAX_PREDICTOR_CATEGORIES,
+    MAX_SEMANTIC_STATE_VALUES, MAX_SUCCESSOR_FEATURES, PREDICTION_TARGET_SCHEMA_VERSION, SEMANTIC_STATE_VECTOR_ABI_V1,
+    SEMANTIC_STATE_VECTOR_SCHEMA_VERSION,
 };
 pub use reference_brain::{
     BrainTickStatus, ReferenceActionExecution, ReferenceActionFailure, ReferenceOutcomeObservation,
@@ -331,11 +347,11 @@ pub use sensory_abi::{
 };
 pub use sleep::{
     compute_gpu_sleep_commit_digest, compute_gpu_sleep_input_weight_digest, compute_gpu_sleep_mutable_state_digest,
-    compute_gpu_sleep_output_weight_digest, decode_replay_eligibility_q15, encode_replay_eligibility_q15,
-    BoundedReplayBatch, ConceptConsolidationReport, ConsolidationDriverEvent, ConsolidationIntent, ConsolidationJobId,
+    compute_gpu_sleep_output_weight_digest, encode_replay_eligibility_q15, BoundedReplayBatch,
+    ConceptConsolidationReport, ConsolidationDriverEvent, ConsolidationIntent, ConsolidationJobId,
     ConsolidationStagedOutput, ConsolidationState, GpuConsolidationRequest, HTraceDrainReport, MemoryCompressionReport,
     ReplayEligibilitySample, ReplaySynapseSpan, SleepConsolidationConfig, SleepConsolidationReport, SleepConsolidator,
-    SleepController, SleepPhase, SleepReplayEvent, SleepReplayJournal, SleepState, SleepTransition, SleepTrigger,
+    SleepController, SleepPhase, SleepReplayEvent, SleepState, SleepTransition, SleepTrigger,
     StructuralEditApplicationStatus, StructuralEditBatch, StructuralEditCandidate, StructuralEditKind,
     StructuralEditReason, TraitPromotionReport, BOUNDED_REPLAY_BATCH_SCHEMA_VERSION,
     GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION, SLEEP_CONSOLIDATION_SCHEMA_VERSION,
@@ -356,11 +372,9 @@ pub use topology::{
 };
 pub use traits::SEMANTIC_PRIOR_MAX_GAIN;
 
-pub use language::{basic_vocabulary_bindings, BASIC_VOCABULARY_V1, FOUNDATION_LESSON_VOCABULARY};
-pub use units::{
-    Confidence, DurationTicks, FixedPointScale, Intensity, NormalizedScalar, Seconds, SignedValence, Tick,
-};
-pub use validation::{ensure_current_version, Validate};
+pub use language::{basic_vocabulary_bindings, BASIC_VOCABULARY_V1};
+pub use units::{Confidence, DurationTicks, Intensity, NormalizedScalar, Seconds, SignedValence, Tick};
+pub use validation::{ensure_current_version, reject_if, Validate};
 pub use version::{require_current_version, require_version, ContractVersion, SchemaKind, SchemaVersions};
 
 pub use memory::{ExecutedActionMemoryV1, ExecutedActionRecallV1};
@@ -368,3 +382,5 @@ pub use memory::{ExecutedActionMemoryV1, ExecutedActionRecallV1};
 pub use memory::ExecutionEvidenceInspectionV1;
 
 pub use perception::{GripProprioceptionV1, OrientationRepertoireProvenance};
+
+pub type ContractResult<T> = Result<T, ContractError>;

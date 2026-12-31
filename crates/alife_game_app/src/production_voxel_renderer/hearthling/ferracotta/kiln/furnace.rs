@@ -75,7 +75,7 @@ pub(super) struct FiredBall {
 }
 
 impl FiredBall {
-    fn needs_hatch_step(self, world: &HeadlessWorld, schedule: &ProductionGpuBrainTickScheduleResource) -> bool {
+    fn needs_hatch_step(self, world: &HeadlessWorld, schedule: &BrainTickSchedule) -> bool {
         schedule.is_paused()
             && world.tick() == self.at
             && world
@@ -291,9 +291,9 @@ fn needs_birth_publication_step(world: &HeadlessWorld, frame: &LiveBrainPresenta
 pub(super) fn publish_birth(
     mut commands: Commands,
     mut kiln: ResMut<Kiln>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    frame: Option<Res<PresentationFrames>>,
 ) {
     let (Some(fired), Some(r)) = (kiln.fired, runtime) else { return };
     let fired_at = fired.at;
@@ -340,11 +340,11 @@ pub(super) fn operate(
     keys: Res<ButtonInput<KeyCode>>,
     controls: Query<(Entity, &Control, Ref<UiPointer>)>,
     mut requests: MessageReader<ActionRequest>,
-    selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    selection: Option<Res<VoxelSelection>>,
     mut hand: Option<ResMut<god_hand::HandInteraction>>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
-    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
-    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    mut frame: Option<ResMut<PresentationFrames>>,
     library: Res<Wardrobe>,
 ) {
     let Some(screen) = kiln.screen.as_mut() else {
@@ -547,6 +547,7 @@ fn setup(world: &mut World) -> View {
     let camera = world
         .spawn((
             Camera3d::default(),
+            bevy::render::view::NoIndirectDrawing,
             Camera { order: -4, clear_color: ClearColorConfig::Custom(bg), ..default() },
             RenderTarget::Image(image.clone().into()),
             Transform::from_xyz(0., 1.07, 2.78).looking_at(Vec3::new(0., 0.615, 0.), Vec3::Y),
@@ -847,4 +848,3 @@ fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
         color.set_if_neq(TextColor(ink));
     }
 }
-

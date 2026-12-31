@@ -4,41 +4,38 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    ActivationFunction, ActiveTilePolicy, BiologicalPriority, CandidateActionFamily, LobeKind, ProjectionType,
-    ScaffoldContractError, UpdateCadence,
+    ActivationFunction, ActiveTilePolicy, BiologicalPriority, CandidateActionFamily, ContractError, LobeKind,
+    ProjectionType, UpdateCadence,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct NeuronDynamics {
-    bias: f32,
-    leak: f32,
-    activation: ActivationFunction,
-    activity_ema_decay: f32,
-    metabolic_decay: f32,
-    homeostatic_gain: f32,
-}
-
-impl NeuronDynamics {
-    copy_getters! {
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct NeuronDynamics {
         bias: f32,
         leak: f32,
         activation: ActivationFunction,
         activity_ema_decay: f32,
         metabolic_decay: f32,
         homeostatic_gain: f32,
+    } => validate
+}
+
+impl NeuronDynamics {
+    copy_getters! {
+        bias: f32, leak: f32, activation: ActivationFunction,
+        activity_ema_decay: f32, metabolic_decay: f32, homeostatic_gain: f32,
     }
-    pub(super) fn validate(&self) -> Result<(), ScaffoldContractError> {
-        if ![self.bias, self.leak, self.activity_ema_decay, self.metabolic_decay, self.homeostatic_gain]
-            .into_iter()
-            .all(f32::is_finite)
-            || !(0.0..=1.0).contains(&self.leak)
-            || !(0.0..=1.0).contains(&self.activity_ema_decay)
-            || !(0.0..=1.0).contains(&self.metabolic_decay)
-            || !(0.0..=2.0).contains(&self.homeostatic_gain)
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub(super) fn validate(&self) -> crate::ContractResult<()> {
+        crate::reject_if(
+            ![self.bias, self.leak, self.activity_ema_decay, self.metabolic_decay, self.homeostatic_gain]
+                .into_iter()
+                .all(f32::is_finite)
+                || !(0.0..=1.0).contains(&self.leak)
+                || !(0.0..=1.0).contains(&self.activity_ema_decay)
+                || !(0.0..=1.0).contains(&self.metabolic_decay)
+                || !(0.0..=2.0).contains(&self.homeostatic_gain),
+            ContractError::PhenotypeCompile,
+        )
     }
     pub(super) const fn new(
         bias: f32,
@@ -49,34 +46,6 @@ impl NeuronDynamics {
         homeostatic_gain: f32,
     ) -> Self {
         Self { bias, leak, activation, activity_ema_decay, metabolic_decay, homeostatic_gain }
-    }
-}
-
-impl<'de> Deserialize<'de> for NeuronDynamics {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            bias: f32,
-            leak: f32,
-            activation: ActivationFunction,
-            activity_ema_decay: f32,
-            metabolic_decay: f32,
-            homeostatic_gain: f32,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let value = Self::new(
-            wire.bias,
-            wire.leak,
-            wire.activation,
-            wire.activity_ema_decay,
-            wire.metabolic_decay,
-            wire.homeostatic_gain,
-        );
-        value.validate().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 
@@ -93,18 +62,18 @@ impl DecoderHeadKind {
     pub const fn raw(self) -> u32 {
         self as u32
     }
-    pub fn try_from_raw(raw: u32) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_raw(raw: u32) -> crate::ContractResult<Self> {
         match raw {
             1 => Ok(Self::ActionCandidate),
             2 => Ok(Self::MemoryContext),
             3 => Ok(Self::SpeechPayload),
             4 => Ok(Self::CognitiveContext),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
+            _ => Err(ContractError::PhenotypeCompile),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DecoderSynapseCoordinate {
     head: DecoderHeadKind,
     family: CandidateActionFamily,
@@ -113,12 +82,7 @@ pub struct DecoderSynapseCoordinate {
 }
 
 impl DecoderSynapseCoordinate {
-    copy_getters! {
-        head: DecoderHeadKind,
-        family: CandidateActionFamily,
-        input_lane: u16,
-        motor_index: u16,
-    }
+    copy_getters! { head: DecoderHeadKind, family: CandidateActionFamily, input_lane: u16, motor_index: u16 }
     pub(super) const fn new(
         head: DecoderHeadKind,
         family: CandidateActionFamily,
@@ -129,7 +93,7 @@ impl DecoderSynapseCoordinate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompiledSynapseKind {
     Recurrent,
     Decoder(DecoderSynapseCoordinate),
@@ -144,27 +108,11 @@ impl CompiledSynapseKind {
             Self::Decoder(_) => Self::DECODER_RAW,
         }
     }
-    pub fn validate_kind_raw(raw: u32) -> Result<(), ScaffoldContractError> {
-        match raw {
-            Self::RECURRENT_RAW | Self::DECODER_RAW => Ok(()),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct CompiledSynapse {
-    source: u32,
-    target: u32,
-    genetic_weight: f32,
-    alpha: f32,
-    route_index: u16,
-    receptor_index: u16,
-    kind: CompiledSynapseKind,
-}
-
-impl CompiledSynapse {
-    copy_getters! {
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct CompiledSynapse {
         source: u32,
         target: u32,
         genetic_weight: f32,
@@ -172,6 +120,13 @@ impl CompiledSynapse {
         route_index: u16,
         receptor_index: u16,
         kind: CompiledSynapseKind,
+    } => validate_local
+}
+
+impl CompiledSynapse {
+    copy_getters! {
+        source: u32, target: u32, genetic_weight: f32, alpha: f32,
+        route_index: u16, receptor_index: u16, kind: CompiledSynapseKind,
     }
     pub(super) const fn new(
         source: u32,
@@ -189,75 +144,17 @@ impl CompiledSynapse {
     pub(super) fn set_genetic_weight(&mut self, genetic_weight: f32) {
         self.genetic_weight = genetic_weight;
     }
-    pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
-        if !self.genetic_weight.is_finite() || !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub(super) fn validate_local(&self) -> crate::ContractResult<()> {
+        crate::reject_if(
+            !self.genetic_weight.is_finite() || !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha),
+            ContractError::PhenotypeCompile,
+        )
     }
 }
 
-impl<'de> Deserialize<'de> for CompiledSynapse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct CoordinateWire {
-            head: DecoderHeadKind,
-            family: CandidateActionFamily,
-            input_lane: u16,
-            motor_index: u16,
-        }
-        #[derive(Deserialize)]
-        enum KindWire {
-            Recurrent,
-            Decoder(CoordinateWire),
-        }
-        #[derive(Deserialize)]
-        struct Wire {
-            source: u32,
-            target: u32,
-            genetic_weight: f32,
-            alpha: f32,
-            route_index: u16,
-            receptor_index: u16,
-            kind: KindWire,
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let kind = match w.kind {
-            KindWire::Recurrent => CompiledSynapseKind::Recurrent,
-            KindWire::Decoder(c) => CompiledSynapseKind::Decoder(DecoderSynapseCoordinate::new(
-                c.head,
-                c.family,
-                c.input_lane,
-                c.motor_index,
-            )),
-        };
-        let mut value = Self::new(w.source, w.target, w.genetic_weight, w.alpha, w.route_index, kind);
-        value.set_receptor_index(w.receptor_index);
-        value.validate_local().map_err(D::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CompiledProjection {
-    route_index: u16,
-    source_lobe: LobeKind,
-    target_lobe: LobeKind,
-    projection_type: ProjectionType,
-    active_tile_policy: ActiveTilePolicy,
-    update_cadence: UpdateCadence,
-    priority: BiologicalPriority,
-    delay_microsteps: u8,
-    synapse_start: u32,
-    synapse_len: u32,
-    active_tile_count: u32,
-}
-
-impl CompiledProjection {
-    copy_getters! {
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct CompiledProjection {
         route_index: u16,
         source_lobe: LobeKind,
         target_lobe: LobeKind,
@@ -266,12 +163,20 @@ impl CompiledProjection {
         update_cadence: UpdateCadence,
         priority: BiologicalPriority,
         delay_microsteps: u8,
+        synapse_start: u32,
+        synapse_len: u32,
+        active_tile_count: u32,
+    } => validate_local
+}
+
+impl CompiledProjection {
+    copy_getters! {
+        route_index: u16, source_lobe: LobeKind, target_lobe: LobeKind, projection_type: ProjectionType,
+        active_tile_policy: ActiveTilePolicy, update_cadence: UpdateCadence, priority: BiologicalPriority,
+        delay_microsteps: u8, active_tile_count: u32,
     }
     pub const fn synapse_range(&self) -> (u32, u32) {
         (self.synapse_start, self.synapse_len)
-    }
-    pub const fn active_tile_count(&self) -> u32 {
-        self.active_tile_count
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) const fn new(
@@ -301,48 +206,10 @@ impl CompiledProjection {
             active_tile_count,
         }
     }
-    pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
-        if self.delay_microsteps != 0 || self.synapse_start.checked_add(self.synapse_len).is_none() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
-    }
-}
-
-impl<'de> Deserialize<'de> for CompiledProjection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            route_index: u16,
-            source_lobe: LobeKind,
-            target_lobe: LobeKind,
-            projection_type: ProjectionType,
-            active_tile_policy: ActiveTilePolicy,
-            update_cadence: UpdateCadence,
-            priority: BiologicalPriority,
-            delay_microsteps: u8,
-            synapse_start: u32,
-            synapse_len: u32,
-            active_tile_count: u32,
-        }
-        let w = Wire::deserialize(deserializer)?;
-        let value = Self::new(
-            w.route_index,
-            w.source_lobe,
-            w.target_lobe,
-            w.projection_type,
-            w.active_tile_policy,
-            w.update_cadence,
-            w.priority,
-            w.delay_microsteps,
-            w.synapse_start,
-            w.synapse_len,
-            w.active_tile_count,
-        );
-        value.validate_local().map_err(D::Error::custom)?;
-        Ok(value)
+    pub(super) fn validate_local(&self) -> crate::ContractResult<()> {
+        crate::reject_if(
+            self.delay_microsteps != 0 || self.synapse_start.checked_add(self.synapse_len).is_none(),
+            ContractError::PhenotypeCompile,
+        )
     }
 }

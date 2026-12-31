@@ -96,4 +96,3 @@ pub(super) fn steer(mut lens: Transform, body: Vec3, shown: f32, turn: &mut f32,
     lens.rotation = orbit * lens.rotation;
     lens
 }
-

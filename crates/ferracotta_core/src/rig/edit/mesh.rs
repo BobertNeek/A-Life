@@ -93,8 +93,30 @@ pub(super) fn auto_weight(src: &SourceMesh, r: &mut Rig, parent: u16, id: u16, r
     }
 }
 
-/// Blend the skin across edges. A brush can sample its immediate neighbours
-/// outside the stroke, but never writes to them or jumps a gap between pieces.
+pub(super) fn adjacency(count: usize, faces: &[[u32; 3]]) -> Result<Vec<Vec<usize>>, String> {
+    let mut links = vec![Vec::new(); count];
+    for &[a, b, c] in faces {
+        if a.max(b).max(c) as usize >= count {
+            return Err("Surface has an invalid triangle".into());
+        }
+        for (j, k) in [(a, b), (b, c), (c, a)] {
+            if j != k {
+                links[j as usize].push(k as usize);
+                links[k as usize].push(j as usize);
+            }
+        }
+    }
+    Ok(links)
+}
+
+fn face_at(s: &SourceMesh, face: usize) -> Result<[u32; 3], String> {
+    s.triangles
+        .get(face)
+        .copied()
+        .ok_or_else(|| format!("Unknown face {face}. Expected a zero-based index below {}", s.triangles.len()))
+}
+
+/// Blend the skin across edges within the brush or connected piece.
 pub(super) fn soften(
     s: &SourceMesh,
     rig: &mut Rig,
@@ -109,15 +131,7 @@ pub(super) fn soften(
         Some(radius) => selection(s, vertex, radius)?,
         None => shell(s, vertex)?.into_iter().enumerate().filter_map(|(i, keep)| keep.then_some((i, 1.))).collect(),
     };
-    let mut links = vec![Vec::new(); s.vertices.len()];
-    for &[a, b, c] in &s.triangles {
-        for (j, k) in [(a, b), (b, c), (c, a)] {
-            if j != k {
-                links[j as usize].push(k as usize);
-                links[k as usize].push(j as usize);
-            }
-        }
-    }
+    let mut links = adjacency(s.vertices.len(), &s.triangles)?;
     let mut edges = Vec::new();
     let mut rows = Vec::with_capacity(picked.len());
     for (i, falloff) in picked {
@@ -195,10 +209,7 @@ pub(super) fn push(s: &mut SourceMesh, r: &mut Rig, p: V, w: Weights, rgb: [u8; 
 }
 
 pub(super) fn split(s: &mut SourceMesh, r: &mut Rig, face: usize) -> Result<(), String> {
-    let tri = *s
-        .triangles
-        .get(face)
-        .ok_or_else(|| format!("Unknown face {face}. Expected a zero-based index below {}", s.triangles.len()))?;
+    let tri = face_at(s, face)?;
     let [a, b, c] = tri;
     let p = scale(tri.iter().fold([0.; 3], |p, &i| add(p, s.vertices[i as usize])), 1. / 3.);
     let rgb = std::array::from_fn(|k| (tri.iter().map(|&i| u32::from(s.colors[i as usize][k])).sum::<u32>() / 3) as u8);
@@ -218,10 +229,7 @@ pub(super) fn extrude(s: &mut SourceMesh, r: &mut Rig, face: usize, amount: f32)
     if !(0.0001..=2.).contains(&amount.abs()) {
         return Err("Use a nonzero extrusion up to 2 m".into());
     }
-    let tri = *s
-        .triangles
-        .get(face)
-        .ok_or_else(|| format!("Unknown face {face}. Expected a zero-based index below {}", s.triangles.len()))?;
+    let tri = face_at(s, face)?;
     let [a, b, c] = tri.map(|i| s.vertices[i as usize]);
     let n = normalize_or(cross(sub(b, a), sub(c, a)), [0.; 3]);
     if n == [0.; 3] {
@@ -229,14 +237,8 @@ pub(super) fn extrude(s: &mut SourceMesh, r: &mut Rig, face: usize, amount: f32)
     }
     let cap = tri.map(|index| {
         let i = index as usize;
-        push(
-            s,
-            r,
-            add(s.vertices[i], scale(n, amount)),
-            r.skin[i],
-            s.colors[i],
-            r.emission.get(i).copied().unwrap_or_default(),
-        )
+        let heat = r.emission.get(i).copied().unwrap_or_default();
+        push(s, r, add(s.vertices[i], scale(n, amount)), r.skin[i], s.colors[i], heat)
     });
     if !r.surfaces.is_empty() {
         let finishes = Arc::make_mut(&mut r.surfaces);
@@ -279,34 +281,19 @@ pub(super) fn primitive(
             }
         }
         Primitive::Ring => {
-            // A hollow band around Y. Rounded lips leave two continuous
-            // highlights even on a very short band or an elliptical cuff.
             const SIDES: u32 = 40;
-            let profile = [
-                (1., -0.30),
-                (1., 0.30),
-                (0.988, 0.34),
-                (0.96, 0.369),
-                (0.92, 0.38),
-                (0.88, 0.38),
-                (0.84, 0.369),
-                (0.812, 0.34),
-                (0.8, 0.30),
-                (0.8, -0.30),
-                (0.812, -0.34),
-                (0.84, -0.369),
-                (0.88, -0.38),
-                (0.92, -0.38),
-                (0.96, -0.369),
-                (0.988, -0.34),
-            ];
-            for (i, (radius, y)) in profile.into_iter().enumerate() {
+            const R: [f32; 8] = [1., 0.988, 0.96, 0.92, 0.88, 0.84, 0.812, 0.8];
+            const Y: [f32; 8] = [0.30, 0.34, 0.369, 0.38, 0.38, 0.369, 0.34, 0.30];
+            let mut profile = Vec::with_capacity(16);
+            profile.push((1., -0.30));
+            profile.extend(R.into_iter().zip(Y));
+            profile.extend(R[1..].iter().zip(&Y[1..]).rev().map(|(&r, &y)| (r, -y)));
+            for (i, &(radius, y)) in profile.iter().enumerate() {
                 let row = start + i as u32 * SIDES;
                 let next = start + (i as u32 + 1) % profile.len() as u32 * SIDES;
                 for j in 0..SIDES {
                     let (sin, cos) = (j as f32 * TAU / SIDES as f32).sin_cos();
-                    let p = add(center, scale([radius * cos, y, radius * sin], h));
-                    push(s, r, p, w, CLAY, 0.);
+                    push(s, r, add(center, scale([radius * cos, y, radius * sin], h)), w, CLAY, 0.);
                     let k = (j + 1) % SIDES;
                     s.triangles.extend([[row + j, next + j, next + k], [row + j, next + k, row + k]]);
                 }
@@ -398,17 +385,8 @@ pub fn piece_mask(s: &SourceMesh, seeds: &[usize]) -> Result<Vec<bool>, String> 
     if seeds.iter().any(|&id| id >= count) {
         return Err(format!("Shell vertex must be below {count}"));
     }
+    let neighbors = adjacency(count, &s.triangles)?;
     let mut keep = vec![false; count];
-    let mut neighbors = vec![Vec::new(); count];
-    for &[a, b, c] in &s.triangles {
-        if a.max(b).max(c) as usize >= count {
-            return Err("Surface has an invalid triangle".into());
-        }
-        for (j, k) in [(a, b), (b, c), (c, a)] {
-            neighbors[j as usize].push(k as usize);
-            neighbors[k as usize].push(j as usize);
-        }
-    }
     let mut stack = seeds.to_vec();
     while let Some(j) = stack.pop() {
         if !std::mem::replace(&mut keep[j], true) {

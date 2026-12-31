@@ -4,8 +4,8 @@
 use super::*;
 use crate::ik::solve_two_bone_ik;
 
-fn relative([x, y, z, w]: Q, rotation: Q) -> Q {
-    quat_normalize(quat_mul([-x, -y, -z, w], rotation))
+fn relative(a: Q, rotation: Q) -> Q {
+    quat_normalize(quat_mul(quat_conj(a), rotation))
 }
 
 impl Rig {

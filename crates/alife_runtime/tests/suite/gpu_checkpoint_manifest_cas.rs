@@ -1,51 +1,22 @@
 //! Durable GPU checkpoint publication and compare-and-swap tests.
 use std::fs;
 
-use alife_core::{
-    BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f,
-};
+use alife_core::{BrainScaleTier, OrganismId, Tick, Vec3f};
 use alife_runtime::{GpuDurableSaveManifest, GpuRuntimeError, GpuSaveManifestCasOutcome, GpuSleepTransactionJournalV2};
 use alife_world::{
     persistence::{AssetManifest, PortableAssetDigest, PortableSaveFile, RuntimeConfig},
     HeadlessScenarioBuilder, WorldOrganismRecord,
 };
 
-fn current_save(save_id: &str) -> PortableSaveFile {
-    let world = HeadlessScenarioBuilder::new(73_127)
-        .food("authority-fixture-food", alife_core::Vec3f::ZERO, 0.25)
-        .build()
-        .unwrap();
-    PortableSaveFile::from_headless_world(
-        save_id,
-        &world,
-        RuntimeConfig::deterministic_default(world.seed(), BrainScaleTier::Nano512),
-        AssetManifest::empty(),
-        Vec::new(),
-    )
-    .unwrap()
-}
-
 fn current_organism_save(save_id: &str) -> PortableSaveFile {
-    let organism_id = OrganismId(1);
     let mut world = HeadlessScenarioBuilder::new(73_127)
-        .agent("authority-fixture-agent", organism_id, Vec3f::ZERO)
+        .agent("authority-fixture-agent", OrganismId(1), Vec3f::ZERO)
         .food("authority-fixture-food", Vec3f::new(1.0, 0.0, 0.0), 0.25)
         .build()
         .unwrap();
-    let genome = CreatureGenome::early_mammal_founder(
-        73_128,
-        FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
-    let record = WorldOrganismRecord::newborn(
-        organism_id,
-        world.entity_id("authority-fixture-agent").unwrap(),
-        genome,
-        phenotype,
-        Tick::ZERO,
-    )
-    .unwrap();
+    let (genome, phenotype) = super::founder_genome_and_phenotype(73_128);
+    let entity = world.entity_id("authority-fixture-agent").unwrap();
+    let record = WorldOrganismRecord::newborn(OrganismId(1), entity, genome, phenotype, Tick::ZERO).unwrap();
     world.register_organism_record(record).unwrap();
     PortableSaveFile::from_headless_world(
         save_id,
@@ -69,9 +40,8 @@ fn save_manifest_compare_and_swap_is_atomic_idempotent_and_conflict_typed() {
     replacement.save_id = "gpu-cas-replacement".to_string();
 
     let (first, committed) = durable.compare_and_swap_loaded(&loaded.digest, &replacement).unwrap();
-    let replacement_digest = match first {
-        GpuSaveManifestCasOutcome::Replaced { replacement_digest } => replacement_digest,
-        other => panic!("first CAS must replace, got {other:?}"),
+    let GpuSaveManifestCasOutcome::Replaced { replacement_digest } = first else {
+        panic!("first CAS must replace, got {first:?}");
     };
     let published = durable.load().unwrap();
     assert_eq!(published, committed);
@@ -82,7 +52,7 @@ fn save_manifest_compare_and_swap_is_atomic_idempotent_and_conflict_typed() {
     assert_eq!(existing, published);
     assert_eq!(retry, GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest });
 
-    let mut conflicting = replacement.clone();
+    let mut conflicting = replacement;
     conflicting.save_id = "gpu-cas-conflict".to_string();
     assert!(matches!(
         durable.compare_and_swap(&loaded.digest, &conflicting),
@@ -97,7 +67,8 @@ fn journal_generations_advance_while_exact_save_stays_stable_and_tampering_fails
     let save = current_organism_save("journal-generation-anchor");
     let expected_anchor = PortableAssetDigest::for_bytes(&serde_json::to_vec_pretty(&save).unwrap());
     let first = GpuDurableSaveManifest::publish_snapshot(&save_path, root.path(), &save).unwrap();
-    let durable = GpuDurableSaveManifest::open(&save_path, root.path()).unwrap();
+    let open = || GpuDurableSaveManifest::open(&save_path, root.path());
+    let durable = open().unwrap();
     let anchor = first.exact_save_anchor_digest().unwrap().0;
     assert_eq!(anchor, expected_anchor.0);
     let save_bytes_before = fs::read(&save_path).unwrap();
@@ -105,8 +76,7 @@ fn journal_generations_advance_while_exact_save_stays_stable_and_tampering_fails
     let journal_one = GpuSleepTransactionJournalV2::empty(&first).unwrap();
     durable.publish_sleep_transaction_journal(&first, &journal_one).unwrap();
     let second = durable.load().unwrap();
-    assert_eq!(first.authority_generation(), Some(1));
-    assert_eq!(second.authority_generation(), Some(2));
+    assert_eq!((first.authority_generation(), second.authority_generation()), (Some(1), Some(2)));
     assert_eq!(second.save, first.save);
     assert_ne!(second.digest, first.digest);
     assert_eq!(fs::read(&save_path).unwrap(), save_bytes_before);
@@ -125,11 +95,10 @@ fn journal_generations_advance_while_exact_save_stays_stable_and_tampering_fails
     let journal_path = save_path.with_file_name(".current.json.sleep-journal-v2.json");
     let orig_journal = fs::read(&journal_path).unwrap();
     fs::write(&journal_path, b"tampered journal").unwrap();
-    assert!(GpuDurableSaveManifest::open(&save_path, root.path()).is_err());
+    assert!(open().is_err());
     fs::write(&journal_path, &orig_journal).unwrap();
-    assert!(GpuDurableSaveManifest::open(&save_path, root.path()).is_ok());
+    assert!(open().is_ok());
 
     fs::write(&save_path, b"tampered save").unwrap();
-    assert!(GpuDurableSaveManifest::open(&save_path, root.path()).is_err());
-    let _ = current_save("unused-helper-smoke");
+    assert!(open().is_err());
 }

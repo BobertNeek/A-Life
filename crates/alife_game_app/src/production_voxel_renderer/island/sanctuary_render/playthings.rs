@@ -212,4 +212,3 @@ fn sail(source: &Mesh) -> Option<Mesh> {
     mesh.generate_tangents().ok()?;
     Some(mesh)
 }
-

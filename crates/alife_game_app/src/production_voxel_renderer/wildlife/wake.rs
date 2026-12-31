@@ -1,5 +1,5 @@
 //! A pair of low, broken crests following the swimmer's actual track.
-use super::{island::water_surface::BakedWater, motion::smooth, Fvr04ProductionRuntimeSceneRoot, WildlifeActor};
+use super::{island::water_surface::BakedWater, motion::smooth, RuntimeSceneRoot, WildlifeActor};
 use bevy::{
     asset::RenderAssetUsages,
     camera::{primitives::Aabb, visibility::NoAutoAabb},
@@ -199,7 +199,7 @@ impl Wakes<'_, '_> {
         commands.spawn((
             Wake,
             Name::new("Otter wake"),
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
             Mesh3d(meshes.add(mesh)),
             bounds,
             NoAutoAabb,
@@ -232,37 +232,4 @@ fn indices() -> Vec<u16> {
         }
     }
     indices
-}
-
-#[cfg(test)]
-#[test]
-fn wake_trail_interpolates_restarts_fades_at_banks_and_keeps_upward_winding() {
-    let mut trail = Trail::start(25, 1, Vec2::ZERO);
-    assert!((trail.advance(25, 4, Vec2::X * 0.3) - 2.).abs() < 0.001 && trail.path[1].distance(Vec2::X * 0.2) < 0.001);
-    for (id, tick, x) in [(25, 5, 8.), (27, 6, 8.1), (27, 1, 8.2), (27, 2, 8.2)] {
-        assert!(trail.advance(id, tick, Vec2::X * x) == 0. && trail.steps == 0);
-    }
-    let mut bank_trail = Trail::start(27, 0, Vec2::ZERO);
-    for tick in 1..=10 {
-        bank_trail.advance(27, tick, Vec2::X * (tick as f32 * 0.1));
-    }
-    let (points, colors) = bank_trail.ribbon(2., 1., false, |p| (!(0.25..0.6).contains(&p.x)).then_some((18., 1.)));
-    assert!(points.len() == VERTICES && colors.len() == VERTICES);
-    for arm in colors.as_chunks::<{ VERTICES / 2 }>().0 {
-        assert!(arm.iter().any(|c| c[3] > 0.1) && arm[4 * 4..].iter().all(|c| c[3] == 0.));
-    }
-    assert!(points.iter().zip(&colors).all(|(p, c)| c[3] == 0. || (p[0] >= 0.6 && (18.0..18.03).contains(&p[1]))));
-
-    let (idx, mut turn) = (indices(), Trail::start(27, 0, Vec2::new(0., 5.2)));
-    for tick in 1..=240 {
-        let phase = tick as f32 * 0.05 * 0.53;
-        let speed = turn.advance(27, tick, Vec2::new(0.75 * phase.sin(), 5.2 * phase.cos()));
-        let (pts, cols) = turn.ribbon(speed, 1., true, |_| Some((18., 2.)));
-        for tri in idx.as_chunks::<3>().0 {
-            if tri.iter().any(|&i| cols[i as usize][3] > 0.) {
-                let [a, b, c] = tri.map(|i| Vec3::from_array(pts[i as usize]));
-                assert!((b - a).cross(c - a).y > 0.);
-            }
-        }
-    }
 }

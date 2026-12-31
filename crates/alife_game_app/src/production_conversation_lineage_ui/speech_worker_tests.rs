@@ -1,12 +1,8 @@
 //! CPU integration of the worker lifecycle, unaided translation, and world speech.
 use super::*;
 use alife_core::Validate;
-use alife_world::{HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord};
-use bevy::{
-    ecs::message::{MessageCursor, Messages},
-    input::keyboard::Key,
-    prelude::Entity,
-};
+use alife_world::HeadlessScenarioBuilder;
+use bevy::ecs::message::{MessageCursor, Messages};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
@@ -41,7 +37,7 @@ fn install_synthetic(
             // Exercise unwinding without timing the host panic hook and symbol loader.
             std::panic::resume_unwind(Box::new("synthetic translation panic"));
         }
-        translate_speech_unaided(request).map(|r| (r, None)).map_err(|e| format!("{e}"))
+        translate_speech_unaided(request).map_err(|e| format!("{e}"))
     }));
     (SyntheticCompletionGate(Some(release)), snapshot)
 }
@@ -88,18 +84,7 @@ fn wait_completion(worker: &mut ProductionSpeechTranslationWorker) -> SpeechTran
 }
 
 fn key(key_code: KeyCode, text: Option<&str>) -> KeyboardInput {
-    KeyboardInput {
-        key_code,
-        logical_key: if key_code == KeyCode::Enter {
-            Key::Enter
-        } else {
-            Key::Character(text.unwrap_or_default().into())
-        },
-        state: ButtonState::Pressed,
-        text: text.map(Into::into),
-        repeat: false,
-        window: Entity::PLACEHOLDER,
-    }
+    crate::tests::key_msg(key_code, ButtonState::Pressed, text, false)
 }
 
 fn submitted_text(text: &str) -> String {
@@ -137,15 +122,8 @@ fn assert_spatial_hearing(text: &str, addressed: Option<OrganismId>) {
         .agent("far", OrganismId(3), Vec3f::new(20.5, 0.5, 0.0))
         .build()
         .unwrap();
-    let sel = Fvr03ProductionVoxelSelectionResource {
-        hovered: None,
-        selected: Some(StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Tile,
-            stable_id: None,
-            chunk: VoxelChunkCoord::new(0, 0),
-            tile: Some(VoxelTileCoord::new(0, 0)),
-        }),
-    };
+    let sel =
+        VoxelSelection { hovered: None, selected: Some(crate::tests::obj_ref(StableVoxelRefKind::Tile, None, 0, 0)) };
     let source = player_speech_position(&sel, &world).unwrap();
     assert_eq!(source, Vec3f::new(0.5, 0.5, 0.0));
     let input = submitted_text(text);
@@ -161,9 +139,9 @@ fn assert_spatial_hearing(text: &str, addressed: Option<OrganismId>) {
     );
     gate.release();
     let completion = wait_completion(&mut worker);
-    let (receipt, warning) = completion.result.unwrap();
+    let receipt = completion.result.unwrap();
     assert_eq!(receipt.literal_text, translate_speech_unaided(&request).unwrap().literal_text);
-    assert!(!receipt.assisted && receipt.model_identity == "alife-bounded-unaided-v1" && warning.is_none());
+    assert!(!receipt.assisted && receipt.model_identity == "alife-bounded-unaided-v1");
     receipt.validate_contract().unwrap();
     let SpeechTranslationJobContext::Player { addressee, source_position, .. } = completion.context else {
         panic!("context changed")
@@ -251,7 +229,7 @@ fn a_delayed_gloss_cannot_borrow_another_speakers_word_or_reappear_after_reload(
     gate.release();
     let completion = wait_completion(&mut worker);
     let SpeechTranslationJobContext::Creature { request, .. } = completion.context else { unreachable!() };
-    let (receipt, _) = completion.result.unwrap();
+    let receipt = completion.result.unwrap();
     assert!(receipt.uncertain);
     assert!(!receipt.rendered_text.contains("glimmer"));
     validate_creature_receipt(&receipt, request.utterance_id, &utterance.tokens, &request.known_bindings).unwrap();
@@ -308,7 +286,7 @@ fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_e
     player_gate.release();
     let player_done = wait_completion(&mut worker);
     assert!(matches!(player_done.context, SpeechTranslationJobContext::Player { .. }));
-    let (player_receipt, _) = player_done.result.unwrap();
+    let player_receipt = player_done.result.unwrap();
     assert_eq!(
         player_receipt.literal_tokens,
         vec![

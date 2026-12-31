@@ -3,7 +3,7 @@ use super::*;
 use crate::production_voxel_renderer::{
     menu, parchment as paper,
     ui_kit::{self, set_display_if_changed, set_text_if_changed},
-    Fvr03ProductionVoxelCamera, ProductionCreatureAssemblyRoot,
+    CreatureAssemblyRoot, VoxelCamera,
 };
 use bevy::{camera::Camera, picking::Pickable, prelude::*, ui::FocusPolicy};
 use std::collections::BTreeSet;
@@ -84,12 +84,12 @@ fn sync_bubbles(
     mut any_visible: Local<bool>,
     ui_scale: Option<Res<bevy::ui::UiScale>>,
     time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
-    state: Res<ProductionConversationLineageUiState>,
+    state: Res<ConversationLineageUi>,
     menu_state: Option<Res<menu::MenuState>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     map: Option<Res<BevyEntityMap>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
-    roots: Query<(&ProductionCreatureAssemblyRoot, &GlobalTransform)>,
+    cameras: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
+    roots: Query<(&CreatureAssemblyRoot, &GlobalTransform)>,
     mut slots: Query<(&BubbleSlot, &mut Node, &mut Visibility)>,
     mut primaries: Query<(&BubblePrimary, &mut Text), (Without<BubbleSlot>, Without<BubbleGloss>)>,
     mut glosses: Query<
@@ -175,4 +175,3 @@ fn sync_bubbles(
         }
     }
 }
-

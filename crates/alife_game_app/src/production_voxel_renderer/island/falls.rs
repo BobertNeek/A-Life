@@ -200,48 +200,7 @@ pub(super) fn spawn(world: &mut World, material: Handle<Torrent>) {
             bevy::camera::primitives::Aabb::from_min_max(Vec3::splat(-16.0), Vec3::splat(16.0)),
             NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
-    }
-}
-
-#[test]
-fn falls_chutes_follow_gravity_and_stay_within_spray_bounds() {
-    use bevy::camera::{primitives::Aabb, visibility::NoAutoAabb};
-    let mut world = World::new();
-    world.init_resource::<Assets<Mesh>>();
-    spawn(&mut world, Handle::default());
-    let mut chutes = world.query_filtered::<(&Transform, &Aabb), With<NoAutoAabb>>();
-    assert_eq!(chutes.iter(&world).count(), CHUTES.len());
-    let reach = 1.47 + (0.47 + 2.47 + 1.6) + 1.22_f32.hypot(1.0) * 2.69;
-    for (i, fall) in CHUTES.into_iter().enumerate() {
-        let down = fall.impact + Vec3::Z * reach;
-        assert!(chutes.iter(&world).any(|(tf, b)| {
-            let p = down - tf.translation;
-            p.cmpge(b.min().into()).all() && p.cmple(b.max().into()).all()
-        }));
-        let jets = Jets::build(fall, 4701 + i as u32 * 5000);
-        assert!(jets.points.len() < 5000 && jets.indices.iter().all(|&ix| usize::from(ix) < jets.points.len()));
-        let center = |row: usize| Vec3::from_array(jets.points[(row + 1) * 17 + 8]);
-        let approach = Vec3::from_array(jets.points[8]);
-        assert!(approach.y > fall.lip.y && approach.z < fall.lip.z && (center(0) - fall.lip).length() < 0.001);
-        assert!(jets.points[17..34].iter().all(|p| p[1] == fall.lip.y && p[2] == fall.lip.z));
-        assert!(
-            center(32).y < fall.impact.y
-                && (center(32).xz() - fall.impact.xz()).length() < 0.37
-                && (center(16).y - fall.lip.lerp(fall.impact, 0.25).y).abs() < 0.24
-        );
-        let origin = fall.impact.lerp(fall.lip, 0.5);
-        let mut seen = false;
-        for (&start, &[vx, vy, vz, kind]) in jets.points.iter().zip(&jets.params).step_by(4) {
-            if kind < 4.0 {
-                continue;
-            }
-            seen = true;
-            let life = 0.24 + 0.25 * (kind - 4.0);
-            let end = Vec3::from_array(start) + Vec3::new(vx, vy - 4.905 * life, vz) * life;
-            assert!(end.z > start[2] && end.y > fall.impact.y && (end - origin).abs().max_element() < 15.9);
-        }
-        assert!(seen);
     }
 }

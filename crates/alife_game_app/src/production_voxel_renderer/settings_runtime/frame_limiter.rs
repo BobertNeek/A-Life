@@ -90,4 +90,3 @@ fn wait_on_timer(timer: &std::os::windows::io::OwnedHandle, deadline: Instant) -
             && WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0
     }
 }
-

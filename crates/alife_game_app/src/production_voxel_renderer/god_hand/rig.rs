@@ -234,10 +234,7 @@ impl HandPlayer {
         self.pivot
     }
 
-    pub(super) fn apply(
-        &self,
-        query: &mut Query<&mut Transform, (Without<GodHand>, Without<Fvr03ProductionVoxelCamera>)>,
-    ) {
+    pub(super) fn apply(&self, query: &mut Query<&mut Transform, (Without<GodHand>, Without<VoxelCamera>)>) {
         for digit in &self.digits {
             for (e, q) in digit.bones.into_iter().zip(digit.local) {
                 if let Ok(mut bone) = query.get_mut(e) {
@@ -247,4 +244,3 @@ impl HandPlayer {
         }
     }
 }
-

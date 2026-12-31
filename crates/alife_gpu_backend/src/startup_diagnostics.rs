@@ -1,16 +1,8 @@
 //! Best-effort structured device-failure context, outside saved state.
 //!
 //! Only enums, hardware IDs, known device roles and four validated limit names
-//! with decimal values reach the sink. Driver text, adapter names, paths,
-//! arbitrary labels and native-code substrings are never emitted.
-//!
-//! `prepare` runs before device acquisition, outside the device-loss callback.
-//! The callback and submit path only copy a fixed-size record through a one-slot
-//! `try_send` queue, without initialization, formatting or stderr access. Returned
-//! request errors are classified using a bounded temporary before submission. One
-//! detached worker may remain blocked on stderr until process exit. A full
-//! queue, missing/failed worker, crash or shutdown can lose diagnostics. There
-//! is no flush/join on the failure path and no hard real-time latency claim.
+//! with decimal values reach the sink. `prepare` runs before device acquisition,
+//! outside the device-loss callback; submission uses a one-slot `try_send` queue.
 
 use std::{
     error::Error,
@@ -22,7 +14,7 @@ use std::{
     },
 };
 
-use alife_core::ScaffoldContractError;
+use alife_core::ContractError;
 
 const MAX_PENDING_RECORDS: usize = 1;
 const MAX_MESSAGE_BYTES: usize = 256;
@@ -75,8 +67,6 @@ enum RequestDetail {
     Limit { name: &'static str, requested: u64, allowed: u64 },
 }
 
-// This bounded temporary is used only to classify a returned request error.
-// No part of it is retained in a record, including on truncation/format failure.
 #[derive(Default)]
 struct Message {
     text: String,
@@ -104,7 +94,7 @@ fn classify_request(error: &impl Error) -> RequestDetail {
     if write!(&mut message, "{error}").is_err() || message.incomplete {
         return RequestDetail::Other;
     }
-    // Classify only exact wgpu-core 30 messages. A HAL or driver cause may be unknown.
+    // Classify only exact wgpu-core 30 messages.
     match message.text.as_str() {
         "Not enough memory left." => RequestDetail::OutOfMemory,
         "Parent device is lost" => RequestDetail::DeviceLost,
@@ -123,15 +113,12 @@ fn parse_limit(text: &str) -> Option<RequestDetail> {
         _ => return None,
     };
     let (requested, allowed) = values.split_once(" is better than allowed ")?;
-    let decimal = |value: &str| -> Option<u64> {
-        if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) || (value.len() > 1 && value.starts_with('0'))
-        {
-            return None;
-        }
-        value.parse().ok()
+    let decimal = |v: &str| {
+        (!v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && (v.len() == 1 || !v.starts_with('0')))
+            .then(|| v.parse().ok())
+            .flatten()
     };
-    let requested = decimal(requested)?;
-    let allowed = decimal(allowed)?;
+    let (requested, allowed) = (decimal(requested)?, decimal(allowed)?);
     (requested > allowed).then_some(RequestDetail::Limit { name, requested, allowed })
 }
 
@@ -149,11 +136,9 @@ pub(crate) struct DiagnosticRecord {
 
 impl DiagnosticRecord {
     fn line(self) -> String {
-        let context = self.context;
-        let prefix = format!(
-            "gpu_device_failure backend={:?} vendor={:#06x} device={:#06x}",
-            context.backend, context.vendor, context.device
-        );
+        let c = self.context;
+        let prefix =
+            format!("gpu_device_failure backend={:?} vendor={:#06x} device={:#06x}", c.backend, c.vendor, c.device);
         match self.event {
             Event::Lost { reason } => format!("{prefix} stage=device_lost reason={reason:?}"),
             Event::Request { role, detail } => {
@@ -172,39 +157,22 @@ impl DiagnosticRecord {
     }
 }
 
-#[derive(Default)]
-struct DiagnosticSink {
-    sender: OnceLock<Option<SyncSender<DiagnosticRecord>>>,
+static SINK: OnceLock<Option<SyncSender<DiagnosticRecord>>> = OnceLock::new();
+
+fn prepare_with(start: impl FnOnce(Receiver<DiagnosticRecord>) -> io::Result<()>) {
+    SINK.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_RECORDS);
+        start(receiver).ok().map(|()| sender)
+    });
 }
-
-impl DiagnosticSink {
-    fn prepare_with(&self, start: impl FnOnce(Receiver<DiagnosticRecord>) -> io::Result<()>) {
-        // Initialization may wait for OS thread creation; callers must perform
-        // it before requesting a device, never from a device-loss callback.
-        self.sender.get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_RECORDS);
-            start(receiver).ok().map(|()| sender)
-        });
-    }
-
-    fn submit(&self, record: DiagnosticRecord) {
-        // get returns None during initialization. try_send drops on saturation
-        // or disconnection; there is no blocking send or initialization here.
-        if let Some(Some(sender)) = self.sender.get() {
-            let _ = sender.try_send(record);
-        }
-    }
-}
-
-static SINK: DiagnosticSink = DiagnosticSink { sender: OnceLock::new() };
 
 pub(crate) fn prepare() {
-    SINK.prepare_with(|receiver| {
+    prepare_with(|receiver| {
         std::thread::Builder::new()
             .name("alife-gpu-diagnostics".into())
             .spawn(move || {
                 for record in receiver {
-                    emit_to(std::io::stderr().lock(), &record.line());
+                    let _ = writeln!(std::io::stderr().lock(), "{}", record.line());
                 }
             })
             .map(drop)
@@ -212,11 +180,9 @@ pub(crate) fn prepare() {
 }
 
 pub(crate) fn emit(record: DiagnosticRecord) {
-    SINK.submit(record);
-}
-
-fn emit_to(mut writer: impl Write, line: &str) {
-    let _ = writeln!(writer, "{line}");
+    if let Some(Some(sender)) = SINK.get() {
+        let _ = sender.try_send(record);
+    }
 }
 
 pub(crate) fn request_device_result<T>(
@@ -224,13 +190,13 @@ pub(crate) fn request_device_result<T>(
     context: impl FnOnce() -> AdapterContext,
     label: &str,
     mut report: impl FnMut(DiagnosticRecord),
-) -> Result<T, ScaffoldContractError> {
+) -> alife_core::ContractResult<T> {
     result.map_err(|error| {
         report(DiagnosticRecord {
             context: context(),
             event: Event::Request { role: DeviceRole::from_label(label), detail: classify_request(&error) },
         });
-        ScaffoldContractError::NeuralBackendUnavailable
+        ContractError::NeuralBackendUnavailable
     })
 }
 

@@ -124,28 +124,18 @@ fn sculptiary_folder(base: &Path) -> PathBuf {
     base.with_file_name("Sculptiary")
 }
 fn list(base: &Path) -> Result<(Vec<Preview>, usize), String> {
-    // Legacy galleries stay in place. Studio only writes to Sculptiary.
-    let mut dirs = vec![sculptiary_folder(base), base.with_file_name("creature_gallery")];
-    if let Some(parent) = base.parent().filter(|p| p.ends_with("Ferracotta")) {
-        dirs.push(parent.with_file_name("Creature Forge").join("creature_gallery"));
-    }
     let mut files = Vec::new();
     let mut skipped = 0;
-    for (i, dir) in dirs.into_iter().enumerate() {
-        let contents = match fs::read_dir(dir) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) if i > 0 => {
-                skipped += 1;
-                continue;
-            }
-            Err(e) => return Err(err(e)),
-        };
-        for item in contents.flatten() {
-            if item.file_type().is_ok_and(|t| t.is_file()) && ext(&item.path()) == "png" {
-                files.push((item.metadata().and_then(|m| m.modified()).ok(), item.path()));
+    match fs::read_dir(sculptiary_folder(base)) {
+        Ok(contents) => {
+            for item in contents.flatten() {
+                if item.file_type().is_ok_and(|t| t.is_file()) && ext(&item.path()) == "png" {
+                    files.push((item.metadata().and_then(|m| m.modified()).ok(), item.path()));
+                }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
     }
     files.sort_by(|a, b| b.cmp(a));
     let mut cards = Vec::new();
@@ -204,6 +194,7 @@ enum Outcome {
 pub(super) struct Io {
     task: Option<Task<Result<Outcome, String>>>,
     before_open: Option<Box<StudioFormBank>>,
+    #[cfg_attr(not(feature = "standalone"), allow(dead_code))]
     review_parent: Option<usize>,
     saved: Option<[u8; 32]>,
     photo: Option<(PathBuf, u8)>,
@@ -447,10 +438,8 @@ pub(super) fn update(
     mut commands: Commands,
     mut io: ResMut<Io>,
     samples: Option<Res<StudioSamples>>,
-    #[cfg(feature = "standalone")]
-    mut review: ResMut<ImportReview>,
-    #[cfg(not(feature = "standalone"))]
-    _review: Res<ImportReview>,
+    #[cfg(feature = "standalone")] mut review: ResMut<ImportReview>,
+    #[cfg(not(feature = "standalone"))] _review: Res<ImportReview>,
     style: Res<StudioTheme>,
     mut state: ResMut<StudioState>,
     mut bank: ResMut<StudioFormBank>,
@@ -612,14 +601,12 @@ pub(super) fn update(
                 state.cancel_gesture();
                 history.sync(&bank);
                 history.push(bp.blueprint.clone());
-                let active = bank.active_form;
-                let rig_open = state.tools.rig.open;
+                let (active, rig_open) = (bank.active_form, state.tools.rig.open);
                 state.tools.rig = default();
                 bank.load_from_blueprint(*data);
                 if embedded {
                     bank.active_form = active;
                 }
-                // Reviewed imports are already archived in the Sculptiary.
                 io.saved = Some(bank.pack_for_save().digest());
                 history.sync(&bank);
                 bp.blueprint = bank.get_form(bank.active_form);
@@ -754,4 +741,3 @@ pub(super) fn update(
         }));
     }
 }
-

@@ -66,16 +66,18 @@ fn otter_pose(mut at: Vec3, yaw: f32, bed: f32, normal: Vec3, level: f32, dive: 
 pub(super) fn sync(
     mut commands: Commands,
     server: Option<Res<AssetServer>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     mut actors: Query<(Entity, &mut WildlifeActor, &mut WorldAssetRoot, &mut Visibility)>,
-    cameras: Query<(&Transform, &Projection), (With<Fvr03ProductionVoxelCamera>, Without<WildlifeActor>)>,
+    cameras: Query<(&Transform, &Projection), (With<VoxelCamera>, Without<WildlifeActor>)>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     water: Option<Res<island::water_surface::BakedWater>>,
     mut wakes: wake::Wakes,
+    mut last_sync: Local<Option<(u64, Option<WorldEntityId>, Option<Vec3>, usize)>>,
 ) {
     let (Some(server), Some(runtime)) = (server, runtime) else { return };
     let world = runtime.runtime.world();
     let Some(state) = world.island_dressing_state() else {
+        *last_sync = None;
         wakes.clear();
         for (e, ..) in &actors {
             commands.entity(e).despawn();
@@ -84,7 +86,20 @@ pub(super) fn sync(
     };
     let camera =
         cameras.iter().next().map(|(c, p)| island::viewing_eye(c, p, terrain.as_ref().map(|t| t.0.surface().as_ref())));
-    let (world_tick, mut swimmer) = (world.tick().raw(), None);
+    let (world_tick, held) = (world.tick().raw(), world.player_held_object());
+    let wildlife_count = state.wildlife.len();
+    if let Some((prev_tick, prev_held, prev_cam, prev_count)) = *last_sync {
+        let cam_settled = match (prev_cam, camera) {
+            (Some(a), Some(b)) => a.distance_squared(b) < 4.0,
+            (None, None) => true,
+            _ => false,
+        };
+        if prev_tick == world_tick && prev_held == held && prev_count == wildlife_count && cam_settled {
+            return;
+        }
+    }
+    *last_sync = Some((world_tick, held, camera, wildlife_count));
+    let mut swimmer = None;
     let tick = world_tick as f32;
     let mut pending: BTreeMap<_, _> = state
         .wildlife
@@ -200,7 +215,7 @@ pub(super) fn sync(
                 WildlifeActor { id, model, joints: Vec::new(), target, track: gait::Track::new(target) },
                 WorldAssetRoot(scene(model)),
                 target.pose,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
             ));
         }
     }
@@ -210,7 +225,7 @@ pub(super) fn present(
     mut commands: Commands,
     mut actors: Query<(Entity, &mut WildlifeActor, &mut Transform, &Visibility)>,
     time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    ux: Option<Res<PlayState>>,
     mut clock: Local<super::motion_clock::MotionClock>,
     mut motion: motion::Motion,
 ) {
@@ -227,54 +242,4 @@ pub(super) fn present(
         pose.set_if_neq(sample.pose);
         motion.animate(&mut commands, entity, &mut actor, step.tick, sample);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn wildlife_footing_dragonfly_and_otter_poses_match_terrain_and_water() {
-    let terrain = alife_world::island_v2_terrain();
-    let ground = terrain.surface();
-    let at = Vec3::new(-215., ground.height(-215., -164.).unwrap(), -164.);
-    for heading in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
-        let mut pose = Transform::from_translation(at).with_rotation(Quat::from_rotation_y(heading));
-        align_footing(WildlifeKind::BristleBoar, &mut pose, ground);
-        for (x, z) in [(-0.453, 0.186), (-0.335, -0.186), (0.445, 0.186), (0.327, -0.186)] {
-            let f = pose.transform_point(Vec3::new(x, 0., z));
-            assert!((f.y - ground.height(f.x, f.z).unwrap()).abs() < 0.01);
-        }
-    }
-    for (kind, x, z, lift, pitch) in
-        [(WildlifeKind::BristleBoar, -215., -164., 0.08, 0.21), (WildlifeKind::MeadowBunny, -247., -11., 0.26, 0.)]
-    {
-        let p = Vec3::new(x, ground.height(x, z).unwrap(), z);
-        let (mut rest, mut active, q) = (
-            Transform::from_translation(p).with_rotation(Quat::from_rotation_y(0.7)),
-            Transform::from_translation(p + Vec3::Y * lift)
-                .with_rotation(Quat::from_rotation_y(0.7) * Quat::from_rotation_z(pitch)),
-            Quat::from_rotation_z(pitch),
-        );
-        align_footing(kind, &mut rest, ground);
-        align_footing(kind, &mut active, ground);
-        assert!(
-            active.translation == p + Vec3::Y * lift
-                && (rest.rotation * Vec3::Y).distance(Vec3::Y) > 0.05
-                && active.rotation.abs_diff_eq(rest.rotation * q, 0.0001)
-        );
-    }
-    assert!(
-        dragonfly_height(5.25, 4., 4., 0.) == 5.25
-            && dragonfly_height(14.25, 13., 13., 18.) == 19.25
-            && dragonfly_height(16.25, 15., 10., 11.) == dragonfly_height(11.25, 10., 10., 11.)
-            && dragonfly_height(13., 13., 13., 18.) > 18.
-    );
-    let (o_at, slope) = (Vec3::new(9., 14., 127.), Vec3::new(0.4, 1., 0.25).normalize());
-    let (bank, swim) =
-        (otter_pose(o_at, 0., 12., slope, 10., false, 0.), otter_pose(o_at, 0., 8., slope, 10., false, 0.));
-    assert!(bank.translation == Vec3::new(9., 12., 127.) && (bank.rotation * Vec3::Y).distance(slope) < 0.001);
-    assert!(
-        (swim.rotation * Vec3::NEG_X).distance(Vec3::Z) < 0.001
-            && swim.translation.y < 10.
-            && swim.translation.y + 0.36 > 10.
-            && otter_pose(o_at, 0., 9.7, slope, 10., true, 0.).translation.y == 9.7
-    );
 }

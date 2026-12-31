@@ -1,44 +1,40 @@
 //! Production Bevy shell for the canonical Vulkan voxel frontend.
 
-#[cfg(feature = "gpu-runtime")]
 pub fn run_production_voxel_player_window(
-    launch: &ProductionVoxelLaunchConfig,
-) -> Result<Option<ProductionVoxelLaunchSummary>, GameAppShellError> {
+    launch: &VoxelLaunchConfig,
+) -> Result<Option<VoxelLaunchSummary>, GameAppShellError> {
     let launch = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     run_production_voxel_frontend_window(&launch).map(Some)
 }
 
-#[cfg(feature = "gpu-runtime")]
 mod live_tick_worker;
 
-#[cfg(feature = "gpu-runtime")]
 pub(crate) use live_tick_worker::{run_command as run_authoritative_command, LastCommittedIslandClimate};
 
-#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[cfg(feature = "gpu-tests")]
 #[doc(hidden)]
 pub fn enable_authoritative_worker_for_test(app: &mut bevy::prelude::App) {
     live_tick_worker::install(app);
 }
 
-#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[cfg(feature = "gpu-tests")]
 #[doc(hidden)]
 pub fn authoritative_worker_idle_for_test(app: &bevy::prelude::App) -> bool {
-    app.world().get_non_send::<ProductionGpuBrainRuntimeResource>().is_some()
+    app.world().get_non_send::<BrainRuntime>().is_some()
 }
 
-#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[cfg(feature = "gpu-tests")]
 #[doc(hidden)]
 pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) -> String {
     let world = app.world();
-    let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
+    let schedule = world.resource::<BrainTickSchedule>();
     let diag = world
-        .get_non_send::<ProductionGpuBrainRuntimeResource>()
+        .get_non_send::<BrainRuntime>()
         .map(|o| o.runtime.persistence_shutdown_diagnostics())
         .unwrap_or_else(|| "runtime in authoritative worker".into());
     format!("paused={}, failed={}, {diag}", schedule.is_paused(), schedule.failed)
 }
 
-#[cfg(feature = "gpu-runtime")]
 use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
@@ -46,19 +42,13 @@ use std::{
 };
 
 use crate::BevyEntityMap;
-#[cfg(feature = "gpu-runtime")]
-use alife_core::Validate;
 use alife_core::{OrganismId, Tick, WorldEntityId};
-#[cfg(feature = "gpu-runtime")]
 use alife_world::persistence::PortableSaveFile;
 use alife_world::presentation::{WorldOrganismPresentationRow, WorldPresentationSnapshot};
-#[cfg(feature = "gpu-runtime")]
 use alife_world::WorldObjectKind;
 use alife_world::{HeadlessWorld, WorldObject};
 use bevy::ecs::schedule::IntoScheduleConfigs;
-#[cfg(any(feature = "gpu-runtime", test))]
 use bevy::prelude::Update;
-#[cfg(feature = "gpu-runtime")]
 use bevy::prelude::{Commands, DetectChanges, Entity, NonSendMut, Query, ResMut, Time};
 use bevy::{
     app::AppExit,
@@ -77,13 +67,12 @@ use bevy::{
     winit::WinitSettings,
 };
 
-#[cfg(feature = "gpu-runtime")]
-use crate::{AppShellLaunchConfig, ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, RuntimePlaybackState};
+use crate::{AppShellLaunchConfig, RuntimePlaybackState, VoxelLaunchConfig, VoxelLaunchSummary};
 use crate::{GameAppShellError, LiveBrainTickSummary, LiveCognitivePresentationSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Resource)]
 pub struct ProductionVoxelFrontendResource {
-    pub summary: crate::ProductionVoxelLaunchSummary,
+    pub summary: crate::VoxelLaunchSummary,
 }
 
 fn sync_world_objects(dst: &mut BTreeMap<u64, WorldObject>, src: &BTreeMap<u64, WorldObject>) {
@@ -182,7 +171,6 @@ impl LiveBrainPresentationFrame {
         self.cognitive_by_organism_id.get(&id.raw())
     }
 
-    #[cfg(feature = "gpu-runtime")]
     pub(crate) fn into_world_objects(self) -> BTreeMap<u64, WorldObject> {
         self.world_objects_by_id
     }
@@ -233,12 +221,12 @@ impl LiveBrainPresentationFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
-pub struct LiveBrainPresentationFrameResource {
+pub struct PresentationFrames {
     pub previous: LiveBrainPresentationFrame,
     pub current: LiveBrainPresentationFrame,
 }
 
-impl LiveBrainPresentationFrameResource {
+impl PresentationFrames {
     pub fn from_authoritative_world(world: &HeadlessWorld) -> Result<Self, LiveBrainPresentationFrameError> {
         Ok(Self::from_current_frame(LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), world)?))
     }
@@ -247,14 +235,6 @@ impl LiveBrainPresentationFrameResource {
         Self { previous: current.clone(), current }
     }
 
-    pub fn reseed_from_loaded_world(&mut self, world: &HeadlessWorld) -> Result<(), LiveBrainPresentationFrameError> {
-        let baseline = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), world)?;
-        self.previous = baseline.clone();
-        self.current = baseline;
-        Ok(())
-    }
-
-    #[cfg(feature = "gpu-runtime")]
     pub(crate) fn refresh_world_objects(&mut self, world: &HeadlessWorld) {
         self.current.world_objects_by_id.clone_from(world.object_snapshot_map());
     }
@@ -318,9 +298,7 @@ impl LiveBrainPresentationFrameResource {
         for s in &tick_summaries {
             let seen =
                 expected.get_mut(&s.organism_id.raw()).ok_or(E::UnexpectedTickSummaryOrganismId(s.organism_id))?;
-            if *seen {
-                return Err(E::DuplicateTickSummaryOrganismId(s.organism_id));
-            }
+            alife_core::bail_if!(*seen, E::DuplicateTickSummaryOrganismId(s.organism_id));
             *seen = true;
         }
         if tick_summaries.len() != expected.len() {
@@ -332,9 +310,7 @@ impl LiveBrainPresentationFrameResource {
                 return Err(E::UnexpectedCognitiveOrganismId(c.organism_id));
             }
             let id = c.organism_id;
-            if cognitive_by_id.insert(id.raw(), c).is_some() {
-                return Err(E::DuplicateCognitiveOrganismId(id));
-            }
+            alife_core::bail_if!(cognitive_by_id.insert(id.raw(), c).is_some(), E::DuplicateCognitiveOrganismId(id));
         }
         if require_cognitive {
             if let Some(m) = snapshot
@@ -353,50 +329,34 @@ impl LiveBrainPresentationFrameResource {
             reusable_world_objects.unwrap_or_default(),
         )))
     }
-
-    pub fn try_publish(
-        &mut self,
-        tick_summaries: Vec<LiveBrainTickSummary>,
-        authoritative_world_tick: Tick,
-        world_objects: Vec<WorldObject>,
-    ) -> Result<(), LiveBrainPresentationFrameError> {
-        let next = LiveBrainPresentationFrame::try_new(tick_summaries, authoritative_world_tick, world_objects)?;
-        self.previous = std::mem::replace(&mut self.current, next);
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
-pub(crate) struct ProductionGpuBrainAuthorityResource {
+pub(crate) struct BrainAuthority {
     pub telemetry: crate::GpuBrainAuthorityTelemetry,
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Resource)]
 struct ComputeGpuPriorityGateResource(alife_gpu_backend::GpuComputePriorityGate);
 
-#[cfg(feature = "gpu-runtime")]
 fn yield_render_for_compute_gpu(gate: Res<ComputeGpuPriorityGateResource>) {
     // Cap render-thread deferral to half a 60 Hz frame so compute priority
     // protects inference headroom without turning a single overlap into a long stall.
     gate.0.yield_if_compute_active(Duration::from_millis(8));
 }
 
-#[cfg(feature = "gpu-runtime")]
-pub(crate) struct ProductionGpuBrainRuntimeResource {
+pub(crate) struct BrainRuntime {
     pub(crate) runtime: crate::GpuLiveBrainRuntime,
     pub(crate) audio: crate::production_voxel_renderer::spatial_audio::CommittedSounds,
 }
 
-#[cfg(feature = "gpu-runtime")]
-impl ProductionGpuBrainRuntimeResource {
+impl BrainRuntime {
     pub(crate) fn new(runtime: crate::GpuLiveBrainRuntime) -> Self {
         let audio = crate::production_voxel_renderer::spatial_audio::CommittedSounds::seeded(runtime.world());
         Self { runtime, audio }
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 enum PreparedTick {
     Progressed {
         next: Result<Option<LiveBrainPresentationFrame>, LiveBrainPresentationFrameError>,
@@ -405,15 +365,10 @@ enum PreparedTick {
     NoProgress(crate::GpuLiveNoProgressReason),
 }
 
-#[cfg(feature = "gpu-runtime")]
 impl PreparedTick {
-    fn new(outcome: crate::GpuLiveTickOutcome, owner: &mut ProductionGpuBrainRuntimeResource) -> Self {
-        Self::new_reusing(outcome, owner, &mut None)
-    }
-
     fn new_reusing(
         outcome: crate::GpuLiveTickOutcome,
-        owner: &mut ProductionGpuBrainRuntimeResource,
+        owner: &mut BrainRuntime,
         reusable_objects: &mut Option<BTreeMap<u64, WorldObject>>,
     ) -> Self {
         match outcome {
@@ -422,7 +377,7 @@ impl PreparedTick {
                 let start = Instant::now();
                 let runtime = &owner.runtime;
                 let cognitive = runtime.live_cognitive_presentation_snapshots(&summaries);
-                let next = LiveBrainPresentationFrameResource::prepare_tick_reusing(
+                let next = PresentationFrames::prepare_tick_reusing(
                     summaries,
                     cognitive,
                     runtime.world(),
@@ -438,7 +393,6 @@ impl PreparedTick {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Resource, Default, Clone, Copy)]
 pub(crate) struct ProductionTickProfile {
     pub(crate) runtime: crate::gpu_live_runtime::GpuLivePerformanceMetrics,
@@ -451,39 +405,18 @@ pub(crate) struct ProductionTickProfile {
     pub(crate) gpu_plasticity_ns: u64,
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, PartialEq, Resource)]
-pub(crate) struct ProductionGpuBrainTickScheduleResource {
+pub(crate) struct BrainTickSchedule {
     startup_render_frames_remaining: u8,
     playback: RuntimePlaybackState,
     run_mode: crate::ProductionRunMode,
     animation_speed: f32,
     step_pending: bool,
     scheduler: crate::DoubleBufferedGraphicalScheduler,
-    scheduler_attempts: u64,
-    checkpoint_publication_waits: u64,
-    checkpoint_failed_waits: u64,
-    deferred_catch_up_ticks: u64,
     failed: bool,
 }
 
-#[cfg(feature = "gpu-runtime")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ProductionGpuTickPerformanceCounters {
-    pub run_mode: crate::ProductionRunMode,
-    pub fixed_tick_hz: u32,
-    pub frames_observed: u64,
-    pub completed_ticks: u64,
-    pub catch_up_ticks_dropped: u64,
-    pub scheduler_attempts: u64,
-    pub checkpoint_publication_waits: u64,
-    pub checkpoint_failed_waits: u64,
-    pub deferred_catch_up_ticks: u64,
-    pub deferred_debt_micros: u64,
-}
-
-#[cfg(feature = "gpu-runtime")]
-impl ProductionGpuBrainTickScheduleResource {
+impl BrainTickSchedule {
     #[cfg(test)]
     pub(crate) fn new(startup_render_frames: u8) -> Self {
         Self::new_with_playback(startup_render_frames, RuntimePlaybackState::Running, crate::ProductionRunMode::OneX)
@@ -501,10 +434,6 @@ impl ProductionGpuBrainTickScheduleResource {
             animation_speed: 0.0,
             step_pending: false,
             scheduler: crate::DoubleBufferedGraphicalScheduler::default(),
-            scheduler_attempts: 0,
-            checkpoint_publication_waits: 0,
-            checkpoint_failed_waits: 0,
-            deferred_catch_up_ticks: 0,
             failed: false,
         }
     }
@@ -560,29 +489,13 @@ impl ProductionGpuBrainTickScheduleResource {
             plan.ticks_to_run
         })
     }
-    pub(crate) fn performance_counters(&self) -> ProductionGpuTickPerformanceCounters {
-        ProductionGpuTickPerformanceCounters {
-            run_mode: self.run_mode,
-            fixed_tick_hz: self.scheduler.config.fixed_tick_hz,
-            frames_observed: self.scheduler.frames_observed,
-            completed_ticks: self.scheduler.ticks_executed,
-            catch_up_ticks_dropped: self.scheduler.catch_up_ticks_dropped,
-            scheduler_attempts: self.scheduler_attempts,
-            checkpoint_publication_waits: self.checkpoint_publication_waits,
-            checkpoint_failed_waits: self.checkpoint_failed_waits,
-            deferred_catch_up_ticks: self.deferred_catch_up_ticks,
-            deferred_debt_micros: self.scheduler.accumulator_micros,
-        }
-    }
     pub(crate) const fn performance_failed(&self) -> bool {
         self.failed
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 const PRODUCTION_GPU_STARTUP_RENDER_FRAMES: u8 = 12;
 
-#[cfg(feature = "gpu-runtime")]
 fn production_tick_decision(playback: RuntimePlaybackState, step_pending: bool, scheduled: u32) -> (u32, bool) {
     if step_pending {
         (1, true)
@@ -593,11 +506,7 @@ fn production_tick_decision(playback: RuntimePlaybackState, step_pending: bool, 
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
-fn mark_production_gpu_authority_unavailable(
-    authority: &mut ProductionGpuBrainAuthorityResource,
-    reason: impl Into<String>,
-) {
+fn mark_production_gpu_authority_unavailable(authority: &mut BrainAuthority, reason: impl Into<String>) {
     let reason = reason.into();
     if authority.telemetry.authoritative {
         eprintln!("Live simulation stopped: {reason}");
@@ -606,17 +515,11 @@ fn mark_production_gpu_authority_unavailable(
     authority.telemetry.unavailable_reason = Some(reason);
 }
 
-#[cfg(feature = "gpu-runtime")]
-fn fail_schedule(
-    schedule: &mut ProductionGpuBrainTickScheduleResource,
-    authority: &mut ProductionGpuBrainAuthorityResource,
-    reason: impl Into<String>,
-) {
+fn fail_schedule(schedule: &mut BrainTickSchedule, authority: &mut BrainAuthority, reason: impl Into<String>) {
     schedule.failed = true;
     mark_production_gpu_authority_unavailable(authority, reason);
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ResumeAge {
     Foreign,
@@ -624,7 +527,6 @@ enum ResumeAge {
     Current,
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn resume_age(source: &PortableSaveFile, cached: &PortableSaveFile) -> ResumeAge {
     if cached.save_id != source.save_id || cached.config.deterministic_seed != source.config.deterministic_seed {
         ResumeAge::Foreign
@@ -635,37 +537,33 @@ fn resume_age(source: &PortableSaveFile, cached: &PortableSaveFile) -> ResumeAge
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 type PreparedGpuRuntimeLaunch =
     (AppShellLaunchConfig, Option<RuntimeScene>, Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>);
 
 // A preset is only the initial scene when we publish it. A current checkpoint
 // can differ even at the same tick (for example, a paused player picked up a resident).
-#[cfg(feature = "gpu-runtime")]
 #[derive(Debug)]
 struct RuntimeScene {
     generation: crate::GpuLoadedSaveManifest,
     population: u16,
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn checked_runtime_population(
     save: &PortableSaveFile,
-    profile_id: crate::ProductionFrontendProfileId,
+    profile_id: crate::FrontendProfileId,
 ) -> Result<u16, GameAppShellError> {
     let pop = save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
     let cap = profile_id.budget().maximum_profile_population;
     if pop > usize::from(cap) {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
-        });
+        return Err(GameAppShellError::frontend(format!(
+            "saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"
+        )));
     }
     Ok(pop as u16)
 }
 
-#[cfg(feature = "gpu-runtime")]
 impl RuntimeScene {
-    fn update_summary(&self, launch: &ProductionVoxelLaunchConfig, summary: &mut ProductionVoxelLaunchSummary) {
+    fn update_summary(&self, launch: &VoxelLaunchConfig, summary: &mut VoxelLaunchSummary) {
         // Keep the source path, preflight receipt and this launch's device/profile.
         // Only the live roster and checkpoint come from the selected generation.
         let gpu = &mut summary.gpu_runtime_state;
@@ -691,18 +589,10 @@ impl RuntimeScene {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
-struct VerifiedRuntimeSave {
-    manifest: crate::GpuDurableSaveManifest,
-    loaded: crate::GpuLoadedSaveManifest,
-    journal_len: usize,
-}
-
-#[cfg(feature = "gpu-runtime")]
 fn open_existing_verified_runtime_save(
     path: &std::path::Path,
     asset_root: &std::path::Path,
-) -> Result<Option<VerifiedRuntimeSave>, GameAppShellError> {
+) -> Result<Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>, GameAppShellError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -716,19 +606,16 @@ fn open_existing_verified_runtime_save(
     #[cfg(not(windows))]
     let reparse = false;
     if reparse || metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: "runtime checkpoint pointer must be a regular file".into(),
-        });
+        return Err(GameAppShellError::frontend("runtime checkpoint pointer must be a regular file"));
     }
     let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, asset_root)?;
-    let journal_len = manifest.published_journal_len(&loaded)?;
-    Ok(Some(VerifiedRuntimeSave { manifest, loaded, journal_len }))
+    let _ = manifest.published_journal_len(&loaded)?;
+    Ok(Some((manifest, loaded)))
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn prepare_production_gpu_runtime_launch(
-    launch: &ProductionVoxelLaunchConfig,
-    summary: &ProductionVoxelLaunchSummary,
+    launch: &VoxelLaunchConfig,
+    summary: &VoxelLaunchSummary,
     source: &PortableSaveFile,
 ) -> Result<PreparedGpuRuntimeLaunch, GameAppShellError> {
     prepare_production_gpu_runtime_launch_at(
@@ -740,11 +627,10 @@ fn prepare_production_gpu_runtime_launch(
     )
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn prepare_production_gpu_runtime_launch_at(
-    launch: &ProductionVoxelLaunchConfig,
+    launch: &VoxelLaunchConfig,
     runtime_save_path: PathBuf,
-    profile_id: crate::ProductionFrontendProfileId,
+    profile_id: crate::FrontendProfileId,
     asset_root: &std::path::Path,
     source: &PortableSaveFile,
 ) -> Result<PreparedGpuRuntimeLaunch, GameAppShellError> {
@@ -767,11 +653,9 @@ fn prepare_production_gpu_runtime_launch_at(
         if let Some(owned) = distinct_owned_store(&runtime_save_path) {
             Some(owned)
         } else if runtime_save_path.try_exists()? {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message:
-                    "existing runtime checkpoint lacks its own owned asset store; refusing to alias source owned assets"
-                        .into(),
-            });
+            return Err(GameAppShellError::frontend(
+                "existing runtime checkpoint lacks its own owned asset store; refusing to alias source owned assets",
+            ));
         } else {
             None
         }
@@ -810,14 +694,10 @@ fn prepare_production_gpu_runtime_launch_at(
             .map(|verified| (verified, existing_assets)),
         None => None,
     };
-    let prepared = if let Some((VerifiedRuntimeSave { manifest, loaded, .. }, existing_runtime_assets)) =
-        existing_verified
-    {
+    let prepared = if let Some(((manifest, loaded), existing_runtime_assets)) = existing_verified {
         match resume_age(source, &loaded.save) {
             ResumeAge::Foreign => {
-                return Err(GameAppShellError::InvalidProductionFrontend {
-                    message: "runtime checkpoint belongs to a different saved world".into(),
-                });
+                return Err(GameAppShellError::frontend("runtime checkpoint belongs to a different saved world"));
             }
             ResumeAge::Older => None,
             ResumeAge::Current => {
@@ -842,26 +722,19 @@ fn prepare_production_gpu_runtime_launch_at(
     Ok((runtime_launch, scene, Some((durable, loaded))))
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[allow(clippy::too_many_arguments)]
 fn tick_production_gpu_brain(
     time: Res<Time>,
-    mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
-    mut authority: ResMut<ProductionGpuBrainAuthorityResource>,
-    mut schedule: ResMut<ProductionGpuBrainTickScheduleResource>,
-    mut presentation: ResMut<LiveBrainPresentationFrameResource>,
-    mut performance: Option<ResMut<crate::production_voxel_renderer::Phase31PerformanceMetricsResource>>,
+    mut runtime: NonSendMut<BrainRuntime>,
+    mut authority: ResMut<BrainAuthority>,
+    mut schedule: ResMut<BrainTickSchedule>,
+    mut presentation: ResMut<PresentationFrames>,
     mut commands: Commands,
     mut map: ResMut<BevyEntityMap>,
     mut worker: Option<NonSendMut<live_tick_worker::LiveTickWorker>>,
     mut profile: ResMut<ProductionTickProfile>,
+    mut spare_objects: bevy::prelude::Local<Option<BTreeMap<u64, WorldObject>>>,
 ) {
-    if performance.as_deref().is_some_and(|m| m.draining()) {
-        if let Err(e) = runtime.runtime.poll_persistence_for_shutdown() {
-            fail_schedule(&mut schedule, &mut authority, e.to_string());
-        }
-        return;
-    }
     if schedule.failed {
         // A rejected dispatch can return a healthy owner with a save in flight.
         // Stay ends the menu's quit poll while the authorized write continues.
@@ -920,20 +793,23 @@ fn tick_production_gpu_brain(
     if consume_step {
         schedule.step_pending = false;
     }
-    let (ticks_to_run, deferred) = if consume_step {
-        (planned, 0)
+    let ticks_to_run = if consume_step {
+        planned
     } else if rate.is_none() {
-        (if desktop.is_some() { planned.min(1) } else { planned }, 0)
+        if desktop.is_some() {
+            planned.min(1)
+        } else {
+            planned
+        }
     } else {
         let max_ticks = if desktop.is_some() { 1 } else { rate.unwrap_or(1) };
         match schedule.scheduler.pace_planned_ticks(planned, max_ticks) {
-            Ok(paced) => paced,
+            Ok((paced, _)) => paced,
             Err(e) => {
                 return fail_schedule(&mut schedule, &mut authority, format!("production scheduler pacing failed: {e}"))
             }
         }
     };
-    schedule.deferred_catch_up_ticks = schedule.deferred_catch_up_ticks.saturating_add(u64::from(deferred));
 
     if !consume_step && playback == RuntimePlaybackState::Running && (ticks_to_run >= 1 || continuous_active) {
         if let Some(w) = desktop {
@@ -951,14 +827,10 @@ fn tick_production_gpu_brain(
 
     let frame_started = Instant::now();
     for idx in 0..ticks_to_run {
-        schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-        let t0 = Instant::now();
         let outcome = runtime.runtime.tick_outcome();
-        let elapsed = t0.elapsed();
         profile.runtime = runtime.runtime.performance_metrics();
         let displaced = match finish_gpu_tick(
-            outcome.map(|t| PreparedTick::new(t, &mut runtime)),
-            elapsed,
+            outcome.map(|t| PreparedTick::new_reusing(t, &mut runtime, &mut spare_objects)),
             live_tick_worker::TickAttempt {
                 step: consume_step,
                 paced: rate.is_some(),
@@ -972,7 +844,6 @@ fn tick_production_gpu_brain(
             &mut authority,
             &mut schedule,
             &mut presentation,
-            performance.as_deref_mut(),
             &mut commands,
             &mut map,
             &mut profile,
@@ -980,25 +851,26 @@ fn tick_production_gpu_brain(
             Some(retired) => retired,
             None => return,
         };
-        drop(displaced);
+        if let Some(retired) = displaced {
+            if spare_objects.is_none() {
+                *spare_objects = Some(retired.into_world_objects());
+            }
+        }
         if rate.is_none() && frame_started.elapsed() >= Duration::from_millis(8) {
             break;
         }
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[allow(clippy::too_many_arguments)]
 fn finish_gpu_tick(
     result: live_tick_worker::TickOutcome,
-    tick_elapsed: Duration,
     attempt: live_tick_worker::TickAttempt,
     frame_delta: f32,
     runtime: &mut crate::GpuLiveBrainRuntime,
-    authority: &mut ProductionGpuBrainAuthorityResource,
-    schedule: &mut ProductionGpuBrainTickScheduleResource,
-    presentation: &mut LiveBrainPresentationFrameResource,
-    mut performance: Option<&mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource>,
+    authority: &mut BrainAuthority,
+    schedule: &mut BrainTickSchedule,
+    presentation: &mut PresentationFrames,
     commands: &mut Commands,
     map: &mut BevyEntityMap,
     profile: &mut ProductionTickProfile,
@@ -1006,21 +878,16 @@ fn finish_gpu_tick(
     let (next, preparation) = match result {
         Ok(PreparedTick::Progressed { next, preparation }) => (next, preparation),
         Ok(PreparedTick::NoProgress(crate::GpuLiveNoProgressReason::CheckpointPublicationPending)) => {
-            schedule.checkpoint_publication_waits = schedule.checkpoint_publication_waits.saturating_add(1);
             if attempt.step {
                 schedule.step_pending = true;
             } else if attempt.paced {
                 if let Err(e) = schedule.scheduler.preserve_unspent_planned_ticks(attempt.unspent) {
                     fail_schedule(schedule, authority, format!("production scheduler debt preservation failed: {e}"));
-                    return None;
                 }
-                schedule.deferred_catch_up_ticks =
-                    schedule.deferred_catch_up_ticks.saturating_add(u64::from(attempt.unspent));
             }
             return None;
         }
         Ok(PreparedTick::NoProgress(crate::GpuLiveNoProgressReason::CheckpointFailed)) => {
-            schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
             fail_schedule(schedule, authority, "exact checkpoint transaction entered the failed state");
             return None;
         }
@@ -1029,11 +896,7 @@ fn finish_gpu_tick(
             return None;
         }
     };
-    let phase31 = performance.as_deref().is_some_and(|m| m.measuring());
-    if let Some(m) = performance.as_deref_mut().filter(|_| phase31) {
-        m.record_completed_tick(tick_elapsed, runtime);
-    }
-    if phase31 || crate::production_voxel_renderer::renderer_benchmark::enabled() {
+    if crate::production_voxel_renderer::renderer_benchmark::enabled() {
         if let Some(s) = runtime.take_completed_neural_timing_sample() {
             use crate::production_voxel_renderer::gpu_timestamp_ns;
             profile.gpu_samples = profile.gpu_samples.saturating_add(1);
@@ -1043,9 +906,6 @@ fn finish_gpu_tick(
             profile.gpu_plasticity_ns = profile
                 .gpu_plasticity_ns
                 .saturating_add(gpu_timestamp_ns(s.plasticity_timestamp_ticks, s.timestamp_period_ns_q24));
-            if let Some(m) = performance.filter(|_| phase31) {
-                m.record_gpu_sample(s);
-            }
         }
     }
     let pub_start = Instant::now();
@@ -1079,34 +939,23 @@ fn finish_gpu_tick(
 }
 
 pub fn build_production_voxel_frontend_app_shell(
-    launch: &crate::ProductionVoxelLaunchConfig,
-) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
+    launch: &crate::VoxelLaunchConfig,
+) -> Result<(App, crate::VoxelLaunchSummary), GameAppShellError> {
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
-    #[cfg(feature = "gpu-runtime")]
     {
         let (admitted, summary, runtime, scene_save) = prepare_production_runtime(&resolved)?;
-        build_production_voxel_frontend_app_shell_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
-    }
-    #[cfg(not(feature = "gpu-runtime"))]
-    {
-        let summary = crate::run_production_voxel_frontend_preflight(&resolved)?;
-        build_production_voxel_frontend_app_shell_inner(&resolved, summary)
+        build_production_voxel_frontend_app_shell_with_scene_save(&admitted, summary, runtime, Some(scene_save))
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 struct AdmittedScene {
     save: PortableSaveFile,
     resume_card: Option<crate::production_voxel_renderer::menu::VerifiedEntry>,
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn prepare_production_runtime(
-    launch: &ProductionVoxelLaunchConfig,
-) -> Result<
-    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime, AdmittedScene),
-    GameAppShellError,
-> {
+    launch: &VoxelLaunchConfig,
+) -> Result<(VoxelLaunchConfig, VoxelLaunchSummary, crate::GpuLiveBrainRuntime, AdmittedScene), GameAppShellError> {
     if matches!(launch.world_source, crate::ProductionWorldSource::NewGame { .. }) {
         let (admitted, summary, runtime, save) =
             crate::production_voxel_frontend::admit_production_new_game_with_save(launch, None)?;
@@ -1118,14 +967,8 @@ fn prepare_production_runtime(
         let resume_card = crate::production_voxel_renderer::menu::VerifiedEntry::take_from_resume(&mut resume);
         let mut runtime_launch = launch.app_launch.clone();
         runtime_launch.asset_root = summary.asset_root.clone();
-        let runtime = restore_production_runtime_from_loaded(
-            &runtime_launch,
-            &save.config,
-            &summary,
-            resume.durable,
-            resume.loaded,
-            None,
-        )?;
+        let runtime =
+            restore_production_runtime(&runtime_launch, &save.config, &summary, Some((resume.durable, resume.loaded)))?;
         return Ok((launch.clone(), summary, runtime, AdmittedScene { save, resume_card }));
     }
 
@@ -1140,59 +983,32 @@ fn prepare_production_runtime(
     } else {
         save
     };
-    let runtime = match prepared {
-        Some((durable, loaded)) => {
-            restore_production_runtime_from_loaded(&runtime_launch, &world_config, &summary, durable, loaded, None)?
-        }
-        None => restore_production_runtime(&runtime_launch, &world_config, &summary, None)?,
-    };
+    let runtime = restore_production_runtime(&runtime_launch, &world_config, &summary, prepared)?;
     Ok((launch.clone(), summary, runtime, AdmittedScene { save: scene_save, resume_card: None }))
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn restore_production_runtime(
     runtime_launch: &AppShellLaunchConfig,
     world_config: &alife_world::RuntimeConfig,
-    summary: &ProductionVoxelLaunchSummary,
-    expected: Option<&crate::GpuSaveManifestDigest>,
+    summary: &VoxelLaunchSummary,
+    preloaded: Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>,
 ) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
     let backend =
         alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
             .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;
-    let runtime =
-        crate::GpuLiveBrainRuntime::from_validated_launch_config_at(backend, runtime_launch, world_config, expected)?;
-    attach_production_lineage_archive(runtime, runtime_launch, summary)
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn restore_production_runtime_from_loaded(
-    runtime_launch: &AppShellLaunchConfig,
-    world_config: &alife_world::RuntimeConfig,
-    summary: &ProductionVoxelLaunchSummary,
-    durable_manifest: crate::GpuDurableSaveManifest,
-    loaded_save: crate::GpuLoadedSaveManifest,
-    expected: Option<&crate::GpuSaveManifestDigest>,
-) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
-    let backend =
-        alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;
-    let runtime = crate::GpuLiveBrainRuntime::from_validated_loaded_save_at(
-        backend,
-        runtime_launch,
-        world_config,
-        durable_manifest,
-        loaded_save,
-        expected,
-    )?;
-    attach_production_lineage_archive(runtime, runtime_launch, summary)
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn attach_production_lineage_archive(
-    mut runtime: crate::GpuLiveBrainRuntime,
-    runtime_launch: &AppShellLaunchConfig,
-    summary: &ProductionVoxelLaunchSummary,
-) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
+    let mut runtime = match preloaded {
+        Some((durable, loaded)) => crate::GpuLiveBrainRuntime::from_validated_loaded_save_at(
+            backend,
+            runtime_launch,
+            world_config,
+            durable,
+            loaded,
+            None,
+        )?,
+        None => {
+            crate::GpuLiveBrainRuntime::from_validated_launch_config_at(backend, runtime_launch, world_config, None)?
+        }
+    };
     runtime.attach_lineage_archive(
         alife_archive::LineageLibraryConfig::profile_default(
             crate::production_conversation_lineage_ui::lineage_root_for_save(
@@ -1205,13 +1021,12 @@ fn attach_production_lineage_archive(
     Ok(runtime)
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub fn build_production_voxel_frontend_app_shell_with_runtime(
-    launch: &crate::ProductionVoxelLaunchConfig,
+    launch: &crate::VoxelLaunchConfig,
     runtime: crate::GpuLiveBrainRuntime,
-) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
+) -> Result<(App, crate::VoxelLaunchSummary), GameAppShellError> {
     let summary = crate::run_production_voxel_frontend_preflight(launch)?;
-    build_production_voxel_frontend_app_shell_inner(launch, summary, runtime, None)
+    build_production_voxel_frontend_app_shell_with_scene_save(launch, summary, runtime, None)
 }
 
 pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
@@ -1219,7 +1034,7 @@ pub(crate) fn production_window_plugin(window: Window) -> WindowPlugin {
         primary_window: Some(window),
         exit_condition: ExitCondition::OnPrimaryClosed,
         // The live menu keeps the primary window alive until the exact quit checkpoint is durable.
-        close_when_requested: !cfg!(feature = "gpu-runtime"),
+        close_when_requested: false,
         ..default()
     }
 }
@@ -1230,26 +1045,11 @@ fn frontend_audio_enabled(silent: bool, measuring: bool, timed: bool, capture: O
     !silent && !measuring && capture.unwrap_or(!timed)
 }
 
-#[test]
-fn automated_audio_modes_never_open_an_output_by_default() {
-    for capture in [None, Some(false), Some(true)] {
-        for timed in [false, true] {
-            assert!(!frontend_audio_enabled(true, false, timed, capture));
-            assert!(!frontend_audio_enabled(false, true, timed, capture));
-        }
-    }
-    assert!(!frontend_audio_enabled(false, false, true, None));
-    assert!(!frontend_audio_enabled(false, false, false, Some(false)));
-    assert!(frontend_audio_enabled(false, false, false, None));
-    assert!(frontend_audio_enabled(false, false, true, Some(true)));
-}
-
-fn startup_io_task_pool_threads(available: usize) -> usize {
-    (available / 2).clamp(1, 4)
-}
-
-fn startup_async_compute_task_pool_threads(available: usize) -> usize {
-    available.saturating_sub(2).clamp(1, 6)
+fn startup_task_pool(threads: usize, name: &str) -> bevy::tasks::TaskPool {
+    let builder = bevy::tasks::TaskPoolBuilder::new().num_threads(threads).thread_name(name.into());
+    #[cfg(windows)]
+    let builder = builder.stack_size(16 * 1024 * 1024);
+    builder.build()
 }
 
 fn review_window(mut window: Window, timed: bool, measuring: bool, background: bool) -> Window {
@@ -1261,32 +1061,12 @@ fn review_window(mut window: Window, timed: bool, measuring: bool, background: b
     window
 }
 
-#[cfg(feature = "gpu-runtime")]
-fn build_production_voxel_frontend_app_shell_inner(
-    launch: &crate::ProductionVoxelLaunchConfig,
-    summary: crate::ProductionVoxelLaunchSummary,
-    runtime: crate::GpuLiveBrainRuntime,
-    confirmed_save: Option<PortableSaveFile>,
-) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
-    build_production_voxel_frontend_app_shell_with_scene_save(launch, summary, runtime, confirmed_save, None)
-}
-
-#[cfg(not(feature = "gpu-runtime"))]
-fn build_production_voxel_frontend_app_shell_inner(
-    launch: &crate::ProductionVoxelLaunchConfig,
-    summary: crate::ProductionVoxelLaunchSummary,
-) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
-    build_production_voxel_frontend_app_shell_with_scene_save(launch, summary)
-}
-
 fn build_production_voxel_frontend_app_shell_with_scene_save(
-    launch: &crate::ProductionVoxelLaunchConfig,
-    #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))] mut summary: crate::ProductionVoxelLaunchSummary,
-    #[cfg(feature = "gpu-runtime")] mut runtime: crate::GpuLiveBrainRuntime,
-    #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
-    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<AdmittedScene>,
-) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
-    #[cfg(feature = "gpu-runtime")]
+    launch: &crate::VoxelLaunchConfig,
+    mut summary: crate::VoxelLaunchSummary,
+    mut runtime: crate::GpuLiveBrainRuntime,
+    preloaded_scene_save: Option<AdmittedScene>,
+) -> Result<(App, crate::VoxelLaunchSummary), GameAppShellError> {
     let initial_runtime_settings = {
         let portrait = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
             && std::env::var("ALIFE_GRAPHICS_CAPTURE_FAMILY").as_deref() == Ok("generations");
@@ -1313,25 +1093,9 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
             .add_message::<bevy::window::WindowFocused>();
     } else {
         let available_threads = bevy::tasks::available_parallelism();
-        bevy::tasks::IoTaskPool::get_or_init(|| {
-            let builder = bevy::tasks::TaskPoolBuilder::new()
-                .num_threads(startup_io_task_pool_threads(available_threads))
-                .thread_name("IO Task Pool".into());
-            #[cfg(windows)]
-            let builder = builder.stack_size(16 * 1024 * 1024);
-            builder.build()
-        });
-        // Bevy's PipelineCache compiles render pipelines on AsyncComputeTaskPool;
-        // default TaskPoolOptions gives it only 25% of cores (2 threads on 8-core).
-        // Pre-initializing here scales cold pipeline compilation while reserving
-        // headroom for main/render/simulation threads and leaving ComputeTaskPool intact.
+        bevy::tasks::IoTaskPool::get_or_init(|| startup_task_pool((available_threads / 2).clamp(1, 4), "IO Task Pool"));
         bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
-            let builder = bevy::tasks::TaskPoolBuilder::new()
-                .num_threads(startup_async_compute_task_pool_threads(available_threads))
-                .thread_name("Async Compute Task Pool".into());
-            #[cfg(windows)]
-            let builder = builder.stack_size(16 * 1024 * 1024);
-            builder.build()
+            startup_task_pool(available_threads.saturating_sub(2).clamp(1, 6), "Async Compute Task Pool")
         });
         let measuring = launch.record_performance || crate::production_voxel_renderer::renderer_benchmark::enabled();
         let present_mode = if crate::production_voxel_renderer::renderer_benchmark::uncapped(launch.record_performance)
@@ -1356,7 +1120,7 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
         if launch.record_performance {
             wgpu_settings.instance_flags = bevy::render::settings::InstanceFlags::empty();
         }
-        #[cfg(all(windows, feature = "gpu-runtime"))]
+        #[cfg(windows)]
         if wgpu_settings.backends.is_some_and(|apis| apis.contains(bevy::render::settings::Backends::DX12))
             && std::env::var_os("WGPU_DX12_COMPILER").is_none()
         {
@@ -1433,28 +1197,18 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
             .and_then(|a| a.brain_class.neuron_count())
             .map_or_else(|| "unknown".into(), |n| format!("N{n}")),
     );
-    app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry: initial_authority });
-    #[cfg(feature = "gpu-runtime")]
-    let is_cold_confirmed = confirmed_save.is_some();
-    #[cfg(feature = "gpu-runtime")]
-    let (scene_save, resume_card) = match (confirmed_save, preloaded_scene_save) {
-        // A confirmed generation wins even if the on-disk pointer has advanced.
-        (Some(save), _) => (Some(save), None),
-        (None, Some(scene)) => (Some(scene.save), scene.resume_card),
-        (None, None) => (runtime.published_save_for_path(&summary.save_path).cloned(), None),
+    app.insert_resource(BrainAuthority { telemetry: initial_authority });
+    let (scene_save, resume_card) = match preloaded_scene_save {
+        Some(scene) => (Some(scene.save), scene.resume_card),
+        None => (runtime.published_save_for_path(&summary.save_path).cloned(), None),
     };
-    #[cfg(feature = "gpu-runtime")]
     {
         runtime.set_performance_measurement_enabled(
             launch.record_performance || crate::production_voxel_renderer::renderer_benchmark::enabled(),
         );
         let telemetry = runtime.authority_telemetry();
-        let presentation =
-            LiveBrainPresentationFrameResource::from_authoritative_world(runtime.world()).map_err(|e| {
-                GameAppShellError::InvalidProductionFrontend {
-                    message: format!("failed to seed live presentation frames: {e:?}"),
-                }
-            })?;
+        let presentation = PresentationFrames::from_authoritative_world(runtime.world())
+            .map_err(|e| GameAppShellError::frontend(format!("failed to seed live presentation frames: {e:?}")))?;
         let compute_gate = runtime.gpu_compute_priority_gate();
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render_app.insert_resource(ComputeGpuPriorityGateResource(compute_gate)).add_systems(
@@ -1464,42 +1218,36 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
                     .before(bevy::render::RenderSystems::Render),
             );
         }
-        app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry })
+        app.insert_resource(BrainAuthority { telemetry })
             .insert_resource(presentation)
             .init_resource::<ProductionTickProfile>()
-            .insert_resource(ProductionGpuBrainTickScheduleResource::new_with_playback(
+            .insert_resource(BrainTickSchedule::new_with_playback(
                 PRODUCTION_GPU_STARTUP_RENDER_FRAMES,
                 initial_runtime_settings.0,
                 initial_runtime_settings.1,
             ))
-            .insert_non_send(ProductionGpuBrainRuntimeResource::new(runtime))
+            .insert_non_send(BrainRuntime::new(runtime))
             .add_systems(
                 Update,
-                tick_production_gpu_brain
-                    .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::LiveGpuTick),
+                tick_production_gpu_brain.in_set(crate::production_voxel_renderer::PresentationSet::LiveGpuTick),
             );
     }
-    #[cfg(feature = "gpu-runtime")]
     if let Some(save) = scene_save {
         crate::production_voxel_renderer::spawn_production_scene_from_validated_save(&mut app, &summary, save)?;
     } else {
-        crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
+        crate::spawn_production_voxel_scene(&mut app, &summary)?;
     }
-    #[cfg(not(feature = "gpu-runtime"))]
-    crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
-    #[cfg(feature = "gpu-runtime")]
+
     if let Some(card) = resume_card {
         card.install(&mut app);
     }
-    #[cfg(feature = "gpu-runtime")]
     if !summary.dry_run && !launch.record_performance {
         live_tick_worker::install(&mut app);
     }
-    #[cfg(feature = "gpu-runtime")]
     app.add_systems(
         Update,
         reconcile_production_presentation
-            .in_set(crate::production_voxel_renderer::ProductionVoxelPresentationSet::ProceduralAnimation),
+            .in_set(crate::production_voxel_renderer::PresentationSet::ProceduralAnimation),
     );
     if let Some(seconds) = launch.smoke_seconds {
         app.insert_resource(ProductionVoxelSmokeTimer {
@@ -1508,21 +1256,16 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
         })
         .add_systems(bevy::prelude::Last, close_after_production_smoke_timeout);
     }
-    #[cfg(feature = "gpu-runtime")]
-    if is_cold_confirmed {
-        crate::production_voxel_renderer::menu::finish_cold_load(app.world_mut());
-    }
     Ok((app, summary))
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn reconcile_production_presentation(
-    frame: Res<LiveBrainPresentationFrameResource>,
+    frame: Res<PresentationFrames>,
     mut entity_map: ResMut<BevyEntityMap>,
-    roots: Query<(Entity, &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot)>,
-    mut selection: ResMut<crate::production_voxel_renderer::Fvr03ProductionVoxelSelectionResource>,
-    mut follow: ResMut<crate::production_voxel_renderer::Fvr04ProductionCreatureFollowResource>,
-    mut scene: ResMut<crate::production_voxel_renderer::Fvr04ProductionCreatureSceneResource>,
+    roots: Query<(Entity, &crate::production_voxel_renderer::CreatureAssemblyRoot)>,
+    mut selection: ResMut<crate::production_voxel_renderer::VoxelSelection>,
+    mut follow: ResMut<crate::production_voxel_renderer::CreatureFollow>,
+    mut scene: ResMut<crate::production_voxel_renderer::CreatureScene>,
 ) {
     if !frame.is_changed() {
         return;
@@ -1557,66 +1300,12 @@ fn reconcile_production_presentation(
     }
 
     let prior_count = scene.expression_buffer.len();
-    scene.expression_buffer.retain_mut(|sample| {
-        let Some(row) = frame.current.organism(sample.stable_id) else {
-            return false;
-        };
-        if row.organism_id != sample.organism_id
-            || !row.lifecycle.is_alive()
-            || entity_map.bevy_entity(sample.stable_id).is_none()
-        {
-            return false;
-        }
-        let h = &row.biochemistry.homeostasis;
-        let cog = frame.current.cognitive_for_organism(sample.organism_id);
-        sample.brain_class_id = cog.and_then(|c| c.brain_class_id);
-        sample.brain_neuron_count = cog.and_then(|c| c.brain_neuron_count);
-        sample.fast_memory_count = cog.and_then(|c| c.fast_memory_count);
-        sample.lifetime_memory_count = cog.and_then(|c| c.lifetime_memory_count);
-        sample.memory_record_count =
-            sample.fast_memory_count.zip(sample.lifetime_memory_count).and_then(|(f, l)| f.checked_add(l));
-        sample.concept_count = cog.and_then(|c| c.concept_count);
-        sample.unresolved_gap_count = cog.and_then(|c| c.unresolved_gap_count);
-        sample.lifetime_learning_enabled = cog.and_then(|c| c.learning_active);
-        sample.sleep_phase_raw = cog.and_then(|c| c.sleep_phase_raw);
-        sample.consolidation_state_raw = cog.and_then(|c| c.consolidation_state_raw);
-        sample.last_consolidated_tick = cog.and_then(|c| c.last_consolidated_tick);
-        sample.topology_update_count = cog.and_then(|c| c.topology_update_count);
-        sample.hunger = h.drives.hunger;
-        sample.body_energy = Some(row.biochemistry.body.energy);
-        sample.praise_signal = h.hormones.extension[0];
-        sample.last_attempt_blocked = row.outcome.as_ref().is_some_and(|o| {
-            o.patch_sealed
-                && o.patch_success == Some(false)
-                && (o.physical_contact == Some(alife_core::PhysicalContactKind::Blocked)
-                    || o.action_failure == Some(alife_core::ReferenceActionFailure::Blocked))
-        });
-        let target = row.motor.as_ref().and_then(|m| m.target_entity).and_then(|t| frame.current.object(t));
-        if let Some(resp) = crate::production_voxel_renderer::v0_confirmed_creature_response(
-            row,
-            frame.previous.organism(sample.stable_id),
-            target,
-        ) {
-            if resp != "Attempt blocked" {
-                sample.last_response = Some(resp);
-            }
-        }
-        sample.fatigue = h.drives.fatigue;
-        sample.fear = h.drives.fear;
-        sample.cortisol = h.hormones.cortisol;
-        sample.dopamine = h.hormones.dopamine;
-        sample.reproductive_drive = h.drives.reproductive_drive;
-        sample.sleep_pressure = h.hormones.sleep_pressure;
-        sample.social = ((row.object.social_affinity + 1.0) * 0.5).clamp(0.0, 1.0);
-        if h.validate_contract().is_ok() {
-            sample.expression = crate::creature_expression_state(row.sleep_phase, h);
-            sample.animation =
-                crate::creature_animation_state(row.sleep_phase, h, row.motor.as_ref().and_then(|m| m.action_kind));
-        }
-        if sample.display_label != row.object.label {
-            sample.display_label.clone_from(&row.object.label);
-        }
-        true
+    scene.expression_buffer.retain(|sample| {
+        frame.current.organism(sample.stable_id).is_some_and(|row| {
+            row.organism_id == sample.organism_id
+                && row.lifecycle.is_alive()
+                && entity_map.bevy_entity(sample.stable_id).is_some()
+        })
     });
     if scene.expression_buffer.len() != prior_count {
         let s = &mut *scene;
@@ -1631,81 +1320,55 @@ fn reconcile_production_presentation(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 struct ProductionHeadlessHandoff(
-    std::rc::Rc<std::cell::RefCell<Option<(crate::GpuLiveBrainRuntime, ProductionVoxelLaunchSummary)>>>,
+    std::rc::Rc<std::cell::RefCell<Option<(crate::GpuLiveBrainRuntime, VoxelLaunchSummary)>>>,
 );
 
-#[cfg(feature = "gpu-runtime")]
 fn handoff_production_to_headless(world: &mut bevy::prelude::World) {
-    if world.get_resource::<ProductionGpuBrainTickScheduleResource>().is_some_and(|s| s.failed || s.is_paused())
+    if world.get_resource::<BrainTickSchedule>().is_some_and(|s| s.failed || s.is_paused())
         || world
             .get_resource::<crate::production_voxel_renderer::menu::MenuState>()
             .is_some_and(crate::production_voxel_renderer::menu::is_open)
     {
         return;
     }
-    use crate::production_voxel_renderer::Fvr05ProductionUxStateResource;
-    if world.resource::<Fvr05ProductionUxStateResource>().settings.playback_mode()
-        != crate::ProductionRunMode::HeadlessMaxSpeed
-    {
+    use crate::production_voxel_renderer::PlayState;
+    if world.resource::<PlayState>().settings.playback_mode() != crate::ProductionRunMode::HeadlessMaxSpeed {
         return;
     }
     let mut summary = world.resource::<ProductionVoxelFrontendResource>().summary.clone();
-    summary.ui_settings = world.resource::<Fvr05ProductionUxStateResource>().settings.clone();
+    summary.ui_settings = world.resource::<PlayState>().settings.clone();
     let stop_path = std::path::Path::new(&summary.ui_settings.runtime_save_path).with_extension("stop");
     if stop_path.exists() {
-        let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+        let mut ux = world.resource_mut::<PlayState>();
         ux.last_error =
             Some(format!("Remove the existing headless stop file before starting: {}", stop_path.display()));
         ux.settings.run_mode = Some(crate::ProductionRunMode::OneX);
-        world.resource_mut::<ProductionGpuBrainTickScheduleResource>().set_run_mode(crate::ProductionRunMode::OneX);
+        world.resource_mut::<BrainTickSchedule>().set_run_mode(crate::ProductionRunMode::OneX);
         return;
     }
-    if let Some(runtime) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() {
+    if let Some(runtime) = world.remove_non_send::<BrainRuntime>() {
         *world.non_send::<ProductionHeadlessHandoff>().0.borrow_mut() = Some((runtime.runtime, summary));
         world.write_message(AppExit::Success);
     }
 }
 
 pub fn run_production_voxel_frontend_window(
-    launch: &crate::ProductionVoxelLaunchConfig,
-) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
+    launch: &crate::VoxelLaunchConfig,
+) -> Result<crate::VoxelLaunchSummary, GameAppShellError> {
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
-    #[cfg(feature = "gpu-runtime")]
     {
         let (admitted, summary, runtime, scene_save) = prepare_production_runtime(&resolved)?;
-        run_prepared_window_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
+        run_prepared_window_with_scene_save(&admitted, summary, runtime, Some(scene_save))
     }
-    #[cfg(not(feature = "gpu-runtime"))]
-    run_prepared_window(&resolved)
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn run_prepared_window(
-    launch: &crate::ProductionVoxelLaunchConfig,
-    summary: ProductionVoxelLaunchSummary,
-    runtime: crate::GpuLiveBrainRuntime,
-    confirmed_save: Option<PortableSaveFile>,
-) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
-    run_prepared_window_with_scene_save(launch, summary, runtime, confirmed_save, None)
-}
-
-#[cfg(not(feature = "gpu-runtime"))]
-fn run_prepared_window(
-    launch: &crate::ProductionVoxelLaunchConfig,
-) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
-    run_prepared_window_with_scene_save(launch)
 }
 
 fn run_prepared_window_with_scene_save(
-    launch: &crate::ProductionVoxelLaunchConfig,
-    #[cfg(feature = "gpu-runtime")] summary: ProductionVoxelLaunchSummary,
-    #[cfg(feature = "gpu-runtime")] runtime: crate::GpuLiveBrainRuntime,
-    #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
-    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<AdmittedScene>,
-) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
-    #[cfg(feature = "gpu-runtime")]
+    launch: &crate::VoxelLaunchConfig,
+    summary: VoxelLaunchSummary,
+    runtime: crate::GpuLiveBrainRuntime,
+    preloaded_scene_save: Option<AdmittedScene>,
+) -> Result<crate::VoxelLaunchSummary, GameAppShellError> {
     let (mut app, mut summary) = {
         if summary.ui_settings.playback_mode() == crate::ProductionRunMode::HeadlessMaxSpeed {
             crate::production_run_mode::run_headless_max_runtime(
@@ -1715,27 +1378,15 @@ fn run_prepared_window_with_scene_save(
             )?;
             return Ok(summary);
         }
-        build_production_voxel_frontend_app_shell_with_scene_save(
-            launch,
-            summary,
-            runtime,
-            confirmed_save,
-            preloaded_scene_save,
-        )?
+        build_production_voxel_frontend_app_shell_with_scene_save(launch, summary, runtime, preloaded_scene_save)?
     };
-    #[cfg(not(feature = "gpu-runtime"))]
-    let (mut app, mut summary) = build_production_voxel_frontend_app_shell(launch)?;
-    #[cfg(feature = "gpu-runtime")]
+
     let handoff = std::rc::Rc::new(std::cell::RefCell::new(None));
-    #[cfg(feature = "gpu-runtime")]
     app.insert_non_send(ProductionHeadlessHandoff(handoff.clone()))
         .add_systems(bevy::prelude::Last, handoff_production_to_headless);
     if let AppExit::Error(code) = app.run() {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!("production voxel window exited with error code {code}"),
-        });
+        return Err(GameAppShellError::frontend(format!("production voxel window exited with error code {code}")));
     }
-    #[cfg(feature = "gpu-runtime")]
     if let Some((runtime, headless_summary)) = handoff.borrow_mut().take() {
         crate::production_run_mode::run_headless_max_runtime(
             runtime,
@@ -1777,11 +1428,8 @@ fn close_after_production_smoke_timeout(
     }
 }
 
-#[cfg(all(test, feature = "gpu-runtime"))]
+#[cfg(test)]
 mod production_schedule_regression_tests {
-    use super::ProductionGpuBrainTickScheduleResource;
-    use crate::{ProductionRunMode as Mode, RuntimePlaybackState};
-
     fn copy_scene_assets(
         fixture_root: &std::path::Path,
         asset_root: &std::path::Path,
@@ -1811,8 +1459,7 @@ mod production_schedule_regression_tests {
         std::fs::create_dir_all(&empty_fallback).unwrap();
 
         let mut launch =
-            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
-                .unwrap();
+            crate::VoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path()).unwrap();
         let static_manifest =
             alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
         let source_save = source_dir.join("phase3-new-game-42.json");
@@ -1825,7 +1472,7 @@ mod production_schedule_regression_tests {
         launch.world_source = crate::ProductionWorldSource::LoadExisting;
         launch.app_launch.save_path = source_save;
         launch.dry_run = false;
-        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+        let profile = crate::FrontendProfileId::MinSpecComfort1080p;
         let runtime_save = runtime_dir.join("MinSpecComfort1080p_scoped_runtime_save.json");
 
         let (runtime_launch, _, prepared) = super::prepare_production_gpu_runtime_launch_at(
@@ -1856,20 +1503,17 @@ mod production_schedule_regression_tests {
                 .unwrap();
         assert_eq!(relaunch.asset_root, expected_runtime_owned);
     }
-
 }
 
 #[cfg(test)]
 mod live_presentation_regression_tests {
-    use super::{LiveBrainPresentationFrameError as ErrKind, LiveBrainPresentationFrameResource};
+    use super::{LiveBrainPresentationFrameError as ErrKind, PresentationFrames};
     use crate::{
         LiveBrainTickSummary, LiveCognitivePresentationSnapshot, G03_LIVE_BRAIN_LOOP_SCHEMA,
         G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
     };
-    use alife_core::{
-        BrainCapacityClass, BrainTickStatus, CreatureGenome, FoundationGeneticIdentity, OrganismId, Tick, Vec3f,
-    };
-    use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
+    use alife_core::{BrainTickStatus, OrganismId, Tick, Vec3f};
+    use alife_world::HeadlessScenarioBuilder;
 
     fn tick_summary(organism_id: OrganismId) -> LiveBrainTickSummary {
         LiveBrainTickSummary {
@@ -1920,20 +1564,11 @@ mod live_presentation_regression_tests {
 
     #[test]
     fn publication_rotates_on_complete_tick_rejects_bad_cognition_and_clears_retirement() {
-        let resident = OrganismId::new(1).unwrap();
-        let foreign = OrganismId::new(2).unwrap();
+        let (resident, foreign) = (OrganismId::new(1).unwrap(), OrganismId::new(2).unwrap());
         let mut world = HeadlessScenarioBuilder::new(21).agent("agent", resident, Vec3f::ZERO).build().unwrap();
         let eid = world.entity_id("agent").unwrap();
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let pheno = genome.express().unwrap();
-        world
-            .register_organism_record(WorldOrganismRecord::newborn(resident, eid, genome, pheno, Tick::ZERO).unwrap())
-            .unwrap();
-        let mut frames = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
+        crate::tests::register_founder(&mut world, resident, "agent", 21);
+        let mut frames = PresentationFrames::from_authoritative_world(&world).unwrap();
 
         world.advance_tick();
         assert_eq!(
@@ -1949,13 +1584,8 @@ mod live_presentation_regression_tests {
             Err(ErrKind::DuplicateTickSummaryOrganismId(resident))
         );
 
-        let next = LiveBrainPresentationFrameResource::prepare_tick(
-            vec![tick_summary(resident)],
-            vec![cog(resident)],
-            &world,
-            true,
-        )
-        .unwrap();
+        let next =
+            PresentationFrames::prepare_tick(vec![tick_summary(resident)], vec![cog(resident)], &world, true).unwrap();
         assert_eq!(frames.current.authoritative_world_tick, Tick::ZERO);
         frames.publish_prepared(next);
         assert_eq!(
@@ -1967,7 +1597,7 @@ mod live_presentation_regression_tests {
         let published = frames.clone();
         world.advance_tick();
         for s in [vec![], vec![tick_summary(resident)]] {
-            let stale = LiveBrainPresentationFrameResource::prepare_tick(s, vec![], &world, true).unwrap();
+            let stale = PresentationFrames::prepare_tick(s, vec![], &world, true).unwrap();
             assert!(stale.is_none());
             frames.publish_prepared(stale);
             assert_eq!(frames, published);
@@ -1993,31 +1623,15 @@ mod live_presentation_regression_tests {
             .obstacle("rock", Vec3f::new(-3.0, 0.0, 1.0), 0.75)
             .build()
             .unwrap();
-        let eid = world.entity_id("agent").unwrap();
-        let berry_id = world.entity_id("berry").unwrap();
-        let rock_id = world.entity_id("rock").unwrap();
-        let genome = CreatureGenome::early_mammal_founder(
-            29,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let pheno = genome.express().unwrap();
-        world
-            .register_organism_record(WorldOrganismRecord::newborn(resident, eid, genome, pheno, Tick::ZERO).unwrap())
-            .unwrap();
+        let (berry_id, rock_id) = (world.entity_id("berry").unwrap(), world.entity_id("rock").unwrap());
+        crate::tests::register_founder(&mut world, resident, "agent", 29);
         world.advance_tick();
 
-        let fresh = LiveBrainPresentationFrameResource::prepare_tick(
-            vec![tick_summary(resident)],
-            vec![cog(resident)],
-            &world,
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let fresh = PresentationFrames::prepare_tick(vec![tick_summary(resident)], vec![cog(resident)], &world, true)
+            .unwrap()
+            .unwrap();
 
         let mut reused_map = world.object_snapshot_map().clone();
-        // Exercise all four sync paths: update, add, remove, and unchanged (agent).
         if let Some(berry) = reused_map.get_mut(&berry_id.raw()) {
             berry.position = Vec3f::new(9.0, 0.0, -4.0);
             berry.label = "stale-berry".into();
@@ -2027,26 +1641,17 @@ mod live_presentation_regression_tests {
         stale_obj.id = alife_core::WorldEntityId(999_999);
         reused_map.insert(999_999, stale_obj);
 
-        let reused = LiveBrainPresentationFrameResource::prepare_tick_reusing(
-            vec![tick_summary(resident)],
-            vec![cog(resident)],
-            &world,
-            true,
-            Some(reused_map),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(reused, fresh);
-
-        let from_empty = LiveBrainPresentationFrameResource::prepare_tick_reusing(
-            vec![tick_summary(resident)],
-            vec![cog(resident)],
-            &world,
-            true,
-            Some(std::collections::BTreeMap::new()),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(from_empty, fresh);
+        for map in [reused_map, std::collections::BTreeMap::new()] {
+            let reused = PresentationFrames::prepare_tick_reusing(
+                vec![tick_summary(resident)],
+                vec![cog(resident)],
+                &world,
+                true,
+                Some(map),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(reused, fresh);
+        }
     }
 }

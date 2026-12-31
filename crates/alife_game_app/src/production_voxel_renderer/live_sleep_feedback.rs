@@ -23,8 +23,8 @@ pub(super) struct SharedAssets {
 
 fn sleeping_individual(
     frame: &LiveBrainPresentationFrame,
-    root: &ProductionCreatureAssemblyRoot,
-    visual: &Fvr04ProductionCreatureVisualMarker,
+    root: &CreatureAssemblyRoot,
+    visual: &CreatureVisualMarker,
 ) -> bool {
     let (Some(object), Some(row)) = (frame.object(root.stable_id), frame.organism(root.stable_id)) else {
         return false;
@@ -71,24 +71,18 @@ fn bubble_transform(rotation: Quat, seconds: f32, index: usize) -> Transform {
 pub(super) fn sync(
     mut commands: Commands,
     time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    ux: Option<Res<PlayState>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     roots: Query<
-        (
-            Entity,
-            &ProductionCreatureAssemblyRoot,
-            &Fvr04ProductionCreatureVisualMarker,
-            &Transform,
-            Option<&hearthling::HearthlingVisual>,
-        ),
+        (Entity, &CreatureAssemblyRoot, &CreatureVisualMarker, &Transform, Option<&hearthling::HearthlingVisual>),
         Without<SleepCue>,
     >,
-    cameras: Query<CueCamera<'_>, (With<Fvr03ProductionVoxelCamera>, Without<SleepCue>)>,
-    mut cues: Query<(Entity, &mut SleepCue, &mut Transform, &Children), Without<ProductionCreatureAssemblyRoot>>,
+    cameras: Query<CueCamera<'_>, (With<VoxelCamera>, Without<SleepCue>)>,
+    mut cues: Query<(Entity, &mut SleepCue, &mut Transform, &Children), Without<CreatureAssemblyRoot>>,
     mut bubbles: Query<
         (&SleepBubble, &mut Transform),
-        (Without<SleepCue>, Without<ProductionCreatureAssemblyRoot>, Without<Fvr03ProductionVoxelCamera>),
+        (Without<SleepCue>, Without<CreatureAssemblyRoot>, Without<VoxelCamera>),
     >,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -97,6 +91,9 @@ pub(super) fn sync(
     let paused = ux.as_ref().is_some_and(|u| u.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |u| u.animation_speed);
     let show_cues = settings.as_deref().is_none_or(|s| s.live_preview().gameplay.care_and_sleep_cues);
+    if cues.is_empty() && (!show_cues || frame.as_ref().is_some_and(|f| !f.is_changed())) {
+        return;
+    }
     let reduced_motion = settings.as_deref().is_some_and(|s| s.live_preview().accessibility.reduced_motion);
     let camera = cameras.iter().next();
 
@@ -126,7 +123,7 @@ pub(super) fn sync(
             cue.seconds = if reduced_motion {
                 0.0
             } else {
-                advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused)
+                advance_animation_phase(cue.seconds, time.delta_secs(), speed, paused)
             };
             transform.set_if_neq(pose.transform(cue.seconds));
             for child in children {
@@ -175,4 +172,3 @@ pub(super) fn sync(
             });
     }
 }
-

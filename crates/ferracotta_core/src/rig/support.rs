@@ -49,10 +49,7 @@ impl Height {
 fn heights(up: V, palette: &[Transform]) -> Vec<Height> {
     palette
         .iter()
-        .map(|pose| {
-            let [x, y, z, w] = pose.rotation;
-            Height { axis: quat_rotate([-x, -y, -z, w], up), offset: dot(pose.translation, up) }
-        })
+        .map(|pose| Height { axis: quat_rotate(quat_conj(pose.rotation), up), offset: dot(pose.translation, up) })
         .collect()
 }
 
@@ -66,18 +63,13 @@ fn height(rows: &[Height], at: V, weights: &Weights) -> f32 {
 impl GroundSurface {
     pub fn new(rig: &Rig, source: &SourceMesh, nodes: &[SpineNode]) -> Self {
         let fitted: Vec<_> = source.vertices.iter().map(|&p| source.fitted_position(p, nodes)).collect();
-        // A surface-net weld can interleave the crown and toes in the
-        // vertex buffer. Keep each joint's slices local so a raised foot
-        // cannot expand the bounds of its neighbour. The player's indices
-        // stay unchanged.
         let mut groups = vec![Vec::new(); rig.bones.len()];
         let used = source.surface_vertices();
         for (i, w) in rig.skin.iter().enumerate().take(fitted.len()) {
-            if !used[i] {
-                continue;
-            }
-            if let Some((j, _)) = w.dominant() {
-                groups[j as usize].push(i as u32);
+            if used[i] {
+                if let Some((j, _)) = w.dominant() {
+                    groups[j as usize].push(i as u32);
+                }
             }
         }
         let mut order = Vec::with_capacity(fitted.len());
@@ -85,15 +77,10 @@ impl GroundSurface {
         for mut group in groups {
             group.sort_unstable_by(|&a, &b| fitted[a as usize][1].total_cmp(&fitted[b as usize][1]));
             for indices in group.chunks(BLOCK) {
-                let mut lo = [f32::INFINITY; 3];
-                let mut hi = [f32::NEG_INFINITY; 3];
-                for &idx in indices {
+                let (lo, hi) = indices.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(l, h), &idx| {
                     let p = fitted[idx as usize];
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(p[k]);
-                        hi[k] = hi[k].max(p[k]);
-                    }
-                }
+                    (min3(l, p), max3(h, p))
+                });
                 let mut joints = Vec::new();
                 let mut seen = [false; MAX_BONES];
                 for (j, _) in indices.iter().flat_map(|&idx| rig.skin[idx as usize].iter()) {
@@ -127,8 +114,6 @@ impl GroundSurface {
         let rows = heights(up, palette);
         let mut low = f32::INFINITY;
         for block in &self.blocks {
-            // The height of a skinned point is a convex combination of
-            // heights. Include the weight normalization tolerance (1e-5).
             if low.is_finite()
                 && block.joints.iter().all(|&j| {
                     let bound = rows[j as usize].lower_bound(block);
@@ -246,31 +231,22 @@ impl Rig {
             &sampled
         };
         let mut turn = *rotation;
-        // Re-evaluate after tilting. A different toe may be supporting the pad.
         for _ in 0..3 {
             let q = quat_from_euler_xyz(turn);
-            let [x, y, z, w] = q;
-            let up = quat_rotate([-x, -y, -z, w], [0., 1., 0.]);
+            let up = quat_rotate(quat_conj(q), [0., 1., 0.]);
             let rows = heights(up, palette);
             let mut pair = [[0., f32::INFINITY, 0.]; 2];
             for (indices, foot) in paws.iter().zip(&mut pair) {
                 let mut low = f32::INFINITY;
                 for &i in indices {
-                    let p = match prepared {
-                        Some((s, _)) => s.fitted[i],
-                        None => source.fitted_position(source.vertices[i], nodes),
-                    };
+                    let p = prepared
+                        .map_or_else(|| source.fitted_position(source.vertices[i], nodes), |(s, _)| s.fitted[i]);
                     let y = if rows.is_empty() { dot(p, up) } else { height(&rows, p, &self.skin[i]) };
-                    if y >= low {
-                        continue;
+                    if y < low {
+                        low = y;
+                        let world = if palette.is_empty() { p } else { self.skin[i].deform(p, palette) };
+                        *foot = quat_rotate(q, world);
                     }
-                    low = y;
-                    let world = if palette.is_empty() {
-                        p
-                    } else {
-                        self.skin[i].iter().fold([0.; 3], |v, (j, w)| add(v, scale(palette[j as usize].point(p), w)))
-                    };
-                    *foot = quat_rotate(q, world);
                 }
             }
             let d = sub(pair[1], pair[0]);

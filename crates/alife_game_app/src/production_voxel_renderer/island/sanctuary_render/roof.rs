@@ -54,11 +54,11 @@ fn cut_rafters(
 
 /// Test the floor and the sloping roof so both high and grazing camera angles work.
 pub(super) fn cutaway(
-    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
+    cameras: Query<(&Transform, &Projection), With<VoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     (hand, dock): (Option<Res<god_hand::HandInteraction>>, Option<Res<care_dock::State>>),
-    (follow, entities): (Option<Res<Fvr04ProductionCreatureFollowResource>>, Option<Res<BevyEntityMap>>),
-    roots: Query<(&Transform, Option<&ProductionCreatureAssemblyRoot>)>,
+    (follow, entities): (Option<Res<CreatureFollow>>, Option<Res<BevyEntityMap>>),
+    roots: Query<(&Transform, Option<&CreatureAssemblyRoot>)>,
     mut roofs: Query<(&Thatch, &mut Visibility)>,
     mut frames: Query<(&Rafters, &mut VisibilityClass)>,
 ) {
@@ -73,7 +73,7 @@ pub(super) fn cutaway(
     };
     let ground = hand.as_deref().and_then(|h| care_dock::hovered_ground(dock.as_deref(), h));
     // During the Follow glide the resident can be in view before the centre
-    // ray reaches the building. Match sync_fvr04_camera_follow's live field aim.
+    // ray reaches the building. Match sync_camera_follow's live field aim.
     let followed = follow.as_deref().filter(|f| f.enabled).and_then(|f| {
         let id = f.target_stable_id?;
         let (pose, root) = roots.get(entities.as_ref()?.bevy_entity(id)?).ok()?;
@@ -231,4 +231,3 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
         }
     }
 }
-

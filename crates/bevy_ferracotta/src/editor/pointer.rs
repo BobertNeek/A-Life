@@ -87,4 +87,3 @@ pub(super) fn capture(
     // This also keeps the release bound to the gesture started by that press.
     state.pointer_edge = stream.queue.pop_front();
 }
-

@@ -8,11 +8,6 @@ use std::{
 };
 
 pub(crate) const RECORD: &str = "Ferracotta.Blueprint";
-const LEGACY_RECORD: &str = "CreatureForge.Blueprint";
-
-fn is_blueprint(keyword: &str) -> bool {
-    matches!(keyword, RECORD | LEGACY_RECORD)
-}
 pub(crate) const LIMIT: usize = 128 * 1024 * 1024;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -26,10 +21,7 @@ pub(crate) fn read_png(data: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, String
     let reader =
         png::Decoder::new_with_limits(Cursor::new(data), png::Limits { bytes: LIMIT }).read_info().map_err(err)?;
     let info = reader.info();
-    if info.width > 4096
-        || info.height > 4096
-        || info.utf8_text.iter().filter(|t| is_blueprint(&t.keyword)).count() != 1
-    {
+    if info.width > 4096 || info.height > 4096 || info.utf8_text.iter().filter(|t| t.keyword == RECORD).count() != 1 {
         return Err("Expected a Ferracotta creature card".into());
     }
     Ok(reader)
@@ -39,8 +31,7 @@ pub(crate) fn read_png(data: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, String
 /// to the compressed file, pixel dimensions and decompressed record.
 pub fn decode_card(data: &[u8]) -> Result<CreatureBlueprint, String> {
     let mut reader = read_png(data)?;
-    let mut record =
-        reader.info().utf8_text.iter().find(|t| is_blueprint(&t.keyword)).ok_or("No creature data")?.clone();
+    let mut record = reader.info().utf8_text.iter().find(|t| t.keyword == RECORD).ok_or("No creature data")?.clone();
     record.decompress_text_with_limit(LIMIT).map_err(err)?;
     let text = record.get_text().map_err(err)?;
     let n = reader.output_buffer_size().filter(|&n| n <= LIMIT).ok_or("Image too large")?;

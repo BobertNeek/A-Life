@@ -217,14 +217,3 @@ fn pose(jaws: Query<&Jaw>, drivers: Query<&Driver>, mut bones: Query<&mut Transf
         bone.set_if_neq(Transform::from_rotation(rotation).with_translation(HINGE - rotation * HINGE));
     }
 }
-
-#[cfg(test)]
-pub(super) fn bound_jaw_count(world: &mut World) -> usize {
-    world.query::<&Jaw>().iter(world).count()
-}
-
-#[cfg(test)]
-pub(super) fn bound_cache_len(world: &World) -> usize {
-    world.get_resource::<BoundMuzzles>().map_or(0, |m| m.cache.len())
-}
-

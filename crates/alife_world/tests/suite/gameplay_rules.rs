@@ -1,61 +1,17 @@
-//! Silent regression tests covering gameplay rule fixes across Play/Inspect,
-//! wildlife hazards, player hand & chimes, pressure gates, grounded sensing,
-//! terrain vision, and spatial speech.
-
+//! Regression tests for Play/Inspect, wildlife hazards, chimes, pressure gates, smell, and terrain vision.
 use alife_core::{
-    channel_command_for_action, ActionCommand, ActionId, ActionKind, ActionTarget, BiochemistryState, Confidence,
-    CreatureGenome, DurationTicks, ExperienceSequenceId, FoundationGeneticIdentity, HomeostaticSnapshot, Intensity,
-    LanguageTokenId, MotorChannel, MotorCommandBundle, NeuralEmissionFrame, OrganismId, PlayerUtterance, SensorProfile,
-    SpeechActKind, SpeechMotorPayload, Tick, UtteranceId, Vec3f, WorldEntityId, VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1,
-    VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
+    channel_command_for_action, ActionKind, ActionTarget, ExperienceSequenceId, HomeostaticSnapshot, MotorChannel,
+    MotorCommandBundle, NeuralEmissionFrame, OrganismId, SensorProfile, Vec3f, WorldEntityId,
 };
 use alife_world::{
-    island_dressing::IslandCareKind, ActionPhase, AudibleUtterance, CanonicalNewGameConfig, HeadlessActionIds,
-    HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldCommand, LocomotionLimits, SpatialSpeechBus, TerrainData,
-    WildlifeKind, WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord, WorldTerrain,
+    island_dressing::IslandCareKind, ActionPhase, HeadlessActionIds, HeadlessScenarioBuilder, WildlifeKind,
+    WorldEditorSpawnSpec, WorldObjectKind,
 };
+
+use crate::fx;
 
 const ACTOR: OrganismId = OrganismId(1);
 const PEER: OrganismId = OrganismId(2);
-
-fn register_organism(world: &mut HeadlessWorld, label: &str, id: OrganismId, seed: u64) -> WorldEntityId {
-    let entity = world.entity_id(label).unwrap();
-    let genome = CreatureGenome::early_mammal_founder(
-        seed,
-        FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
-    let biology = BiochemistryState::new(&phenotype, world.tick()).unwrap();
-    world
-        .register_organism_record(
-            WorldOrganismRecord::new(id, entity, genome, phenotype, biology, world.tick()).unwrap(),
-        )
-        .unwrap();
-    entity
-}
-
-fn structured(
-    organism: OrganismId,
-    action: ActionId,
-    kind: ActionKind,
-    target: Option<WorldEntityId>,
-) -> ActionCommand {
-    ActionCommand::structured(
-        organism,
-        action,
-        kind,
-        ActionTarget::new(target, None),
-        Intensity::new(1.0).unwrap(),
-        DurationTicks::new(1),
-        Confidence::new(1.0).unwrap(),
-        0,
-        None,
-        None,
-        None,
-    )
-    .unwrap()
-}
 
 #[test]
 fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently() {
@@ -65,19 +21,20 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
         .hazard("thorn", Vec3f::new(-0.7, 0.0, 0.0), 0.25)
         .build()
         .unwrap();
-    let actor = register_organism(&mut world, "actor", ACTOR, 0xA101);
-    let peer = register_organism(&mut world, "peer", PEER, 0xA102);
+    let actor = fx::register_founder(&mut world, 0xA101, ACTOR, "actor");
+    let peer = fx::register_founder(&mut world, 0xA102, PEER, "peer");
     let thorn = world.entity_id("thorn").unwrap();
     let ball = world.spawn_toy("ball", Vec3f::new(0.7, 0.0, 0.0), true).unwrap();
     let chime = world.spawn_toy("chime", Vec3f::new(0.0, 0.0, -0.7), false).unwrap();
 
-    // First-pickup Play on reachable mobile ball plays immediately and keeps play_stimulation under novelty=1.0.
-    let play_ball = structured(ACTOR, HeadlessActionIds::PLAY, ActionKind::Interact, Some(ball));
+    let play = |target| {
+        fx::cmd(ACTOR, HeadlessActionIds::PLAY, ActionKind::Interact, ActionTarget::new(Some(target), None), 1.0)
+    };
     let bundle = MotorCommandBundle::new(
         ACTOR,
         ExperienceSequenceId(1),
         world.tick(),
-        vec![channel_command_for_action(MotorChannel::Manipulation, &play_ball).unwrap()],
+        vec![channel_command_for_action(MotorChannel::Manipulation, &play(ball)).unwrap()],
     )
     .unwrap();
     let silent = NeuralEmissionFrame::new(world.tick(), 1, Vec::new()).unwrap();
@@ -90,43 +47,35 @@ fn play_on_first_pickup_novel_toy_fixed_toy_peer_and_hazard_behaves_consistently
             &[(ball, 1.0)],
         )
         .unwrap();
-    assert!(receipt.succeeded);
-    assert_eq!(receipt.channel_receipts[0].phase, ActionPhase::Completed);
-    assert!(receipt.body_event.play_stimulation > 0.0);
-    assert!(receipt.body_event.investigation > 0.0);
+    assert!(receipt.succeeded && receipt.channel_receipts[0].phase == ActionPhase::Completed);
+    assert!(receipt.body_event.play_stimulation > 0.0 && receipt.body_event.investigation > 0.0);
     assert_eq!(world.entity(ball).unwrap().carried_by, Some(ACTOR));
 
-    // Fixed ActivityToy Play while carrying ball succeeds directly without dropping the ball.
     world.try_advance_tick().unwrap();
-    let play_chime = structured(ACTOR, HeadlessActionIds::PLAY, ActionKind::Interact, Some(chime));
-    let chime_res = world.apply_command(&play_chime).unwrap();
-    assert!(chime_res.execution.succeeded);
-    assert_eq!(chime_res.phase, ActionPhase::Completed);
-    assert!(chime_res.body_event.play_stimulation > 0.0);
+    let chime_res = world.apply_command(&play(chime)).unwrap();
+    assert!(
+        chime_res.execution.succeeded
+            && chime_res.phase == ActionPhase::Completed
+            && chime_res.body_event.play_stimulation > 0.0
+    );
     assert_eq!(world.entity(ball).unwrap().carried_by, Some(ACTOR));
 
-    // Peer Play succeeds directly without dropping the ball, unless peer is player-held.
-    let play_peer = structured(ACTOR, HeadlessActionIds::PLAY, ActionKind::Interact, Some(peer));
-    let peer_res = world.apply_command(&play_peer).unwrap();
-    assert!(peer_res.execution.succeeded);
-    assert_eq!(peer_res.phase, ActionPhase::Completed);
-    assert!(peer_res.body_event.social_contact > 0.0);
-
+    let peer_res = world.apply_command(&play(peer)).unwrap();
+    assert!(
+        peer_res.execution.succeeded
+            && peer_res.phase == ActionPhase::Completed
+            && peer_res.body_event.social_contact > 0.0
+    );
     world.begin_player_hold(peer).unwrap();
-    let held_peer_res = world.apply_command(&play_peer).unwrap();
-    assert!(!held_peer_res.execution.succeeded);
+    assert!(!world.apply_command(&play(peer)).unwrap().execution.succeeded);
     world.release_player_hold().unwrap();
 
-    // Play on reachable Hazard inflicts contact pain.
-    let play_hazard = structured(ACTOR, HeadlessActionIds::PLAY, ActionKind::Interact, Some(thorn));
-    let hazard_res = world.apply_command(&play_hazard).unwrap();
-    assert!(!hazard_res.execution.succeeded);
-    assert!(hazard_res.body_event.damage > 0.0);
+    let hazard_res = world.apply_command(&play(thorn)).unwrap();
+    assert!(!hazard_res.execution.succeeded && hazard_res.body_event.damage > 0.0);
 }
 
 #[test]
 fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
-    // 1. Multi-source smell saturates smoothly while preserving stronger-side gradient.
     let mut world = HeadlessScenarioBuilder::new(88_005)
         .agent("actor", ACTOR, Vec3f::ZERO)
         .food("left1", Vec3f::new(0.2, 0.0, -0.6), 1.0)
@@ -135,7 +84,7 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
         .food("right1", Vec3f::new(0.2, 0.0, 0.9), 1.0)
         .build()
         .unwrap();
-    let _ = register_organism(&mut world, "actor", ACTOR, 0xA501);
+    fx::register_founder(&mut world, 0xA501, ACTOR, "actor");
     let tick = world.tick();
     let draft = world
         .perception_frame_draft(
@@ -145,44 +94,18 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
             HomeostaticSnapshot::baseline(tick),
         )
         .unwrap();
-    let left_nostril = draft.sensory().channels.smell_chemistry[0];
-    let right_nostril = draft.sensory().channels.smell_chemistry[1];
-    assert!(
-        right_nostril > left_nostril,
-        "crowded -Z nostril ({right_nostril}) must stay strictly above +Z nostril ({left_nostril})"
-    );
-    assert!(right_nostril < 1.0, "smooth saturation above knee must not clip flat at 1.0");
-    assert!(right_nostril > 0.8, "crowded multi-source sum should cross into smooth knee");
+    let (left, right) = (draft.sensory().channels.smell_chemistry[0], draft.sensory().channels.smell_chemistry[1]);
+    assert!(right > left && right < 1.0 && right > 0.8);
 
-    // 2. Terrain vision depth fan reports deep water directly ahead.
     let mut w = HeadlessScenarioBuilder::new(88_006).agent("actor", ACTOR, Vec3f::ZERO).build().unwrap();
-    let width = 9;
-    let depth = 9;
-    let mut heights = vec![0.0_f32; width * depth];
-    for iz in 0..depth {
-        for ix in 0..width {
-            let x = -2.0 + ix as f32 * 0.5;
-            if x >= 1.0 {
-                heights[iz * width + ix] = -1.5;
-            }
-        }
-    }
-    let terrain = WorldTerrain::new(
-        TerrainData {
-            width,
-            depth,
-            origin_x: -2.0,
-            origin_z: -2.0,
-            spacing: 0.5,
-            heights,
-            obstacles: Vec::new(),
-            water_level: Some(-0.1),
-        },
-        LocomotionLimits::default(),
+    let heights =
+        (0..9).flat_map(|_| (0..9).map(|ix| if -2.0 + ix as f32 * 0.5 >= 1.0 { -1.5 } else { 0.0 })).collect();
+    w.enable_terrain_for_new_game(
+        fx::terrain_with([9, 9], [-2.0, -2.0], 0.5, heights, vec![], Some(-0.1)),
+        Vec3f::ZERO,
     )
     .unwrap();
-    w.enable_terrain_for_new_game(terrain, Vec3f::ZERO).unwrap();
-    let _ = register_organism(&mut w, "actor", ACTOR, 0xA502);
+    fx::register_founder(&mut w, 0xA502, ACTOR, "actor");
     let tv = w
         .perception_frame_draft(
             ACTOR,
@@ -191,65 +114,43 @@ fn bilateral_smell_preserves_gradient_and_terrain_vision_detects_deep_water() {
             HomeostaticSnapshot::baseline(w.tick()),
         )
         .unwrap();
-    let min_center_depth = tv.sensory().channels.visual_affordance[7].min(tv.sensory().channels.visual_affordance[8]);
-    assert!(min_center_depth < 0.5, "center vision ray must report nearby deep water, got {min_center_depth}");
+    assert!(tv.sensory().channels.visual_affordance[7].min(tv.sensory().channels.visual_affordance[8]) < 0.5);
 }
 
 #[test]
 fn pressure_gate_disarms_if_emptied_early_and_island_chime_boat_wildlife_rules_hold() {
-    // 1. Pressure gate with delay disarms if load is removed before delay elapses.
     let mut world = HeadlessScenarioBuilder::new(88_007)
         .agent("actor", ACTOR, Vec3f::new(-2.0, 0.0, 0.0))
         .obstacle("gate", Vec3f::new(3.0, 0.0, 0.0), 0.4)
         .build()
         .unwrap();
     let plate = world
-        .editor_spawn_object(WorldEditorSpawnSpec {
-            label: "plate".to_string(),
-            kind: WorldObjectKind::PressurePlate,
-            organism_id: None,
-            position: Vec3f::ZERO,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            radius: 0.5,
-            token_id: None,
-        })
+        .editor_spawn_object(WorldEditorSpawnSpec::simple("plate", WorldObjectKind::PressurePlate, Vec3f::ZERO, 0.5))
         .unwrap();
     let gate = world.entity_id("gate").unwrap();
     world.editor_link_pressure_gate_after(plate, gate, Vec3f::new(3.0, 0.0, 2.0), 0.1, 3).unwrap();
     let ball = world.spawn_toy("ball", Vec3f::ZERO, true).unwrap();
-
-    world.advance_tick(); // arms at tick 1
+    world.advance_tick();
     assert!(world.pressure_gates().find(|g| g.plate == plate).unwrap().activation.is_none());
     world.begin_player_hold(ball).unwrap();
     for _ in 0..5 {
         world.advance_tick();
     }
-    assert!(
-        world.pressure_gates().find(|g| g.plate == plate).unwrap().activation.is_none(),
-        "removed load must disarm delayed gate"
-    );
+    assert!(world.pressure_gates().find(|g| g.plate == plate).unwrap().activation.is_none());
 
-    // 2. Island world: BristleBoar/WildWaspHive spawn visible Hazard blockers, and LeafBoat holds/releases cleanly.
-    let cfg = CanonicalNewGameConfig::phase3(99_001, 1).unwrap();
-    let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(cfg.sensor_profile).unwrap();
-    let mut game = alife_world::create_canonical_new_game(&cfg, &foundation).unwrap();
+    let mut game = fx::phase3_game(99_001, 1);
     let world = &mut game.world;
     if let Some(dressing) = world.island_dressing_state() {
-        let blockers: Vec<_> = dressing
+        for animal in dressing
             .wildlife
             .iter()
             .filter(|a| matches!(a.kind, WildlifeKind::BristleBoar | WildlifeKind::WildWaspHive))
-            .collect();
-        for animal in blockers {
-            let blocker = animal.blocker.expect("boar/hive must own a real Hazard blocker");
-            let obj = world.entity(blocker).expect("wildlife hazard entity must exist");
-            assert_eq!(obj.kind, WorldObjectKind::Hazard);
-            assert!(!obj.consumed);
+        {
+            let obj = world.entity(animal.blocker.expect("wildlife blocker")).expect("hazard entity");
+            assert_eq!((obj.kind, obj.consumed), (WorldObjectKind::Hazard, false));
         }
-        if let Some((&boat_raw, _)) = dressing.care.iter().find(|(_, care)| care.kind == IslandCareKind::LeafBoat) {
-            let boat_id = WorldEntityId(boat_raw);
-            world.begin_player_hold(boat_id).unwrap();
+        if let Some((&boat_raw, _)) = dressing.care.iter().find(|(_, c)| c.kind == IslandCareKind::LeafBoat) {
+            world.begin_player_hold(WorldEntityId(boat_raw)).unwrap();
             world.release_player_hold().unwrap();
         }
     }

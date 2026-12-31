@@ -12,7 +12,6 @@ pub(super) struct MotionClock {
 
 #[derive(Clone, Copy)]
 pub(super) struct MotionStep {
-    #[cfg(feature = "gpu-runtime")]
     pub frame_seconds: f32,
     pub changed: bool,
     pub reset: bool,
@@ -49,20 +48,12 @@ impl MotionClock {
             self.elapsed = 0.0;
         }
         self.elapsed += dt;
-        MotionStep {
-            #[cfg(feature = "gpu-runtime")]
-            frame_seconds: dt,
-            changed,
-            reset,
-            committed_seconds,
-            ..self.sample(tick)
-        }
+        MotionStep { frame_seconds: dt, changed, reset, committed_seconds, ..self.sample(tick) }
     }
 
     fn sample(&self, tick: u64) -> MotionStep {
         let fraction = if self.duration > 0.0 { (self.elapsed / self.duration).min(1.0) } else { 1.0 };
         MotionStep {
-            #[cfg(feature = "gpu-runtime")]
             frame_seconds: 0.,
             committed_seconds: 0.0,
             stalled: self.elapsed - self.duration >= 0.25,
@@ -73,4 +64,3 @@ impl MotionClock {
         }
     }
 }
-

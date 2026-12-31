@@ -5,13 +5,18 @@
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
 use crate::{
-    require_current_version, ActionId, CandidateActionFamily, CandidateFeatureDigest, ExperiencePatch,
-    ExperiencePatchPhase, ExperienceSequenceId, NeuralReceptorClass, NeuralReceptorFrame, OrganismId,
-    PerceptionFrameDigest, PhenotypeHash, PreActionBrainEvidence, ScaffoldContractError, SchemaKind, SchemaVersions,
-    Tick, Validate,
+    require_current_version, ActionId, CandidateActionFamily, CandidateFeatureDigest, ContractError,
+    ContractError::LearningEvidenceMismatch, ContractResult, ExperiencePatch, ExperiencePatchPhase,
+    ExperienceSequenceId, NeuralReceptorClass, NeuralReceptorFrame, OrganismId, PerceptionFrameDigest, PhenotypeHash,
+    PreActionBrainEvidence, SchemaKind, SchemaVersions, Tick, Validate,
 };
 
 pub const NEUROMODULATORY_LANE_COUNT: usize = 8;
+
+fn validate_bounded_lanes(values: &[f32; NEUROMODULATORY_LANE_COUNT], bound: f32) -> ContractResult<()> {
+    bail_if!(values.iter().any(|v| !v.is_finite()), ContractError::NonFiniteFloat);
+    crate::reject_if(values.iter().any(|v| !(-bound..=bound).contains(v)), ContractError::ScalarOutOfRange)
+}
 
 /// Bounded biological and predictive evidence. No lane is a finished reward.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -21,27 +26,16 @@ pub struct NeuromodulatoryFrame {
 }
 
 impl NeuromodulatoryFrame {
-    pub fn try_new(lanes: [f32; NEUROMODULATORY_LANE_COUNT]) -> Result<Self, ScaffoldContractError> {
-        if lanes.iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if lanes.iter().any(|value| !(-1.0..=1.0).contains(value)) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    pub fn try_new(lanes: [f32; NEUROMODULATORY_LANE_COUNT]) -> ContractResult<Self> {
+        validate_bounded_lanes(&lanes, 1.0)?;
         Ok(Self { lanes })
     }
-    pub const fn lanes(&self) -> &[f32; NEUROMODULATORY_LANE_COUNT] {
-        &self.lanes
-    }
+    ref_getters! { lanes: &[f32; NEUROMODULATORY_LANE_COUNT] }
 }
 
 impl<'de> Deserialize<'de> for NeuromodulatoryFrame {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let lanes = <[f32; NEUROMODULATORY_LANE_COUNT]>::deserialize(deserializer)?;
-        Self::try_new(lanes).map_err(D::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_new(<[f32; NEUROMODULATORY_LANE_COUNT]>::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
@@ -53,68 +47,30 @@ pub struct PlasticityReceptorProfile {
 }
 
 impl PlasticityReceptorProfile {
-    pub fn try_new(weights: [f32; NEUROMODULATORY_LANE_COUNT]) -> Result<Self, ScaffoldContractError> {
-        if weights.iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if weights.iter().any(|value| !(-2.0..=2.0).contains(value)) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    pub fn try_new(weights: [f32; NEUROMODULATORY_LANE_COUNT]) -> ContractResult<Self> {
+        validate_bounded_lanes(&weights, 2.0)?;
         Ok(Self { weights })
     }
-    pub const fn weights(&self) -> &[f32; NEUROMODULATORY_LANE_COUNT] {
-        &self.weights
-    }
-    pub fn project(&self, frame: &NeuromodulatoryFrame) -> Result<f32, ScaffoldContractError> {
-        let scale = self.weights.iter().map(|weight| weight.abs()).sum::<f32>();
-        if !scale.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
+    ref_getters! { weights: &[f32; NEUROMODULATORY_LANE_COUNT] }
+    pub fn project(&self, frame: &NeuromodulatoryFrame) -> ContractResult<f32> {
+        let scale = self.weights.iter().map(|w| w.abs()).sum::<f32>();
+        bail_if!(!scale.is_finite(), ContractError::NonFiniteFloat);
         if scale == 0.0 {
             return Ok(0.0);
         }
-        let value = self.weights.iter().zip(frame.lanes).map(|(weight, lane)| weight * lane).sum::<f32>() / scale;
-        if !value.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
+        let value = self.weights.iter().zip(frame.lanes).map(|(w, l)| w * l).sum::<f32>() / scale;
+        bail_if!(!value.is_finite(), ContractError::NonFiniteFloat);
         Ok(value.clamp(-1.0, 1.0))
     }
 }
 
 impl<'de> Deserialize<'de> for PlasticityReceptorProfile {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let weights = <[f32; NEUROMODULATORY_LANE_COUNT]>::deserialize(deserializer)?;
-        Self::try_new(weights).map_err(D::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_new(<[f32; NEUROMODULATORY_LANE_COUNT]>::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
-/// Alias for the bounded outcome lane frame.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct NeuromodulatorSample {
-    prediction_residual: f32,
-    pain: f32,
-    homeostatic_improvement: f32,
-    frustration: f32,
-    novelty: f32,
-    frame: NeuromodulatoryFrame,
-}
-
-impl NeuromodulatorSample {
-    pub fn from_frame(frame: NeuromodulatoryFrame) -> Self {
-        let lanes = frame.lanes();
-        Self {
-            prediction_residual: lanes[0],
-            pain: lanes[1],
-            homeostatic_improvement: lanes[2],
-            frustration: lanes[3],
-            novelty: lanes[4],
-            frame,
-        }
-    }
-
+impl NeuromodulatoryFrame {
     /// Construct a sample with the canonical bounded three-factor formula.
     pub fn from_components(
         prediction_residual: f32,
@@ -122,87 +78,34 @@ impl NeuromodulatorSample {
         homeostatic_improvement: f32,
         frustration: f32,
         novelty: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let frame = NeuromodulatoryFrame::try_new([
-            prediction_residual,
-            pain,
-            homeostatic_improvement,
-            frustration,
-            novelty,
-            0.0,
-            0.0,
-            0.0,
-        ])?;
-        Ok(Self::from_frame(frame))
+    ) -> ContractResult<Self> {
+        Self::try_new([prediction_residual, pain, homeostatic_improvement, frustration, novelty, 0.0, 0.0, 0.0])
     }
     pub const fn prediction_residual(self) -> f32 {
-        self.prediction_residual
+        self.lanes[0]
     }
     pub const fn pain(self) -> f32 {
-        self.pain
+        self.lanes[1]
     }
     pub const fn homeostatic_improvement(self) -> f32 {
-        self.homeostatic_improvement
+        self.lanes[2]
     }
     pub const fn frustration(self) -> f32 {
-        self.frustration
+        self.lanes[3]
     }
     pub const fn novelty(self) -> f32 {
-        self.novelty
+        self.lanes[4]
     }
-    pub const fn frame(self) -> NeuromodulatoryFrame {
-        self.frame
-    }
-    pub fn with_biochemical_receptors(
-        mut self,
-        receptors: &NeuralReceptorFrame,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn with_biochemical_receptors(self, receptors: &NeuralReceptorFrame) -> ContractResult<Self> {
         receptors.validate_contract()?;
-        let mut lanes = *self.frame.lanes();
-        // Hormonal tone modulates a causally measured consequence; merely
-        // having baseline dopamine or cortisol is not an action's reward.
-        let appetitive = self.homeostatic_improvement.max(0.0);
+        let mut lanes = self.lanes;
+        let appetitive = self.homeostatic_improvement().max(0.0);
         let aversive =
-            (self.pain.max(0.0) + (-self.homeostatic_improvement).max(0.0) + self.frustration.max(0.0)).clamp(0.0, 1.0);
+            (self.pain().max(0.0) + (-self.homeostatic_improvement()).max(0.0) + self.frustration().max(0.0))
+                .clamp(0.0, 1.0);
         lanes[6] = appetitive * receptors.activation_for(NeuralReceptorClass::PlasticityAppetitive);
         lanes[7] = aversive * receptors.activation_for(NeuralReceptorClass::PlasticityAversive);
-        self.frame = NeuromodulatoryFrame::try_new(lanes)?;
-        Ok(self)
-    }
-}
-
-#[derive(Deserialize)]
-struct NeuromodulatorSampleWire {
-    #[serde(alias = "reward_prediction_error")]
-    prediction_residual: f32,
-    pain: f32,
-    homeostatic_improvement: f32,
-    frustration: f32,
-    novelty: f32,
-    frame: NeuromodulatoryFrame,
-}
-
-impl<'de> Deserialize<'de> for NeuromodulatorSample {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = NeuromodulatorSampleWire::deserialize(deserializer)?;
-        let sample = Self::from_frame(wire.frame);
-        if [
-            sample.prediction_residual.to_bits() == wire.prediction_residual.to_bits(),
-            sample.pain.to_bits() == wire.pain.to_bits(),
-            sample.homeostatic_improvement.to_bits() == wire.homeostatic_improvement.to_bits(),
-            sample.frustration.to_bits() == wire.frustration.to_bits(),
-            sample.novelty.to_bits() == wire.novelty.to_bits(),
-        ]
-        .into_iter()
-        .all(|matches| matches)
-        {
-            Ok(sample)
-        } else {
-            Err(D::Error::custom("neuromodulatory component projections do not match the authoritative frame"))
-        }
+        Self::try_new(lanes)
     }
 }
 
@@ -223,23 +126,21 @@ pub struct OutcomeCreditPacket {
     selected_action: ActionId,
     candidate_feature_digest: CandidateFeatureDigest,
     dispatch_generation: u64,
-    modulator: NeuromodulatorSample,
+    modulator: NeuromodulatoryFrame,
 }
 
 impl OutcomeCreditPacket {
     /// Derive credit while preserving its explicit neural execution domain.
-    pub fn from_sealed_patch(patch: &ExperiencePatch) -> Result<Self, ScaffoldContractError> {
-        patch.validate_contract().map_err(|_| ScaffoldContractError::LearningEvidenceMismatch)?;
+    pub fn from_sealed_patch(patch: &ExperiencePatch) -> ContractResult<Self> {
+        patch.validate_contract().map_err(|_| LearningEvidenceMismatch)?;
         Self::from_sealed_patch_runtime(patch)
     }
 
     /// Derive credit from an already-validated in-memory sealed patch.
-    pub fn from_sealed_patch_runtime(patch: &ExperiencePatch) -> Result<Self, ScaffoldContractError> {
-        if patch.header().phase != ExperiencePatchPhase::Sealed {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
-        let evidence =
-            patch.decision().neural_evidence().map_err(|_| ScaffoldContractError::LearningEvidenceMismatch)?;
+    pub fn from_sealed_patch_runtime(patch: &ExperiencePatch) -> ContractResult<Self> {
+        let err = LearningEvidenceMismatch;
+        bail_if!(patch.header().phase != ExperiencePatchPhase::Sealed, err);
+        let evidence = patch.decision().neural_evidence().map_err(|_| err)?;
         let pre_action_hash = match patch.pre_action().brain_evidence {
             PreActionBrainEvidence::NeuralClosedLoopGpu { phenotype_hash, frame_digest, .. }
             | PreActionBrainEvidence::NeuralClosedLoopCpu { phenotype_hash, frame_digest, .. }
@@ -247,28 +148,28 @@ impl OutcomeCreditPacket {
             {
                 phenotype_hash
             }
-            _ => return Err(ScaffoldContractError::LearningEvidenceMismatch),
+            _ => return Err(err),
         };
-        if pre_action_hash != evidence.phenotype_hash
-            || patch.header().organism_id != patch.decision().organism_id
-            || patch.header().organism_id != patch.outcome().organism_id
-            || patch.header().sequence_id != patch.decision().sequence_id
-            || patch.header().sequence_id != patch.outcome().sequence_id
-            || patch.decision().selected_action.action_id != evidence.action_id
-            || evidence.active_activation_side > 1
-            || evidence.dispatch_generation == 0
-        {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
+        bail_if!(
+            pre_action_hash != evidence.phenotype_hash
+                || patch.header().organism_id != patch.decision().organism_id
+                || patch.header().organism_id != patch.outcome().organism_id
+                || patch.header().sequence_id != patch.decision().sequence_id
+                || patch.header().sequence_id != patch.outcome().sequence_id
+                || patch.decision().selected_action.action_id != evidence.action_id
+                || evidence.active_activation_side > 1
+                || evidence.dispatch_generation == 0,
+            err
+        );
         let outcome = patch.outcome();
-        let physiology = outcome.measured_physiology.as_ref().ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+        let physiology = outcome.measured_physiology.as_ref().ok_or(err)?;
         let homeostatic_improvement =
             if crate::experience::failed_representative_with_sibling_benefit(patch.decision(), outcome) {
                 physiology.homeostatic_improvement().min(0.0)
             } else {
                 physiology.homeostatic_improvement()
             };
-        let modulator = NeuromodulatorSample::from_components(
+        let modulator = NeuromodulatoryFrame::from_components(
             outcome.prediction_error.raw(),
             physiology.aversive_value(),
             homeostatic_improvement,
@@ -308,17 +209,14 @@ impl OutcomeCreditPacket {
         selected_action: ActionId,
         candidate_feature_digest: CandidateFeatureDigest,
         dispatch_generation: u64,
-        modulator: NeuromodulatorSample,
+        modulator: NeuromodulatoryFrame,
     }
-    pub fn with_biochemical_receptors(
-        mut self,
-        receptors: &NeuralReceptorFrame,
-    ) -> Result<Self, ScaffoldContractError> {
-        if receptors.source_tick.raw() < self.originating_tick.raw()
-            || receptors.source_tick.raw() > self.outcome_tick.raw()
-        {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
+    pub fn with_biochemical_receptors(mut self, receptors: &NeuralReceptorFrame) -> ContractResult<Self> {
+        bail_if!(
+            receptors.source_tick.raw() < self.originating_tick.raw()
+                || receptors.source_tick.raw() > self.outcome_tick.raw(),
+            LearningEvidenceMismatch
+        );
         self.modulator = self.modulator.with_biochemical_receptors(receptors)?;
         Ok(self)
     }
@@ -362,77 +260,66 @@ impl LearningSequenceGuard {
         organism_id: OrganismId,
         phenotype_hash: PhenotypeHash,
         last_committed: Option<OutcomeCreditReplayKey>,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         organism_id.validate()?;
         if let Some(last) = last_committed {
             last.sequence_id.validate()?;
-            if last.organism_id != organism_id || last.phenotype_hash != phenotype_hash {
-                return Err(ScaffoldContractError::LearningEvidenceMismatch);
-            }
+            bail_if!(
+                last.organism_id != organism_id || last.phenotype_hash != phenotype_hash,
+                LearningEvidenceMismatch
+            );
         }
         Ok(Self { organism_id, phenotype_hash, last_committed })
     }
-    pub const fn last_committed(&self) -> Option<OutcomeCreditReplayKey> {
-        self.last_committed
-    }
+    copy_getters! { last_committed: Option<OutcomeCreditReplayKey> }
 
     /// Rebind the current-policy replay cursor without forgetting any committed
-    /// sequence. Historical patches keep their original identities; this cursor
-    /// is explicitly retargeted, not a fabricated new learning application.
-    /// Prepare on a clone before an irreversible policy installation.
-    pub fn rebind_phenotype(
-        &mut self,
-        expected: PhenotypeHash,
-        next: PhenotypeHash,
-    ) -> Result<(), ScaffoldContractError> {
+    /// sequence. Prepare on a clone before an irreversible policy installation.
+    pub fn rebind_phenotype(&mut self, expected: PhenotypeHash, next: PhenotypeHash) -> ContractResult<()> {
         self.organism_id.validate()?;
-        if self.phenotype_hash != expected
-            || next == PhenotypeHash([0; 4])
-            || self
-                .last_committed
-                .is_some_and(|last| last.organism_id != self.organism_id || last.phenotype_hash != expected)
-        {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
+        bail_if!(
+            self.phenotype_hash != expected
+                || next == PhenotypeHash([0; 4])
+                || self
+                    .last_committed
+                    .is_some_and(|last| last.organism_id != self.organism_id || last.phenotype_hash != expected),
+            LearningEvidenceMismatch
+        );
         if let Some(last) = &mut self.last_committed {
             last.phenotype_hash = next;
         }
         self.phenotype_hash = next;
         Ok(())
     }
-    pub fn validate_next(&self, next: OutcomeCreditReplayKey) -> Result<LearningCommitToken, ScaffoldContractError> {
+    pub fn validate_next(&self, next: OutcomeCreditReplayKey) -> ContractResult<LearningCommitToken> {
         self.organism_id.validate()?;
         next.organism_id.validate()?;
         next.sequence_id.validate()?;
-        if next.organism_id != self.organism_id || next.phenotype_hash != self.phenotype_hash {
-            return Err(ScaffoldContractError::LearningEvidenceMismatch);
-        }
-        if self.last_committed.is_some_and(|last| next.sequence_id.raw() <= last.sequence_id.raw()) {
-            return Err(ScaffoldContractError::LearningReplayRejected);
-        }
+        bail_if!(
+            next.organism_id != self.organism_id || next.phenotype_hash != self.phenotype_hash,
+            LearningEvidenceMismatch
+        );
+        bail_if!(
+            self.last_committed.is_some_and(|last| next.sequence_id.raw() <= last.sequence_id.raw()),
+            ContractError::LearningReplayRejected
+        );
         Ok(LearningCommitToken { expected_previous: self.last_committed, next })
     }
-    pub fn commit_validated(&mut self, token: LearningCommitToken) -> Result<(), ScaffoldContractError> {
-        if token.expected_previous != self.last_committed
-            || token.next.organism_id != self.organism_id
-            || token.next.phenotype_hash != self.phenotype_hash
-            || self.last_committed.is_some_and(|last| token.next.sequence_id.raw() <= last.sequence_id.raw())
-        {
-            return Err(ScaffoldContractError::LearningReplayRejected);
-        }
+    pub fn commit_validated(&mut self, token: LearningCommitToken) -> ContractResult<()> {
+        bail_if!(
+            token.expected_previous != self.last_committed
+                || token.next.organism_id != self.organism_id
+                || token.next.phenotype_hash != self.phenotype_hash
+                || self.last_committed.is_some_and(|last| token.next.sequence_id.raw() <= last.sequence_id.raw()),
+            ContractError::LearningReplayRejected
+        );
         token.next.sequence_id.validate()?;
         self.last_committed = Some(token.next);
         Ok(())
     }
 }
 
-/// Production waking fast weights are immediately effective three-factor state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FastWeightSemantics {
-    ImmediateThreeFactor,
-}
-
 /// Validate a packet's learning ABI before backend upload.
-pub fn validate_outcome_credit_schema(packet: &OutcomeCreditPacket) -> Result<(), ScaffoldContractError> {
+pub fn validate_outcome_credit_schema(packet: &OutcomeCreditPacket) -> ContractResult<()> {
     require_current_version(SchemaKind::Learning, packet.schema_version)
 }

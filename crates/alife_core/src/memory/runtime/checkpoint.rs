@@ -1,7 +1,9 @@
 //! Bounded live values reused until the next recall, concept and topology updates.
 //! These are acquired state. They never enter a founder's genome.
 use super::*;
-use crate::{CognitiveConceptView, CognitiveGapView, DriveSnapshot, SensorProfileIdentity, TrackedObjectId};
+use crate::{
+    CognitiveConceptView, CognitiveGapView, DriveSnapshot, NormalizedScalar, SensorProfileIdentity, TrackedObjectId,
+};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -22,19 +24,20 @@ impl RuntimeCognitionCheckpoint {
         self.recall.profile
     }
 
-    pub fn validate_for(&self, owner: OrganismId, tick: Tick) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for(&self, owner: OrganismId, tick: Tick) -> crate::ContractResult<()> {
+        let bad = ContractError::InvalidMemoryQuery;
         owner.validate()?;
-        if [self.last_full_recall_tick, self.last_summary_tick, self.last_topology_tick]
-            .into_iter()
-            .flatten()
-            .any(|t| t.raw() > tick.raw())
-            || self.last_summary_tick.is_some() != self.summary.is_some()
-            || self.targets.len() > crate::MAX_GROUNDED_OBJECT_SLOTS
-            || self.object_evidence.len() > crate::MAX_GROUNDED_OBJECT_SLOTS
-            || self.drives.iter().any(|d| !(0.0..=1.0).contains(d))
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(
+            [self.last_full_recall_tick, self.last_summary_tick, self.last_topology_tick]
+                .into_iter()
+                .flatten()
+                .any(|t| t.raw() > tick.raw())
+                || self.last_summary_tick.is_some() != self.summary.is_some()
+                || self.targets.len() > crate::MAX_GROUNDED_OBJECT_SLOTS
+                || self.object_evidence.len() > crate::MAX_GROUNDED_OBJECT_SLOTS
+                || self.drives.iter().any(|d| !(0.0..=1.0).contains(d)),
+            bad,
+        );
         if let Some((concept, gap)) = &self.summary {
             concept.validate_contract()?;
             gap.validate_contract()?;
@@ -44,28 +47,25 @@ impl RuntimeCognitionCheckpoint {
         }
         let recall = &self.recall;
         let Some(profile) = recall.profile else {
-            // A topology observation can precede the first intermittent recall.
-            if recall != &RuntimeMemoryRecallCache::default()
-                || self.last_full_recall_tick.is_some()
-                || self.summary.is_some()
-                || !self.targets.is_empty()
-                || !self.object_evidence.is_empty()
-            {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            bail_if!(
+                recall != &RuntimeMemoryRecallCache::default()
+                    || self.last_full_recall_tick.is_some()
+                    || self.summary.is_some()
+                    || !self.targets.is_empty()
+                    || !self.object_evidence.is_empty(),
+                bad,
+            );
             return Ok(());
         };
         profile.validate_contract()?;
-        if recall.owner != owner.raw() {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
-        if recall.entries.len() > MAX_ACTION_CANDIDATES
-            || recall.entries.len() != recall.attention.len()
-            || self.last_full_recall_tick.is_none()
-            || self.summary.is_none()
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(recall.owner != owner.raw(), ContractError::BrainOwnershipMismatch);
+        bail_if!(
+            recall.entries.len() > MAX_ACTION_CANDIDATES
+                || recall.entries.len() != recall.attention.len()
+                || self.last_full_recall_tick.is_none()
+                || self.summary.is_none(),
+            bad,
+        );
         for (index, (entry, attention)) in recall.entries.iter().zip(&recall.attention).enumerate() {
             let key = entry.key;
             ActionId(key.action).validate()?;
@@ -80,14 +80,14 @@ impl RuntimeCognitionCheckpoint {
             if let Some(emission) = entry.social_emission {
                 emission.validate_contract()?;
             }
-            if (key.target.is_some() && key.untracked_entity.is_some())
-                || usize::from(entry.context.candidate_index) != index
-                || *attention != crate::memory_query::memory_attention_evidence_for_context(key.target, &entry.context)?
-            {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            bail_if!(
+                (key.target.is_some() && key.untracked_entity.is_some())
+                    || usize::from(entry.context.candidate_index) != index
+                    || *attention
+                        != crate::memory_query::memory_attention_evidence_for_context(key.target, &entry.context)?,
+                bad,
+            );
         }
         Ok(())
     }
 }
-

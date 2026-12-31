@@ -298,6 +298,12 @@ fn remember<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, key: K, value: 
     cleared
 }
 
+fn store<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, gen: &mut u64, key: K, value: V, cap: usize) {
+    if remember(map, key, value, cap) {
+        *gen = gen.wrapping_add(1);
+    }
+}
+
 fn body_keys(bp: &CreatureBlueprint, sdf: &SpineSdf, config: MeshConfig) -> (Key, Key, MaskPatches) {
     let mut digest = blake3::Hasher::new();
     digest.update(&sdf.geometry_key(config));
@@ -468,32 +474,6 @@ fn limb_key(
 }
 
 impl CreatureMeshCache {
-    pub fn get_or_bake_body(
-        &mut self,
-        bp: &CreatureBlueprint,
-        config: MeshConfig,
-        meshes: &mut Assets<Mesh>,
-    ) -> Handle<Mesh> {
-        if !bp.design.regions.is_empty() {
-            let key = bp.visual_digest();
-            if let Some(body) = self.bodies.get(&key) {
-                return body.clone();
-            }
-            let mut field = ferracotta_core::bake_body_mesh(bp, config);
-            // `bake_body_mesh` already baked `BrushKind::Color` strokes into `field.colors`;
-            // collect finish masks (wetness, comb, grooming) without double-blending colors.
-            let painted_colors = field.colors.clone();
-            let masks = bp.design.apply_paint(&mut field);
-            field.colors = painted_colors;
-            let mesh = meshes.add(painted_skin(&field, &masks, bp));
-            if remember(&mut self.bodies, key, mesh.clone(), BODY_CACHE_CAP) {
-                self.generation = self.generation.wrapping_add(1);
-            }
-            return mesh;
-        }
-        self.body(bp, &SpineSdf::from_blueprint(bp), config, meshes, false).expect("synchronous body")
-    }
-
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -516,6 +496,13 @@ impl CreatureMeshCache {
         self.prewarm_ready.clear();
     }
 
+    fn record_no_jaw(&mut self, key: Key) {
+        if self.no_jaw.len() >= NO_JAW_CACHE_CAP {
+            self.no_jaw.clear();
+        }
+        self.no_jaw.insert(key);
+    }
+
     pub fn cached_accessory(
         &self,
         att: &ferracotta_core::ModularAttachment,
@@ -529,11 +516,11 @@ impl CreatureMeshCache {
 
     fn slot_cached(&self, slot: PrewarmSlot) -> bool {
         match slot {
-            PrewarmSlot::Body(key) => self.bodies.contains_key(&key),
-            PrewarmSlot::Limb(key) => self.limbs.contains_key(&key),
-            PrewarmSlot::Part(key) => self.parts.contains_key(&key),
-            PrewarmSlot::Jaw(key) => self.parts.contains_key(&key) || self.no_jaw.contains(&key),
-            PrewarmSlot::Fitted(key) => self.fitted.contains_key(&key),
+            PrewarmSlot::Body(k) => self.bodies.contains_key(&k),
+            PrewarmSlot::Limb(k) => self.limbs.contains_key(&k),
+            PrewarmSlot::Part(k) => self.parts.contains_key(&k),
+            PrewarmSlot::Jaw(k) => self.parts.contains_key(&k) || self.no_jaw.contains(&k),
+            PrewarmSlot::Fitted(k) => self.fitted.contains_key(&k),
         }
     }
 
@@ -557,25 +544,18 @@ impl CreatureMeshCache {
         if self.prewarm_busy() {
             return PrewarmStatus::Busy;
         }
-        let Some(pool) = bevy::tasks::AsyncComputeTaskPool::try_get() else {
-            return PrewarmStatus::Skipped;
-        };
+        let Some(pool) = bevy::tasks::AsyncComputeTaskPool::try_get() else { return PrewarmStatus::Skipped };
         if bp.validate().is_err() {
             return PrewarmStatus::Skipped;
         }
 
-        let mut scheduled = false;
-        let mut waiting = false;
-        let mut blocked_by_cap = false;
-        let mut items = Vec::new();
-        let mut seen = HashSet::new();
-        let mut sdf: Option<SpineSdf> = None;
-        let mut shared_bp: Option<Arc<CreatureBlueprint>> = None;
+        let (mut scheduled, mut waiting, mut blocked_by_cap) = (false, false, false);
+        let (mut items, mut seen, mut sdf, mut shared_bp) = (Vec::new(), HashSet::new(), None, None);
         let snapshot_bp = |slot: &mut Option<Arc<CreatureBlueprint>>| -> Arc<CreatureBlueprint> {
             slot.get_or_insert_with(|| {
-                let mut cloned = bp.clone();
-                cloned.variants = None;
-                Arc::new(cloned)
+                let mut c = bp.clone();
+                c.variants = None;
+                Arc::new(c)
             })
             .clone()
         };
@@ -613,9 +593,8 @@ impl CreatureMeshCache {
                 } else if self.jobs.contains_key(&geo) {
                     waiting = true;
                 } else if self.fields.len() + 1 < FIELD_CACHE_CAP {
-                    let snapshot = field_sdf.clone();
-                    let source = bp.design.source.clone();
-                    let bp_arc = snapshot_bp(&mut shared_bp);
+                    let (snapshot, source, bp_arc) =
+                        (field_sdf.clone(), bp.design.source.clone(), snapshot_bp(&mut shared_bp));
                     self.prewarm_field = Some((
                         geo,
                         pool.spawn(async move {
@@ -634,8 +613,7 @@ impl CreatureMeshCache {
 
         if !bp.attachments.is_empty() {
             let field_sdf = sdf.get_or_insert_with(|| SpineSdf::from_blueprint(bp));
-            let pose =
-                ferracotta_core::solve_creature_pose(bp, ferracotta_core::AnimationActivity::Idle, 0.0, 0.0, 0.0);
+            let pose = ferracotta_core::solve_creature_pose(bp, ferracotta_core::AnimationActivity::Idle, 0., 0., 0.);
             let mut limb_room = (LIMB_CACHE_CAP - 1).saturating_sub(self.limbs.len());
             let mut part_room = (PART_CACHE_CAP - 1).saturating_sub(self.parts.len());
 
@@ -647,8 +625,7 @@ impl CreatureMeshCache {
                 if let Some(chain) = &att.limb_chain {
                     for limb in pose.limbs.iter().filter(|l| l.attachment_id == att.id) {
                         let (key, scale) = limb_key(att, chain, &limb.joints, limb.mirrored, &coat);
-                        let slot = PrewarmSlot::Limb(key);
-                        if !self.limbs.contains_key(&key) && seen.insert(slot) {
+                        if !self.limbs.contains_key(&key) && seen.insert(PrewarmSlot::Limb(key)) {
                             if limb_room > 0 {
                                 limb_room -= 1;
                                 items.push(PrewarmItem::Limb {
@@ -673,8 +650,7 @@ impl CreatureMeshCache {
                 for pt in ferracotta_core::resolve_attachment_points(bp, field_sdf, &pose, att) {
                     let (key, scaled, is_painted) =
                         accessory_key(&att.part_id, att.role, pt.mirrored, &coat, Some((att, bp)));
-                    let slot = PrewarmSlot::Part(key);
-                    if !self.parts.contains_key(&key) && seen.insert(slot) {
+                    if !self.parts.contains_key(&key) && seen.insert(PrewarmSlot::Part(key)) {
                         if part_room > 0 {
                             part_room -= 1;
                             items.push(PrewarmItem::Part {
@@ -692,8 +668,10 @@ impl CreatureMeshCache {
                     }
                     if att.role == PartRole::Mouth && att.design.source.is_none() {
                         let jkey = jaw_key(att, pt.mirrored, &coat);
-                        let jslot = PrewarmSlot::Jaw(jkey);
-                        if !self.parts.contains_key(&jkey) && !self.no_jaw.contains(&jkey) && seen.insert(jslot) {
+                        if !self.parts.contains_key(&jkey)
+                            && !self.no_jaw.contains(&jkey)
+                            && seen.insert(PrewarmSlot::Jaw(jkey))
+                        {
                             if part_room > 0 {
                                 part_room -= 1;
                                 items.push(PrewarmItem::Jaw {
@@ -773,14 +751,9 @@ impl CreatureMeshCache {
             if let Some(results) = block_on(poll_once(&mut task)) {
                 for (slot, maybe_mesh) in results {
                     match (slot, maybe_mesh) {
-                        (PrewarmSlot::Jaw(key), None) => {
-                            if self.no_jaw.len() >= NO_JAW_CACHE_CAP {
-                                self.no_jaw.clear();
-                            }
-                            self.no_jaw.insert(key);
-                        }
+                        (PrewarmSlot::Jaw(key), None) => self.record_no_jaw(key),
                         (slot, Some(mesh)) => {
-                            self.prewarm_ready.push_back((slot, PrewarmPayload::Mesh(Box::new(mesh))));
+                            self.prewarm_ready.push_back((slot, PrewarmPayload::Mesh(Box::new(mesh))))
                         }
                         (_, None) => {}
                     }
@@ -799,9 +772,7 @@ impl CreatureMeshCache {
             if defer_fitted {
                 break;
             }
-            let Some((slot, payload)) = self.prewarm_ready.pop_front() else {
-                break;
-            };
+            let Some((slot, payload)) = self.prewarm_ready.pop_front() else { break };
             if self.slot_cached(slot) || !self.can_cache(slot) {
                 continue;
             }
@@ -853,9 +824,7 @@ impl CreatureMeshCache {
         }
         self.field_bakes += 1;
         let handles = install(fit_model(bp), meshes);
-        if remember(&mut self.fitted, key, handles.clone(), FITTED_CACHE_CAP) {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        store(&mut self.fitted, &mut self.generation, key, handles.clone(), FITTED_CACHE_CAP);
         Some(handles)
     }
 
@@ -863,22 +832,20 @@ impl CreatureMeshCache {
         use bevy::tasks::{block_on, poll_once};
         let mut cleared = false;
         let fitted = &mut self.fitted;
-        self.fitting.retain(|key, task| {
-            if let Some(pieces) = block_on(poll_once(task)) {
+        self.fitting.retain(|key, task| match block_on(poll_once(task)) {
+            Some(pieces) => {
                 cleared |= remember(fitted, *key, install(pieces, meshes), FITTED_CACHE_CAP);
                 false
-            } else {
-                true
             }
+            None => true,
         });
         let cache = &mut self.fields;
-        self.jobs.retain(|key, task| {
-            if let Some(field) = block_on(poll_once(task)) {
+        self.jobs.retain(|key, task| match block_on(poll_once(task)) {
+            Some(field) => {
                 cleared |= remember(cache, *key, field, FIELD_CACHE_CAP);
                 false
-            } else {
-                true
             }
+            None => true,
         });
         if cleared {
             self.generation = self.generation.wrapping_add(1);
@@ -899,11 +866,9 @@ impl CreatureMeshCache {
         }
         if !self.fields.contains_key(&geo) {
             if defer {
-                // The current key is re-checked on every poll. A late job
-                // populates the cache but can never roll the editor back.
+                // Re-checking on every poll means a late job populates the cache without rolling back the editor.
                 if !self.jobs.contains_key(&geo) && self.jobs.len() < 2 {
-                    let snapshot = sdf.clone();
-                    let source = bp.design.source.clone();
+                    let (snapshot, source) = (sdf.clone(), bp.design.source.clone());
                     self.jobs.insert(
                         geo,
                         bevy::tasks::AsyncComputeTaskPool::get()
@@ -915,28 +880,12 @@ impl CreatureMeshCache {
             }
             self.field_bakes += 1;
             let field = bake_field(sdf, bp.design.source.as_deref(), config);
-            if remember(&mut self.fields, geo, field, FIELD_CACHE_CAP) {
-                self.generation = self.generation.wrapping_add(1);
-            }
+            store(&mut self.fields, &mut self.generation, geo, field, FIELD_CACHE_CAP);
         }
         let field = self.fields.get_mut(&geo)?;
-        let mesh = finish_body_mesh(field, bp, &patches);
-        let handle = meshes.add(mesh);
-        if remember(&mut self.bodies, key, handle.clone(), BODY_CACHE_CAP) {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        let handle = meshes.add(finish_body_mesh(field, bp, &patches));
+        store(&mut self.bodies, &mut self.generation, key, handle.clone(), BODY_CACHE_CAP);
         Some(handle)
-    }
-
-    pub fn get_or_bake_part(
-        &mut self,
-        id: &str,
-        role: PartRole,
-        mirrored: bool,
-        coat: &CoatAppearance,
-        meshes: &mut Assets<Mesh>,
-    ) -> Handle<Mesh> {
-        self.accessory(id, role, mirrored, coat, None, meshes)
     }
 
     pub(crate) fn accessory(
@@ -952,11 +901,8 @@ impl CreatureMeshCache {
         if let Some(m) = self.parts.get(&key) {
             return m.clone();
         }
-        let mesh = bake_accessory_mesh(id, role, mirrored, coat, source, (scaled, is_painted));
-        let handle = meshes.add(mesh);
-        if remember(&mut self.parts, key, handle.clone(), PART_CACHE_CAP) {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        let handle = meshes.add(bake_accessory_mesh(id, role, mirrored, coat, source, (scaled, is_painted)));
+        store(&mut self.parts, &mut self.generation, key, handle.clone(), PART_CACHE_CAP);
         handle
     }
 
@@ -975,16 +921,11 @@ impl CreatureMeshCache {
             return None;
         }
         let Some(mesh) = bake_jaw_mesh(att, mirrored, coat) else {
-            if self.no_jaw.len() >= NO_JAW_CACHE_CAP {
-                self.no_jaw.clear();
-            }
-            self.no_jaw.insert(key);
+            self.record_no_jaw(key);
             return None;
         };
         let handle = meshes.add(mesh);
-        if remember(&mut self.parts, key, handle.clone(), PART_CACHE_CAP) {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        store(&mut self.parts, &mut self.generation, key, handle.clone(), PART_CACHE_CAP);
         Some(handle)
     }
 
@@ -998,8 +939,7 @@ impl CreatureMeshCache {
     ) -> Option<Handle<Mesh>> {
         let coat = if att.design.source.is_some() { *coat } else { att.coat(coat) };
         let mut h = part_key(&att.part_id, att.role, &coat, mirrored, &att.design);
-        // Imported eye sockets can point back into the parent skull.
-        // Turn the convex lid toward the outside of that socket.
+        // Imported eye sockets can point back into the parent skull; turn the convex lid outward.
         let inward = att.design.source.is_some()
             && matches!(
                 att.anchor,
@@ -1013,16 +953,15 @@ impl CreatureMeshCache {
         }
         let mut baked = if let Some(src) = &att.design.source {
             let mut lid = ferracotta_core::mesher::bake_lidded_eye("eye-round", &coat, 1.)?;
-            let mut min = Vec3::from_array(*src.vertices.first()?);
-            let mut max = min;
+            let (mut min, mut max) =
+                (Vec3::from_array(*src.vertices.first()?), Vec3::from_array(*src.vertices.first()?));
             for &v in &src.vertices {
                 let v = Vec3::from_array(v);
                 min = min.min(v);
                 max = max.max(v);
             }
             let lo = Vec3::from_array(lid.bounds_min);
-            let span = Vec3::from_array(lid.bounds_max) - lo;
-            let mut scale = (max - min).max(Vec3::splat(0.001)) / span;
+            let mut scale = (max - min).max(Vec3::splat(0.001)) / (Vec3::from_array(lid.bounds_max) - lo);
             let mut origin = min;
             if inward {
                 origin.x = max.x;
@@ -1064,9 +1003,7 @@ impl CreatureMeshCache {
         let (baked, _) = bake_attached_limb(part, chain, joints, mirrored, scale, coat);
         self.limb_bakes += 1;
         let handle = meshes.add(baked_skin_to_mesh(&baked));
-        if remember(&mut self.limbs, key, handle.clone(), LIMB_CACHE_CAP) {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        store(&mut self.limbs, &mut self.generation, key, handle.clone(), LIMB_CACHE_CAP);
         handle
     }
 
@@ -1084,4 +1021,3 @@ impl CreatureMeshCache {
         self.generation = self.generation.wrapping_add(1);
     }
 }
-

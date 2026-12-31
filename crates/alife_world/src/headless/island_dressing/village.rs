@@ -1,11 +1,10 @@
-//! Saved instances, earthworks and planting. Undo reconciles a design with
-//! the living world. It never loads an old simulation or restores a brain.
+//! Saved instances, earthworks and planting.
 use super::super::player_hand::ReleaseTo;
 use super::*;
 use crate::sanctuary::Building;
 use crate::shaping::{self as land, Brush, Relief, Span, Water};
 use crate::FoodVariety;
-use alife_core::{Vec3f, WorldEntityId};
+use alife_core::{ContractError::InvalidId, ContractResult, Vec3f, WorldEntityId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -71,17 +70,12 @@ fn produce(kind: &str) -> Option<FoodVariety> {
         _ => return None,
     })
 }
-// Only the original drop belongs to the design. Stored fruit can carry any of these labels.
 fn produce_source(label: &str) -> Option<u64> {
     if let Some(rolled) = label.strip_prefix("village-rolled-") {
         return rolled.split_once('-')?.0.parse().ok();
     }
     label.strip_prefix("village-fruit-").or_else(|| label.strip_prefix("village-picked-"))?.parse().ok()
 }
-
-// A picked crop stays identifiable after its tree changes or disappears.
-// A rolled crop also records when its source was planted. Label collisions
-// can append dashes. An ordinary satchel label alone proves nothing.
 fn gathered_label(label: &str, id: WorldEntityId) -> bool {
     let label = label.trim_end_matches('-');
     if let Some(n) = label.strip_prefix("harvest-") {
@@ -97,19 +91,14 @@ fn gathered_label(label: &str, id: WorldEntityId) -> bool {
 }
 
 impl crate::WorldObject {
-    /// This food was collected from a Shaper planting. The original drop
-    /// still under the tree and orchard or basket meals are excluded.
     pub fn is_gathered_produce(&self) -> bool {
         self.kind == WorldObjectKind::Food && gathered_label(&self.label, self.id)
     }
 }
 
-// A roll takes a world tick. Redo restores the planting tick, while a new
-// planting reusing this piece number after the roll gets its own crop.
 fn rolled_label(id: u64, p: &Piece) -> String {
     format!("village-rolled-{id}-{}", p.born)
 }
-
 fn authored(kind: &str) -> Option<&'static crate::island_dressing::IslandPlacement> {
     island_dressing().iter().find(|r| r.kind == kind)
 }
@@ -118,11 +107,9 @@ fn pond_plant(kind: &str) -> bool {
 }
 
 impl Piece {
-    /// Growth can resume at this same root when the player refills the pond.
     pub fn needs_water(&self, world: &HeadlessWorld) -> bool {
         pond_plant(&self.kind) && world.island_water_at(self.x, self.z).is_none()
     }
-
     pub fn plant(&self) -> bool {
         FLORA.contains(&self.kind.as_str())
     }
@@ -154,9 +141,7 @@ impl Piece {
         }
     }
     pub fn distance(&self, x: f32, z: f32) -> f32 {
-        let (x, z) = (x - self.x, z - self.z);
-        let (sn, cs) = self.yaw.sin_cos();
-        let [w, h] = self.extent();
+        let ((x, z), (sn, cs), [w, h]) = ((x - self.x, z - self.z), self.yaw.sin_cos(), self.extent());
         let (a, b) = ((x * cs - z * sn).abs() - w, (x * sn + z * cs).abs() - h);
         a.max(0.).hypot(b.max(0.)) + a.max(b).min(0.)
     }
@@ -189,7 +174,11 @@ impl Piece {
             })
         })
     }
+    fn valid(&self) -> bool {
+        self.x.abs() <= 450. && self.z.abs() <= 450. && self.yaw.is_finite() && (0.1..=10.).contains(&self.scale)
+    }
 }
+
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Village {
     pub pieces: BTreeMap<u64, Piece>,
@@ -243,33 +232,22 @@ fn protected_landmark(x: f32, z: f32, protect_bed_sites: bool) -> bool {
     if (x - ex).hypot(z - ez) < 1.1 {
         return true;
     }
-    // A long grade checks thousands of vertices. Only these fixed sites
-    // need checking from the full scenery manifest.
-    struct Site {
-        center: [f32; 2],
-        radius: f32,
-        bed: bool,
-    }
-    static SITES: std::sync::OnceLock<Vec<Site>> = std::sync::OnceLock::new();
+    static SITES: std::sync::OnceLock<Vec<([f32; 2], f32, bool)>> = std::sync::OnceLock::new();
     let sites = SITES.get_or_init(|| {
         island_dressing()
             .iter()
             .filter_map(|row| {
-                let radius = match row.kind.as_str() {
+                let r = match row.kind.as_str() {
                     "ancient_mother_tree" => 3.0,
                     "garden_bed_wood" => 1.5,
                     "volcanic_emberstone" => 1.1,
                     _ => return None,
                 };
-                Some(Site {
-                    center: [row.position[0], row.position[2]],
-                    radius: radius * row.scale,
-                    bed: row.kind == "garden_bed_wood",
-                })
+                Some(([row.position[0], row.position[2]], r * row.scale, row.kind == "garden_bed_wood"))
             })
             .collect()
     });
-    sites.iter().any(|s| (!s.bed || protect_bed_sites) && (x - s.center[0]).hypot(z - s.center[1]) < s.radius)
+    sites.iter().any(|&(c, r, bed)| (!bed || protect_bed_sites) && (x - c[0]).hypot(z - c[1]) < r)
 }
 fn protected_foundation(v: &Village, x: f32, z: f32, ignore_piece: Option<u64>) -> bool {
     v.pieces
@@ -278,40 +256,39 @@ fn protected_foundation(v: &Village, x: f32, z: f32, ignore_piece: Option<u64>) 
         || protected_landmark(x, z, true)
 }
 const INITIAL_STUDIO_XZ: [f32; 2] = [97.07, 179.8];
+const BED_HALF: [f32; 2] = [1.15, 0.80];
+const AUTHORED_TRUNK_RADIUS: f32 = 0.32;
 
 fn initial_studio_piece() -> Piece {
     Piece { kind: "studio".into(), x: INITIAL_STUDIO_XZ[0], z: INITIAL_STUDIO_XZ[1], yaw: 0., scale: 1., born: 0 }
 }
-
-// Raised timber rails span 2.18 x 1.50. Allow for the dowels and a little
-// lean on slopes. Both orientations of the frame have the same footprint.
-const BED_HALF: [f32; 2] = [1.15, 0.80];
-
 fn bed_center(tile: VoxelTileCoord) -> [f32; 2] {
-    // Authored beds sit at their exact site, even when off the tile center.
     static SITES: std::sync::OnceLock<BTreeMap<VoxelTileCoord, [f32; 2]>> = std::sync::OnceLock::new();
     let sites = SITES.get_or_init(|| {
         island_dressing()
             .iter()
             .filter(|r| r.kind == "garden_bed_wood")
             .map(|r| {
-                let [x, _, z] = r.position;
-                (VoxelTileCoord::new(x.floor() as i32, z.floor() as i32), [x, z])
+                (
+                    VoxelTileCoord::new(r.position[0].floor() as i32, r.position[2].floor() as i32),
+                    [r.position[0], r.position[2]],
+                )
             })
             .collect()
     });
     sites.get(&tile).copied().unwrap_or([tile.x as f32 + 0.5, tile.z as f32 + 0.5])
 }
-
-// Authored trees have solid trunks but no Village piece. Shaper erasure
-// and undo toggle them through the cleared rows instead.
-const AUTHORED_TRUNK_RADIUS: f32 = 0.32;
-
 fn authored_tree_hits_bed(row: &crate::island_dressing::IslandPlacement, [x, z]: [f32; 2]) -> bool {
     let dx = ((row.position[0] - x).abs() - BED_HALF[0]).max(0.);
     let dz = ((row.position[2] - z).abs() - BED_HALF[1]).max(0.);
     let r = AUTHORED_TRUNK_RADIUS * row.scale;
     dx * dx + dz * dz < r * r && is_tree(&row.kind)
+}
+fn brush_footprint_valid([x, z]: [f32; 2], r: f32) -> bool {
+    x.abs() < 449. && z.abs() < 449. && (0.5..=40.).contains(&r)
+}
+fn brush_valid(center: [f32; 2], r: f32, a: f32) -> bool {
+    brush_footprint_valid(center, r) && (0.01..=8.).contains(&a)
 }
 
 impl HeadlessWorld {
@@ -319,9 +296,7 @@ impl HeadlessWorld {
         if self.island_dressing_state().is_none() {
             return true;
         }
-        let [x, z] = bed_center(tile);
-        // Reserve the full footprint even while a sapling is growing.
-        let v = self.village_snapshot();
+        let ([x, z], v) = (bed_center(tile), self.village_snapshot());
         !v.pieces.values().any(|p| p.overlaps_rect([x, z], 0., BED_HALF))
             && !island_dressing()
                 .iter()
@@ -342,8 +317,6 @@ impl HeadlessWorld {
         if self.island_dressing_state().is_none() {
             return true;
         }
-        // The loose pear reaches 0.165 m from its center. Leave room for
-        // rail tilt while keeping a centered bed's 1 m front/back drops.
         const RAIL_GAP: f32 = 0.20;
         if self.ecology.orchard_beds.iter().any(|bed| {
             let [x, z] = bed_center(bed.tile);
@@ -351,8 +324,6 @@ impl HeadlessWorld {
         }) {
             return false;
         }
-        // A new fruit has no incoming path. Check just its resting disk,
-        // including the Kiln and hearth beyond their smaller object markers.
         self.terrain().is_some_and(|t| !t.surface().obstacle_at(at.x, at.z, OFFER_RADIUS))
             && self.food_offer_clears_fixtures(at, at)
             && self
@@ -384,8 +355,7 @@ impl HeadlessWorld {
         }
         Arc::new(v)
     }
-    /// Confirm a specific displayed structure against the same footprint and
-    /// nesting exceptions used by preview_piece. Never nominate a replacement.
+
     pub fn placement_blocked_by(&self, p: &Piece, moving: Option<u64>, id: u64) -> bool {
         let v = self.village_snapshot();
         let Some(q) = v.pieces.get(&id) else { return false };
@@ -403,47 +373,45 @@ impl HeadlessWorld {
 
     pub fn preview_piece(&self, p: &Piece, moving: Option<u64>) -> Result<usize, &'static str> {
         let v = self.village_snapshot();
-        let Some(t) = self.terrain() else { return Err("No terrain") };
-        if !STRUCTURES.contains(&p.kind.as_str())
-            || !p.valid()
-            || moving.is_some_and(|id| v.pieces.get(&id).is_none_or(|m| m.kind != p.kind))
-        {
-            return Err("Unknown structure");
-        }
-        if moving
-            .and_then(|id| self.entity_id(&piece_label(id, p)))
-            .and_then(|id| self.entity(id))
-            .is_some_and(|o| o.carried_by.is_some())
-        {
-            return Err("In a creature's hands");
-        }
-        let [w, h] = p.extent();
-        let (s, c) = p.yaw.sin_cos();
+        let t = self.terrain().ok_or("No terrain")?;
+        bail_if!(
+            !STRUCTURES.contains(&p.kind.as_str())
+                || !p.valid()
+                || moving.is_some_and(|id| v.pieces.get(&id).is_none_or(|m| m.kind != p.kind)),
+            "Unknown structure"
+        );
+        bail_if!(
+            moving
+                .and_then(|id| self.entity_id(&piece_label(id, p)))
+                .and_then(|id| self.entity(id))
+                .is_some_and(|o| o.carried_by.is_some()),
+            "In a creature's hands"
+        );
+        let ([w, h], (s, c)) = (p.extent(), p.yaw.sin_cos());
         for a in [-w, w] {
             for b in [-h, h] {
                 let (x, z) = (p.x + c * a + s * b, p.z - s * a + c * b);
-                if x.abs() >= 449.
-                    || z.abs() >= 449.
-                    || self.island_water_at(x, z).is_some()
-                    || t.surface().bed_height(x, z).is_none_or(|h| h <= 0.)
-                    || (p.kind != "wooden_bridge" && t.surface().obstacle_at(x, z, 0.2))
-                {
-                    return Err("Needs dry footing");
-                }
+                bail_if!(
+                    x.abs() >= 449.
+                        || z.abs() >= 449.
+                        || self.island_water_at(x, z).is_some()
+                        || t.surface().bed_height(x, z).is_none_or(|h| h <= 0.)
+                        || (p.kind != "wooden_bridge" && t.surface().obstacle_at(x, z, 0.2)),
+                    "Needs dry footing"
+                );
             }
         }
-        if p.kind != "wooden_bridge"
-            && (self.island_water_at(p.x, p.z).is_some() || t.surface().obstacle_at(p.x, p.z, 0.2))
-        {
-            return Err("Under water");
-        }
-        if v.pieces.iter().any(|(&id, q)| Some(id) != moving && !q.plant() && p.overlaps(q)) {
-            return Err("Overlaps another structure");
-        }
+        bail_if!(
+            p.kind != "wooden_bridge"
+                && (self.island_water_at(p.x, p.z).is_some() || t.surface().obstacle_at(p.x, p.z, 0.2)),
+            "Under water"
+        );
+        bail_if!(
+            v.pieces.iter().any(|(&id, q)| Some(id) != moving && !q.plant() && p.overlaps(q)),
+            "Overlaps another structure"
+        );
         let [ex, ez] = crate::sanctuary::EMBERSTONE_XZ;
-        if p.distance(ex, ez) <= 0.45 || self.overlaps_orchard(p) {
-            return Err("Protected landmark or garden");
-        }
+        bail_if!(p.distance(ex, ez) <= 0.45 || self.overlaps_orchard(p), "Protected landmark or garden");
         let mut count = 0;
         for (i, row) in island_dressing().iter().enumerate() {
             if v.cleared.contains(&i) || p.distance(row.position[0], row.position[2]) > 0.45 {
@@ -452,12 +420,14 @@ impl HeadlessWorld {
             if clearable(&row.kind) {
                 count += 1;
             }
-            if matches!(row.kind.as_str(), "ancient_mother_tree" | "volcanic_emberstone") {
-                return Err("Protected landmark or garden");
-            }
+            bail_if!(
+                matches!(row.kind.as_str(), "ancient_mother_tree" | "volcanic_emberstone"),
+                "Protected landmark or garden"
+            );
         }
         Ok(count + v.pieces.values().filter(|q| q.plant() && p.distance(q.x, q.z) < 0.45).count())
     }
+
     pub fn shape_island(&mut self, edit: Shape) -> Result<Arc<Village>, &'static str> {
         let old = self.village_snapshot();
         let mut v = (*old).clone();
@@ -499,7 +469,6 @@ impl HeadlessWorld {
                     }
                 }
                 v.pieces.retain(|_, q| !q.plant() || p.distance(q.x, q.z) >= 0.45);
-                // Move supplies a new pose, but the construction began at placement.
                 p.born = id.map_or(self.tick.raw(), |key| old.pieces[&key].born);
                 let key = id.unwrap_or_else(|| {
                     v.next += 1;
@@ -517,9 +486,7 @@ impl HeadlessWorld {
                 if !brush_valid(center, radius, strength) || !softness.is_finite() || !target.is_finite() {
                     return Err("Invalid brush");
                 }
-                if tool == Brush::Pour && v.clay <= 0. {
-                    return Err("Scoop some clay first");
-                }
+                bail_if!(tool == Brush::Pour && v.clay <= 0., "Scoop some clay first");
                 let water = Arc::make_mut(&mut v.water);
                 if !matches!(tool, Brush::Soil | Brush::Grass | Brush::Sand | Brush::Stone | Brush::Restore) {
                     water.open(t, center, radius);
@@ -538,13 +505,12 @@ impl HeadlessWorld {
             }
             Shape::Path { tool, start, end, radius } => {
                 let finish = tool.finish();
-                if (finish.is_none() && tool != Brush::Restore)
-                    || !brush_footprint_valid(start, radius)
-                    || !brush_footprint_valid(end, radius)
-                {
-                    return Err("Invalid path");
-                }
-                // A path only edits the finish, even on a protected foundation.
+                bail_if!(
+                    (finish.is_none() && tool != Brush::Restore)
+                        || !brush_footprint_valid(start, radius)
+                        || !brush_footprint_valid(end, radius),
+                    "Invalid path"
+                );
                 let (a, b) = if start < end { (start, end) } else { (end, start) };
                 let mut edits = land::segment_samples(a, b, radius);
                 edits.retain(|&(k, d, _)| d < radius && old.terrain.finish.get(&k).copied() != finish);
@@ -556,23 +522,22 @@ impl HeadlessWorld {
                 }
                 let map = &mut Arc::make_mut(&mut v.terrain).finish;
                 for (k, _, _) in edits {
-                    if let Some(material) = finish {
-                        map.insert(k, material);
+                    if let Some(m) = finish {
+                        map.insert(k, m);
                     } else {
                         map.remove(&k);
                     }
                 }
             }
             Shape::Ramp { start, end, radius, softness } => {
-                if !brush_footprint_valid(start, radius)
-                    || !brush_footprint_valid(end, radius)
-                    || !(0. ..=1.).contains(&softness)
-                {
-                    return Err("Invalid ramp");
-                }
+                bail_if!(
+                    !brush_footprint_valid(start, radius)
+                        || !brush_footprint_valid(end, radius)
+                        || !(0. ..=1.).contains(&softness),
+                    "Invalid ramp"
+                );
                 let water = Arc::make_mut(&mut v.water);
                 let samples = land::ramp_samples(t, water, start, end, radius)?;
-                // Also protect the supporting vertices of new and moved orchard frames.
                 let beds: Vec<_> = self.ecology.orchard_beds.iter().map(|bed| bed_center(bed.tile)).collect();
                 let volume = Arc::make_mut(&mut v.terrain).sculpt_masked(
                     s,
@@ -587,9 +552,7 @@ impl HeadlessWorld {
                             })
                     },
                 );
-                if volume == 0. {
-                    return Err("No height change. Try open ground.");
-                }
+                bail_if!(volume == 0., "No height change. Try open ground.");
             }
             Shape::Grow { kind, center, radius, density, erase } => {
                 if !brush_valid(center, radius, density) || (!FLORA.contains(&kind.as_str()) && kind != "mixed") {
@@ -613,8 +576,8 @@ impl HeadlessWorld {
                     };
                     let n = (radius * radius * density * 0.65).clamp(1., 128.) as usize;
                     for i in 0..n {
-                        let angle = rand() * std::f32::consts::TAU;
-                        let r = if i == 0 { 0. } else { rand().sqrt() * radius };
+                        let (angle, r) =
+                            (rand() * std::f32::consts::TAU, if i == 0 { 0. } else { rand().sqrt() * radius });
                         let (x, z) = (center[0] + angle.cos() * r, center[1] + angle.sin() * r);
                         let species =
                             if kind == "mixed" { FLORA[(rand() * FLORA.len() as f32) as usize] } else { kind.as_str() };
@@ -636,8 +599,6 @@ impl HeadlessWorld {
                             scale: 0.78 + rand() * 0.44,
                             born: self.tick.raw(),
                         };
-                        // Use the actual beds, including moved planters. Skip only
-                        // this sample so a stroke can still plant alongside a rail.
                         if self.overlaps_orchard(&p) {
                             continue;
                         }
@@ -645,25 +606,12 @@ impl HeadlessWorld {
                         v.pieces.insert(v.next, p);
                         v.next += 1;
                     }
-                    if v.next == old.next {
-                        return Err("Needs open, suitable ground");
-                    }
+                    bail_if!(v.next == old.next, "Needs open, suitable ground");
                 }
             }
         }
         self.restore_village(Arc::new(v))?;
         Ok(old)
-    }
-}
-fn brush_footprint_valid([x, z]: [f32; 2], r: f32) -> bool {
-    x.abs() < 449. && z.abs() < 449. && (0.5..=40.).contains(&r)
-}
-fn brush_valid(center: [f32; 2], r: f32, a: f32) -> bool {
-    brush_footprint_valid(center, r) && (0.01..=8.).contains(&a)
-}
-impl Piece {
-    fn valid(&self) -> bool {
-        self.x.abs() <= 450. && self.z.abs() <= 450. && self.yaw.is_finite() && (0.1..=10.).contains(&self.scale)
     }
 }
 
@@ -727,16 +675,15 @@ impl Village {
             && self.water.depth.iter().all(|(&k, &d)| k < max_cell && (0. ..=256.).contains(&d))
     }
 }
+
 impl HeadlessWorld {
     fn village(&self) -> Option<&Village> {
         self.island_dressing_state()?.village.as_deref()
     }
-    pub(in crate::headless) fn restore_relief(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(in crate::headless) fn restore_relief(&mut self) -> ContractResult<()> {
         let Some(v) = self.island_dressing_state().and_then(|s| s.village.clone()) else { return Ok(()) };
-        if !v.valid() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let terrain = self.terrain.as_mut().ok_or(ScaffoldContractError::InvalidId)?;
+        bail_if!(!v.valid(), InvalidId);
+        let terrain = self.terrain.as_mut().ok_or(InvalidId)?;
         land::install(terrain, v.terrain.clone(), v.water.clone());
         Ok(())
     }
@@ -755,14 +702,12 @@ impl HeadlessWorld {
         super::super::island_life::shelter_at(p, [f32::MAX; 2])
     }
     pub(in crate::headless) fn is_pavilion_hearth_object(&self, object: &WorldObject) -> bool {
-        if object.label == "island-landmark-pavilion_hearth" {
-            return true;
-        }
-        self.village().is_some_and(|v| {
-            v.pieces.iter().any(|(&id, p)| {
-                p.kind == "hearth_pavilion" && !v.forming.contains_key(&id) && piece_label(id, p) == object.label
+        object.label == "island-landmark-pavilion_hearth"
+            || self.village().is_some_and(|v| {
+                v.pieces.iter().any(|(&id, p)| {
+                    p.kind == "hearth_pavilion" && !v.forming.contains_key(&id) && piece_label(id, p) == object.label
+                })
             })
-        })
     }
     pub(in crate::headless) fn village_warmth(&self, p: Vec3f, r: f32) -> bool {
         self.village().map_or_else(
@@ -786,21 +731,16 @@ impl HeadlessWorld {
         object.label = name;
     }
 
-    // Record the transfer on successful set-down, including the release
-    // inside store_held_item. A failed pickup never changes ownership.
     pub(in crate::headless) fn finish_village_pickup(&mut self, item: WorldEntityId, destination: ReleaseTo) {
         let Some(o) = self.entity(item) else { return };
         let care = self.island_care(item);
         if care.is_some_and(|c| c.kind == IslandCareKind::LeafBoat) {
-            // Resolve the approved X/Z now, before a paused save or satchel transfer.
             if let Some(y) = self.terrain().and_then(|t| Self::leaf_boat_height(t, o.position.x, o.position.z)) {
                 self.objects.get_mut(&item.raw()).unwrap().position.y = y;
             }
             return;
         }
         if let Some(care) = care.filter(|c| matches!(c.kind, IslandCareKind::Lantern | IslandCareKind::Nest)) {
-            // Like storage, carrying a finished prop away releases its footprint.
-            // A lift and release in place still belongs to the building.
             let Some(v) = self.village() else { return };
             let Some((&id, _)) = v.pieces.iter().find(|&(&id, p)| {
                 p.kind == care.kind.asset()
@@ -825,15 +765,12 @@ impl HeadlessWorld {
             self.relabel_produce(item, label);
         }
     }
-
     fn picked_produce(&self, id: u64) -> Option<WorldEntityId> {
         self.entity_id(&format!("village-picked-{id}")).filter(|&fruit| self.island_food(fruit).is_some())
     }
-
     fn has_harvest(&self, id: u64, p: &Piece) -> bool {
         self.picked_produce(id).is_some() || self.entity_id(&rolled_label(id, p)).is_some()
     }
-
     pub(super) fn produce_slot_taken(&self, label: &str) -> bool {
         produce_source(label).is_some_and(|id| {
             self.entity_id(&format!("village-fruit-{id}")).is_some()
@@ -846,12 +783,8 @@ impl HeadlessWorld {
             .island_dressing_state()
             .filter(|s| s.editing_ball.is_none() && self.player_held_object().is_none())
             .ok_or("Put down the held object first")?;
-        let mut staged = self.clone();
-        let mut v = (*design).clone();
-        let old = self.village_snapshot();
+        let (mut staged, mut v, old) = (self.clone(), (*design).clone(), self.village_snapshot());
         v.revision = old.revision.wrapping_add(1);
-        // A collected prop still owns its label, whether loose or packed.
-        // History must neither pull it back nor build a second copy.
         v.pieces.retain(|&id, p| {
             if old.pieces.contains_key(&id) || !matches!(p.kind.as_str(), "camp_lantern" | "woven_nest_bed") {
                 return true;
@@ -859,12 +792,10 @@ impl HeadlessWorld {
             let label = piece_label(id, p);
             self.entity_id(&label).is_none() && !state.satchel.values().any(|item| item.object.label == label)
         });
-        // Undoing the original placement must not give the next build the
-        // loose object's label. Ordinary removed pieces can still reuse IDs.
         if v.next < old.next {
             let live = state.care.keys().filter_map(|id| self.objects.get(id).map(|o| &o.label));
             let packed = state.satchel.values().map(|item| &item.object.label);
-            for id in live.chain(packed).filter_map(|label| label.strip_prefix("village-")?.parse::<u64>().ok()) {
+            for id in live.chain(packed).filter_map(|l| l.strip_prefix("village-")?.parse::<u64>().ok()) {
                 if id < old.next && !old.pieces.contains_key(&id) {
                     v.next = v.next.max(id + 1);
                 }
@@ -874,12 +805,7 @@ impl HeadlessWorld {
         v.forming.retain(|id, _| v.pieces.contains_key(id));
         for (&id, p) in &v.pieces {
             let current = old.pieces.get(&id);
-            // A moved footprint still has to clear beds planted since the edit.
-            if current != Some(p) && self.overlaps_orchard(p) {
-                return Err("Protected landmark or garden");
-            }
-            // Restore the pose while keeping work done since the edit. Piece
-            // numbers can be reused after undo. Plants have no Move operation.
+            bail_if!(current != Some(p) && self.overlaps_orchard(p), "Protected landmark or garden");
             let (target, live) = if p.plant() {
                 if current != Some(p) || !v.growth.contains_key(&id) {
                     continue;
@@ -897,23 +823,23 @@ impl HeadlessWorld {
                 target.remove(&id);
             }
         }
-        if old.cleared.difference(&v.cleared).any(|&i| {
-            let row = &island_dressing()[i];
-            self.ecology.orchard_beds.iter().any(|bed| authored_tree_hits_bed(row, bed_center(bed.tile)))
-        }) {
-            return Err("Protected landmark or garden");
-        }
+        bail_if!(
+            old.cleared.difference(&v.cleared).any(|&i| {
+                let row = &island_dressing()[i];
+                self.ecology.orchard_beds.iter().any(|bed| authored_tree_hits_bed(row, bed_center(bed.tile)))
+            }),
+            "Protected landmark or garden"
+        );
         v.sync_spans();
-        if !v.valid() {
-            return Err("Invalid island design");
-        }
+        bail_if!(!v.valid(), "Invalid island design");
         staged.apply_design(&old, Arc::new(v)).map_err(|_| "No safe ground nearby")?;
         *self = staged;
         Ok(())
     }
-    fn apply_design(&mut self, old: &Village, v: Arc<Village>) -> Result<(), ScaffoldContractError> {
-        let err = ScaffoldContractError::InvalidActionDecision;
-        let old_terrain = self.terrain().ok_or(ScaffoldContractError::InvalidId)?.clone();
+
+    fn apply_design(&mut self, old: &Village, v: Arc<Village>) -> ContractResult<()> {
+        let err = ContractError::InvalidActionDecision;
+        let old_terrain = self.terrain().ok_or(InvalidId)?.clone();
         self.dressing_mut().village = Some(v.clone());
         self.restore_relief()?;
         for &i in v.cleared.difference(&old.cleared) {
@@ -925,8 +851,6 @@ impl HeadlessWorld {
                 format!("island-landmark-{}-{}", row.kind, row.id)
             };
             let Some(o) = self.entity_id(&name).and_then(|id| self.entity(id)) else { continue };
-            // The label follows the fruit for regrowth. Only the drop still at
-            // its original X/Z belongs to the row, regardless of terrain height.
             if o.carried_by.is_none()
                 && !o.consumed
                 && drop.is_none_or(|(_, at)| (o.position.x, o.position.z) == (at.x, at.z))
@@ -938,7 +862,6 @@ impl HeadlessWorld {
             let row = &island_dressing()[i];
             if row.food().is_some() || row.growing_food().is_some() {
                 let name = format!("{}-food", row.id);
-                // Packed food keeps its source and resumes its own clock on release.
                 let packed = self
                     .island_dressing_state()
                     .is_some_and(|s| s.satchel.values().any(|item| item.object.label == name));
@@ -955,7 +878,11 @@ impl HeadlessWorld {
                     } else {
                         AUTHORED_TRUNK_RADIUS
                     } * row.scale;
-                    self.clear_circle_occupants(&v, [row.position[0], row.position[2]], r)?;
+                    self.clear_occupants_if(&v, |world, fixed, o| {
+                        world.is_loose_relocatable(fixed, o)
+                            && (o.position.x - row.position[0]).hypot(o.position.z - row.position[2])
+                                < r + o.radius + 0.12
+                    })?;
                     self.spawn_solid(name, row.at(), r, false)?;
                 }
             }
@@ -965,9 +892,7 @@ impl HeadlessWorld {
                 continue;
             }
             if let Some(physical) = self.entity_id(&piece_label(id, p)) {
-                if self.entity(physical).is_some_and(|o| o.carried_by.is_some()) {
-                    return Err(err);
-                }
+                bail_if!(self.entity(physical).is_some_and(|o| o.carried_by.is_some()), err);
                 self.editor_remove_object(physical)?;
             }
             if let Some(fruit) = self.entity_id(&format!("village-fruit-{id}")) {
@@ -975,8 +900,6 @@ impl HeadlessWorld {
                     self.editor_remove_object(fruit)?;
                 }
             }
-            // Undo can reuse a piece number. A harvest must neither be
-            // removed with its tree nor occupy a future plant's fruit slot.
             if let Some(fruit) = self.picked_produce(id) {
                 self.relabel_produce(fruit, format!("harvest-{}", fruit.raw()));
             }
@@ -990,16 +913,19 @@ impl HeadlessWorld {
             let pending = v.forming.contains_key(&id) || v.growth.contains_key(&id);
             if pending {
                 if let Some(physical) = self.entity_id(&piece_label(id, p)) {
-                    if self.entity(physical).is_some_and(|o| o.carried_by.is_some()) {
-                        return Err(err);
-                    }
+                    bail_if!(self.entity(physical).is_some_and(|o| o.carried_by.is_some()), err);
                     self.editor_remove_object(physical)?;
                 }
             }
             let changed = old.pieces.get(&id) != Some(p);
             let completing = !pending && (old.forming.contains_key(&id) || old.growth.contains_key(&id));
             if (!p.plant() && (changed || completing)) || (is_tree(&p.kind) && completing) {
-                self.clear_occupants(&v, p)?;
+                self.clear_occupants_if(&v, |world, fixed, o| {
+                    !fixed.contains(&o.id.raw())
+                        && !matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
+                        && world.island_care(o.id).is_none_or(|c| c.kind != IslandCareKind::LeafBoat)
+                        && p.distance(o.position.x, o.position.z) < o.radius + 0.12
+                })?;
             }
             if !pending && (changed || completing) {
                 self.activate_piece(id, p)?;
@@ -1018,7 +944,7 @@ impl HeadlessWorld {
             })
             .collect();
         self.dressing_mut().buildings = primary;
-        let shelters = self
+        let shelters: Vec<_> = self
             .island_life
             .as_ref()
             .unwrap()
@@ -1032,53 +958,33 @@ impl HeadlessWorld {
                     .map_or(b.last_position, |o| o.position);
                 (id, self.village_shelter(pos))
             })
-            .collect::<Vec<_>>();
+            .collect();
         for (id, s) in shelters {
             self.island_life.as_mut().unwrap().bodies.get_mut(&id).unwrap().shelter = s;
         }
         Ok(())
     }
-    fn spawn_solid(
-        &mut self,
-        label: String,
-        position: Vec3f,
-        radius: f32,
-        hearth: bool,
-    ) -> Result<(), ScaffoldContractError> {
-        let id = self.editor_spawn_object(WorldEditorSpawnSpec {
-            label,
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position,
-            radius,
-            nutrition: 0.,
-            hazard_pain: 0.,
-            token_id: None,
-        })?;
+    fn spawn_solid(&mut self, label: String, position: Vec3f, radius: f32, hearth: bool) -> ContractResult<()> {
+        let id =
+            self.editor_spawn_object(WorldEditorSpawnSpec::simple(label, WorldObjectKind::Obstacle, position, radius))?;
         if hearth {
             self.apply_hearth_physical_properties(id)
         } else {
             self.neutralize_island_landmark_sensory(id)
         }
     }
-    // Shaping changes the layout between ticks. Preserve editor validation
-    // and contact cleanup without leaving the edit displacement in perception.
-    pub(super) fn place_stationary(&mut self, id: WorldEntityId, pos: Vec3f) -> Result<(), ScaffoldContractError> {
+    pub(super) fn place_stationary(&mut self, id: WorldEntityId, pos: Vec3f) -> ContractResult<()> {
         self.editor_move_object(id, pos)?;
-        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        object.grounded_physical.velocity = Vec3f::ZERO;
+        self.objects.get_mut(&id.raw()).ok_or(InvalidId)?.grounded_physical.velocity = Vec3f::ZERO;
         Ok(())
     }
-    fn activate_piece(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
-        let name = piece_label(id, p);
-        let fire = p.kind == "hearth_pavilion";
+    fn activate_piece(&mut self, id: u64, p: &Piece) -> ContractResult<()> {
+        let (name, fire) = (piece_label(id, p), p.kind == "hearth_pavilion");
         let [x, z] = if fire { p.hearth() } else { [p.x, p.z] };
         let pos = Vec3f::new(x, self.terrain().unwrap().surface().height(x, z).unwrap_or(0.), z);
         if let Some(existing) = self.entity_id(&name) {
-            // Restoring a design bypasses preview. It must not teleport the
-            // physical source while its owner retains the same grip.
             if self.entity(existing).is_some_and(|o| o.carried_by.is_some()) {
-                return Err(ScaffoldContractError::InvalidActionDecision);
+                return Err(ContractError::InvalidActionDecision);
             }
             self.place_stationary(existing, pos)?;
             if let Some(c) = self.dressing_mut().care.get_mut(&existing.raw()) {
@@ -1108,8 +1014,6 @@ impl HeadlessWorld {
         }
         self.grow_produce(id, p)
     }
-    // Collect nearby footprints once per due tree, even when every landing is blocked.
-    // Movement cores alone miss roots, including those of neighboring authored trees.
     fn tree_drop_obstacles(&self, p: &Piece, reach: f32, fruit_radius: f32) -> Vec<(f32, f32, f32)> {
         let mut disks = Vec::new();
         let mut reserve = |x: f32, z: f32, radius: f32| {
@@ -1124,7 +1028,6 @@ impl HeadlessWorld {
         }
         for (i, row) in island_dressing().iter().enumerate() {
             let radius = match row.kind.as_str() {
-                // Same stone extents as orchard harvest_radius.
                 "mossy_boulder_a" => 1.67,
                 "mossy_boulder_b" => 1.96,
                 kind => root_radius(kind),
@@ -1138,67 +1041,59 @@ impl HeadlessWorld {
         }
         disks
     }
-    fn grow_produce(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
-        if let Some(variety) = produce(&p.kind) {
-            let name = format!("village-fruit-{id}");
-            if self.entity_id(&name).is_none() && !self.has_harvest(id, p) && !p.needs_water(self) {
-                let terrain = self.terrain().unwrap();
-                // Terrain walkability alone misses trunks, rocks and hearths.
-                // Only test solids when fruit is due. An obstructed site can
-                // produce on the usual retry after the obstruction is removed.
-                const FRUIT_RADIUS: f32 = 0.2;
-                let tree = p.tree();
-                let (radii, steps) = if tree {
-                    let inner = root_radius(&p.kind) * p.scale + FRUIT_RADIUS + 0.1;
-                    ([inner, inner + 0.5], 32)
-                } else {
-                    ([0.7, 1.2], 8)
-                };
-                let obstacles = tree.then(|| self.tree_drop_obstacles(p, radii[1], FRUIT_RADIUS));
-                let open = |x, z| {
-                    terrain.walkable(x, z)
-                        && terrain.surface().height(x, z).is_some_and(|y| {
-                            let at = Vec3f::new(x, y, z);
-                            if let Some(disks) = &obstacles {
-                                return disks.iter().all(|&(cx, cz, gap)| (x - cx).hypot(z - cz) > gap)
-                                    && self.island_water_at(x, z).is_none()
-                                    && self.orchard_side_clear(at);
-                            }
-                            self.objects.values().all(|o| {
-                                o.kind != WorldObjectKind::Obstacle
-                                    || o.consumed
-                                    || distance(o.position, at) > o.radius + FRUIT_RADIUS
-                            })
-                        })
-                };
-                let mut site = None;
-                'search: for radius in radii {
-                    for step in 0..steps {
-                        let angle = p.yaw + step as f32 * (std::f32::consts::TAU / steps as f32);
-                        let x = p.x + radius * angle.cos();
-                        let z = p.z + radius * angle.sin();
-                        if open(x, z) {
-                            site = Some((x, z));
-                            break 'search;
-                        }
+    fn grow_produce(&mut self, id: u64, p: &Piece) -> ContractResult<()> {
+        let Some(variety) = produce(&p.kind) else { return Ok(()) };
+        let name = format!("village-fruit-{id}");
+        if self.entity_id(&name).is_some() || self.has_harvest(id, p) || p.needs_water(self) {
+            return Ok(());
+        }
+        const FRUIT_RADIUS: f32 = 0.2;
+        let (terrain, tree) = (self.terrain().unwrap(), p.tree());
+        let (radii, steps) = if tree {
+            let inner = root_radius(&p.kind) * p.scale + FRUIT_RADIUS + 0.1;
+            ([inner, inner + 0.5], 32)
+        } else {
+            ([0.7, 1.2], 8)
+        };
+        let obstacles = tree.then(|| self.tree_drop_obstacles(p, radii[1], FRUIT_RADIUS));
+        let open = |x, z| {
+            terrain.walkable(x, z)
+                && terrain.surface().height(x, z).is_some_and(|y| {
+                    let at = Vec3f::new(x, y, z);
+                    if let Some(disks) = &obstacles {
+                        return disks.iter().all(|&(cx, cz, gap)| (x - cx).hypot(z - cz) > gap)
+                            && self.island_water_at(x, z).is_none()
+                            && self.orchard_side_clear(at);
                     }
-                }
-                if site.is_none() && !tree && open(p.x, p.z) {
-                    site = Some((p.x, p.z));
-                }
-                if let Some((x, z)) = site {
-                    self.grow_fruit(name, Vec3f::new(x, 0., z), FRUIT_RADIUS, variety)?;
+                    self.objects.values().all(|o| {
+                        o.kind != WorldObjectKind::Obstacle
+                            || o.consumed
+                            || distance(o.position, at) > o.radius + FRUIT_RADIUS
+                    })
+                })
+        };
+        let mut site = None;
+        'search: for radius in radii {
+            for step in 0..steps {
+                let angle = p.yaw + step as f32 * (std::f32::consts::TAU / steps as f32);
+                let (x, z) = (p.x + radius * angle.cos(), p.z + radius * angle.sin());
+                if open(x, z) {
+                    site = Some((x, z));
+                    break 'search;
                 }
             }
+        }
+        if site.is_none() && !tree && open(p.x, p.z) {
+            site = Some((p.x, p.z));
+        }
+        if let Some((x, z)) = site {
+            self.grow_fruit(name, Vec3f::new(x, 0., z), FRUIT_RADIUS, variety)?;
         }
         Ok(())
     }
     pub(super) fn safe_spot(&self, v: &Village, ignore: WorldEntityId, origin: Vec3f, r: f32) -> Option<Vec3f> {
         self.nearby_ground(v, ignore, origin, r, None)
     }
-
-    /// A station's center can hold a ball but would hide the newborn inside
-    /// the model. Try the opening first, then alternate sides of the door.
     pub(super) fn station_exit(&self, ball: WorldEntityId, at: Vec3f) -> Option<Vec3f> {
         let village = self.island_dressing_state()?.village.as_deref()?;
         let (_, piece) = village.pieces.iter().find(|(id, p)| {
@@ -1206,10 +1101,14 @@ impl HeadlessWorld {
                 && !village.forming.contains_key(id)
                 && p.distance(at.x, at.z) < 0.38
         })?;
-        let door = std::f32::consts::FRAC_PI_2 - piece.yaw;
-        self.nearby_ground(village, ball, Vec3f::new(piece.x, at.y, piece.z), 0.38, Some(door))
+        self.nearby_ground(
+            village,
+            ball,
+            Vec3f::new(piece.x, at.y, piece.z),
+            0.38,
+            Some(std::f32::consts::FRAC_PI_2 - piece.yaw),
+        )
     }
-
     fn nearby_ground(
         &self,
         v: &Village,
@@ -1238,23 +1137,19 @@ impl HeadlessWorld {
                     || (door.is_some() && t.surface().obstacle_at(x, z, r))
                     || v.pieces.values().any(|p| {
                         if door.is_some() && p.kind == "hearth_pavilion" {
-                            // A Kiln can stand under this open roof. Keep
-                            // the baby away from the hearth at its back.
                             let [hx, hz] = p.hearth();
                             return (x - hx).hypot(z - hz) < r + 0.83;
                         }
                         (!p.plant() || is_tree(&p.kind)) && p.distance(x, z) < r + 0.15
                     })
+                    || self.objects.values().any(|o| {
+                        o.id != ignore
+                            && !o.consumed
+                            && o.carried_by.is_none()
+                            && (carrier.is_none() || o.carried_by != carrier)
+                            && (x - o.position.x).hypot(z - o.position.z) < r + o.radius + 0.12
+                    })
                 {
-                    continue;
-                }
-                if self.objects.values().any(|o| {
-                    o.id != ignore
-                        && !o.consumed
-                        && o.carried_by.is_none()
-                        && (carrier.is_none() || o.carried_by != carrier)
-                        && (x - o.position.x).hypot(z - o.position.z) < r + o.radius + 0.12
-                }) {
                     continue;
                 }
                 return Some(Vec3f::new(x, t.surface().height(x, z)?, z));
@@ -1262,10 +1157,10 @@ impl HeadlessWorld {
         }
         None
     }
-    fn relocate(&mut self, v: &Village, id: WorldEntityId) -> Result<(), ScaffoldContractError> {
-        let o = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
+    fn relocate(&mut self, v: &Village, id: WorldEntityId) -> ContractResult<()> {
+        let o = self.entity(id).ok_or(InvalidId)?;
         let organism = o.organism_id;
-        let safe = self.safe_spot(v, id, o.position, o.radius).ok_or(ScaffoldContractError::InvalidActionDecision)?;
+        let safe = self.safe_spot(v, id, o.position, o.radius).ok_or(ContractError::InvalidActionDecision)?;
         self.place_stationary(id, safe)?;
         if let Some(org) = organism {
             let shelter = self.village_shelter(safe);
@@ -1295,103 +1190,64 @@ impl HeadlessWorld {
                 | WorldObjectKind::ActivityToy
         )
     }
-    fn clear_circle_occupants(
+    fn clear_occupants_if(
         &mut self,
         v: &Village,
-        [cx, cz]: [f32; 2],
-        radius: f32,
-    ) -> Result<(), ScaffoldContractError> {
+        matches_obj: impl Fn(&Self, &BTreeSet<u64>, &WorldObject) -> bool,
+    ) -> ContractResult<()> {
         let fixed = self.fixed_piece_entities(v);
         let editing = self.island_dressing_state().and_then(|s| s.editing_ball);
-        let ids = self
+        let held = self.player_held_object();
+        let ids: Vec<_> = self
             .objects
             .values()
             .filter(|o| {
                 !o.consumed
                     && o.carried_by.is_none()
-                    && Some(o.id) != self.player_held_object()
+                    && Some(o.id) != held
                     && Some(o.id) != editing
-                    && self.is_loose_relocatable(&fixed, o)
-                    && (o.position.x - cx).hypot(o.position.z - cz) < radius + o.radius + 0.12
+                    && matches_obj(self, &fixed, o)
             })
             .map(|o| o.id)
-            .collect::<Vec<_>>();
+            .collect();
         for id in ids {
             self.relocate(v, id)?;
         }
         Ok(())
     }
-    fn clear_occupants(&mut self, v: &Village, p: &Piece) -> Result<(), ScaffoldContractError> {
+    fn reseat_grounded(&mut self, v: &Village, old_terrain: Option<&crate::WorldTerrain>) -> ContractResult<()> {
+        let terrain = self.terrain().ok_or(InvalidId)?;
+        let (s, flood_only) = (terrain.surface(), old_terrain.is_none());
         let fixed = self.fixed_piece_entities(v);
-        let editing = self.island_dressing_state().and_then(|s| s.editing_ball);
-        let ids = self
-            .objects
-            .values()
-            .filter(|o| {
-                !o.consumed
-                    && o.carried_by.is_none()
-                    && Some(o.id) != self.player_held_object()
-                    && Some(o.id) != editing
-                    && !fixed.contains(&o.id.raw())
-                    && !matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard)
-                    && self.island_care(o.id).is_none_or(|c| c.kind != IslandCareKind::LeafBoat)
-                    && p.distance(o.position.x, o.position.z) < o.radius + 0.12
-            })
-            .map(|o| o.id)
-            .collect::<Vec<_>>();
-        for id in ids {
-            self.relocate(v, id)?;
-        }
-        Ok(())
-    }
-    fn reseat_grounded(
-        &mut self,
-        v: &Village,
-        old_terrain: Option<&crate::WorldTerrain>,
-    ) -> Result<(), ScaffoldContractError> {
-        let terrain = self.terrain().ok_or(ScaffoldContractError::InvalidId)?;
-        let s = terrain.surface();
-        let flood_only = old_terrain.is_none();
-        let fixed = self.fixed_piece_entities(v);
-        let editing = self.island_dressing_state().and_then(|s| s.editing_ball);
-        let moves = self
+        let (editing, held) = (self.island_dressing_state().and_then(|s| s.editing_ball), self.player_held_object());
+        let moves: Vec<_> = self
             .objects
             .values()
             .filter_map(|o| {
-                if o.consumed
-                    || o.carried_by.is_some()
-                    || Some(o.id) == self.player_held_object()
-                    || Some(o.id) == editing
-                {
+                if o.consumed || o.carried_by.is_some() || Some(o.id) == held || Some(o.id) == editing {
                     return None;
                 }
                 let mut pos = o.position;
-                let k = land::at(pos.x, pos.z);
-                let flood = v.water.depth.contains_key(&k);
+                let flood = v.water.depth.contains_key(&land::at(pos.x, pos.z));
                 if flood_only && !flood {
                     return None;
                 }
                 if self.island_care(o.id).is_some_and(|c| c.kind == IslandCareKind::LeafBoat) {
-                    // Both a masked dry cell and the unedited river have no
-                    // flood height. Compare their actual supports on edit/undo.
                     let y = Self::leaf_boat_height(terrain, pos.x, pos.z)?;
-                    if old_terrain.is_some_and(|old| Self::leaf_boat_height(old, pos.x, pos.z) == Some(y)) {
+                    if old_terrain.is_some_and(|old| Self::leaf_boat_height(old, pos.x, pos.z) == Some(y))
+                        || (y - pos.y).abs() <= 0.001
+                    {
                         return None;
                     }
-                    if (y - pos.y).abs() > 0.001 {
-                        pos.y = y;
-                        return Some((o.id, Some(pos)));
-                    }
-                    return None;
+                    pos.y = y;
+                    return Some((o.id, Some(pos)));
                 }
                 let contact = s.height(pos.x, pos.z)?;
                 let new_water = s.water_height_at(pos.x, pos.z);
                 let (surface_changed, became_unwalkable) = if let Some(old) = old_terrain {
                     let old_s = old.surface();
-                    let old_contact = old_s.height(pos.x, pos.z).unwrap_or(contact);
-                    let old_water = old_s.water_height_at(pos.x, pos.z);
-                    let surface_changed = (contact - old_contact).abs() > 0.001;
-                    let water_changed = match (old_water, new_water) {
+                    let surface_changed = (contact - old_s.height(pos.x, pos.z).unwrap_or(contact)).abs() > 0.001;
+                    let water_changed = match (old_s.water_height_at(pos.x, pos.z), new_water) {
                         (Some(a), Some(b)) => (a - b).abs() > 0.001,
                         (None, None) => false,
                         _ => true,
@@ -1404,10 +1260,8 @@ impl HeadlessWorld {
                 } else {
                     (false, false)
                 };
-                let loose = self.is_loose_relocatable(&fixed, o);
                 let deep_flood = flood && new_water.is_some_and(|h| h > contact + 0.22);
-                let unsafe_site = loose && (deep_flood || (!flood_only && became_unwalkable));
-                if unsafe_site {
+                if self.is_loose_relocatable(&fixed, o) && (deep_flood || (!flood_only && became_unwalkable)) {
                     return Some((o.id, None));
                 }
                 if !flood_only && surface_changed && (contact - pos.y).abs() > 0.001 {
@@ -1416,7 +1270,7 @@ impl HeadlessWorld {
                 }
                 None
             })
-            .collect::<Vec<_>>();
+            .collect();
         for (id, dest) in moves {
             if let Some(pos) = dest {
                 let organism = self.objects.get(&id.raw()).and_then(|o| o.organism_id);
@@ -1428,9 +1282,7 @@ impl HeadlessWorld {
                     }
                 }
             } else if let Err(e) = self.relocate(v, id) {
-                if !flood_only {
-                    return Err(e);
-                }
+                bail_if!(!flood_only, e);
             }
         }
         Ok(())
@@ -1440,42 +1292,36 @@ impl HeadlessWorld {
         seconds: f32,
         held: Option<u64>,
         growth: Option<([f32; 2], f32)>,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         let Some(current) = self.island_dressing_state().and_then(|s| s.village.as_ref()) else { return Ok(()) };
-        // A drained bed can stay dry for days. Avoid cloning the village
-        // every frame when there is nothing left to advance.
         if !seconds.is_finite()
             || seconds <= 0.
             || (current.forming.is_empty() && current.growth.keys().all(|id| current.pieces[id].needs_water(self)))
         {
             return Ok(());
         }
-        let mut v = (**current).clone();
-        let mut done = Vec::new();
+        let (mut v, mut done) = ((**current).clone(), Vec::new());
         for (&id, t) in &mut v.forming {
             *t += seconds / if held == Some(id) { 2.4 } else { Village::duration(&v.pieces[&id]) };
             if *t >= 1. {
-                done.push(id)
+                done.push(id);
             }
         }
         for (&id, t) in &mut v.growth {
             let p = &v.pieces[&id];
-            // The same water needed to plant a lotus or reeds must still be
-            // at the root. Draining leaves the plant and its progress intact.
             if p.needs_water(self) {
                 continue;
             }
-            let accelerated = growth.is_some_and(|([x, z], r)| (p.x - x).hypot(p.z - z) <= r);
-            *t += seconds
-                / if accelerated {
-                    1.6
-                } else if is_tree(&p.kind) {
-                    80.
-                } else {
-                    32.
-                };
+            let denom = if growth.is_some_and(|([x, z], r)| (p.x - x).hypot(p.z - z) <= r) {
+                1.6
+            } else if is_tree(&p.kind) {
+                80.
+            } else {
+                32.
+            };
+            *t += seconds / denom;
             if *t >= 1. {
-                done.push(id)
+                done.push(id);
             }
         }
         if !done.is_empty() {
@@ -1494,7 +1340,7 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    pub(super) fn advance_village(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn advance_village(&mut self) -> ContractResult<()> {
         if self.village().is_none() || !self.tick.raw().is_multiple_of(3) {
             return Ok(());
         }
@@ -1509,8 +1355,6 @@ impl HeadlessWorld {
         if (!v.water.depth.is_empty() || !v.terrain.springs.is_empty())
             && Arc::make_mut(&mut Arc::make_mut(&mut v).water).step(self.terrain().unwrap().surface())
         {
-            // A stationary Hand gets no new mouse sample. Keep both halves of
-            // the hold in step with the changing river before a save can see it.
             let floating = self.player_hold.as_ref().and_then(|hold| {
                 let p = hold.last_ground;
                 if !v.water.depth.contains_key(&land::at(p.x, p.z))
@@ -1523,11 +1367,9 @@ impl HeadlessWorld {
             self.dressing_mut().village = Some(v.clone());
             self.restore_relief()?;
             if let Some((id, p, before)) = floating {
-                let y = Self::leaf_boat_height(self.terrain().unwrap(), p.x, p.z)
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+                let y = Self::leaf_boat_height(self.terrain().unwrap(), p.x, p.z).ok_or(InvalidId)?;
                 if before != y {
-                    let o = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-                    o.position.y = y + 1.3;
+                    self.objects.get_mut(&id.raw()).ok_or(InvalidId)?.position.y = y + 1.3;
                     self.player_hold.as_mut().unwrap().last_ground.y = y;
                 }
             }
@@ -1536,8 +1378,6 @@ impl HeadlessWorld {
         Ok(())
     }
 }
-// Outer wood/root reach at ground level across the island-v2 GLB detail levels,
-// rounded up in metres at unit scale. Only used to site new loose tree fruit.
 fn root_radius(kind: &str) -> f32 {
     match kind {
         "hearth_oak" => 3.42,
@@ -1560,17 +1400,8 @@ fn is_tree(k: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{create_canonical_new_game, CanonicalNewGameConfig};
     fn world() -> HeadlessWorld {
-        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
-        let f = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
-        let mut w = create_canonical_new_game(&config, &f).unwrap().world;
-        w.enable_island_v2_for_new_game().unwrap();
-        w
-    }
-    fn reload(w: &HeadlessWorld) -> HeadlessWorld {
-        let bytes = serde_json::to_vec(&w.save_state()).unwrap();
-        HeadlessWorld::from_save_state(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+        test_island_v2_world(20261209, 4)
     }
     fn free(w: &HeadlessWorld, kind: &str) -> Piece {
         for x in 60..140 {
@@ -1583,8 +1414,11 @@ mod tests {
         }
         panic!("no site")
     }
-    fn brush(tool: Brush, p: &Piece) -> Shape {
-        Shape::Paint { tool, center: [p.x, p.z], radius: 3., strength: 0.8, softness: 0.7, target: 0. }
+    fn paint(tool: Brush, center: [f32; 2], radius: f32, strength: f32, softness: f32, target: f32) -> Shape {
+        Shape::Paint { tool, center, radius, strength, softness, target }
+    }
+    fn grow_at(kind: &str, center: [f32; 2], radius: f32) -> Shape {
+        Shape::Grow { kind: kind.into(), center, radius, density: 1., erase: false }
     }
 
     #[test]
@@ -1594,22 +1428,16 @@ mod tests {
         w.enable_island_v2_for_new_game().unwrap();
         w.tick = Tick::new(440);
         let tile = VoxelTileCoord::new(116, 83);
-        // The first tile center (116.5, 84.5) is 0.725 m south of this
-        // off-center bed, inside its 0.61..0.75 m timber rail.
         let OrchardReceipt::Picked(pear) = w.tend_orchard(tile).unwrap() else { panic!("expected a pear") };
         let at = w.entity(pear).unwrap().position;
-        assert_eq!((at.x, at.z), (116.5, 82.5));
-        assert_eq!(Some(at.y), w.terrain().unwrap().surface().height(at.x, at.z));
+        assert_eq!(((at.x, at.z), Some(at.y)), ((116.5, 82.5), w.terrain().unwrap().surface().height(at.x, at.z)));
         let bed = *w.ecology.orchard_beds.iter().find(|b| b.tile == tile).unwrap();
-        assert_eq!(bed.last_fruit, Some(pear));
-        assert!(!w.orchard_crop_clears_planter(bed, tile));
-        assert_eq!(w.player_held_object(), None);
+        assert_eq!(
+            (bed.last_fruit, w.orchard_crop_clears_planter(bed, tile), w.player_held_object()),
+            (Some(pear), false, None)
+        );
         w.begin_player_hold(pear).unwrap();
         assert_eq!(w.player_held_object(), Some(pear));
-    }
-
-    fn grow_at(kind: &str, center: [f32; 2], erase: bool) -> Shape {
-        Shape::Grow { kind: kind.into(), center, radius: 0.6, density: 1., erase }
     }
 
     #[test]
@@ -1626,11 +1454,13 @@ mod tests {
             last = Some(tile);
         }
         assert_eq!(w.ecology.orchard_beds.len(), before + 17);
-        let mut restored = reload(&w);
+        let mut restored = test_json_reload(&w);
         assert_eq!(restored.ecology.orchard_beds, w.ecology.orchard_beds);
         let last = last.unwrap();
-        let at = bed_center(last);
-        assert_eq!(restored.shape_island(grow_at("hearth_oak", at, false)), Err("Needs open, suitable ground"));
+        assert_eq!(
+            restored.shape_island(grow_at("hearth_oak", bed_center(last), 0.6)),
+            Err("Needs open, suitable ground")
+        );
         assert_eq!(restored.tend_orchard(last), Ok(OrchardReceipt::Watching));
     }
 
@@ -1639,35 +1469,22 @@ mod tests {
         let mut w = world();
         let p = free(&w, "hearth_pavilion");
         let h = w.terrain().unwrap().surface().height(p.x, p.z).unwrap();
-        w.shape_island(brush(Brush::Scoop, &p)).unwrap();
-        assert!(w.village().unwrap().clay > 0.);
-        assert!(w.terrain().unwrap().surface().height(p.x, p.z).unwrap() < h);
-        w.shape_island(brush(Brush::Pour, &p)).unwrap();
+        w.shape_island(paint(Brush::Scoop, [p.x, p.z], 3., 0.8, 0.7, 0.)).unwrap();
+        assert!(w.village().unwrap().clay > 0. && w.terrain().unwrap().surface().height(p.x, p.z).unwrap() < h);
+        w.shape_island(paint(Brush::Pour, [p.x, p.z], 3., 0.8, 0.7, 0.)).unwrap();
         assert!(w.village().unwrap().clay < 0.001);
-        let mut w = reload(&w);
-        w.shape_island(Shape::Grow {
-            kind: "lantern_pear_tree".into(),
-            center: [p.x, p.z],
-            radius: 1.,
-            density: 1.,
-            erase: false,
-        })
-        .unwrap();
+        let mut w = test_json_reload(&w);
+        w.shape_island(grow_at("lantern_pear_tree", [p.x, p.z], 1.)).unwrap();
         let id = w.village().unwrap().latest();
         w.advance_shaping(2., None, Some(([p.x, p.z], 2.))).unwrap();
         assert_eq!(w.village().unwrap().progress(id), 1.);
         assert!(w.entity_id(&format!("village-fruit-{id}")).is_some());
-        let mut paint = brush(Brush::Water, &p);
-        if let Shape::Paint { strength, .. } = &mut paint {
-            *strength = 3.;
-        }
-        w.shape_island(paint).unwrap();
+        w.shape_island(paint(Brush::Water, [p.x, p.z], 3., 3., 0.7, 0.)).unwrap();
         assert!(!w.terrain().unwrap().walkable(p.x, p.z));
-        let mut w = reload(&w);
+        let mut w = test_json_reload(&w);
         let before = w.village().unwrap().water.clone();
         w.advance_village().unwrap();
-        assert_ne!(before, w.village().unwrap().water);
-        assert!(w.village().unwrap().water.depth.len() > before.depth.len());
+        assert!(before != w.village().unwrap().water && w.village().unwrap().water.depth.len() > before.depth.len());
     }
 
     #[test]
@@ -1675,74 +1492,31 @@ mod tests {
         let mut w = world();
         let [rx, rz] = crate::SILVER_RUN_CROSSING;
         assert_eq!(w.island_water_at(rx, rz), Some(crate::IslandWater::Fresh));
-        // Build an earthen dam across the river south of the crossing (z = 138).
         let dam_z = 138.0_f32;
         for dx in [-6.0_f32, -3.0, 0.0, 3.0, 6.0, 9.0, 12.0] {
-            w.shape_island(Shape::Paint {
-                tool: Brush::Raise,
-                center: [rx + dx, dam_z],
-                radius: 2.5,
-                strength: 4.0,
-                softness: 0.7,
-                target: 0.,
-            })
-            .unwrap();
+            w.shape_island(paint(Brush::Raise, [rx + dx, dam_z], 2.5, 4.0, 0.7, 0.)).unwrap();
         }
-        // Dam crest must immediately mask the baked river as dry.
         let dam_x = rx + 4.0;
         assert_eq!(w.island_water_at(dam_x, dam_z), None);
-        let upstream_k = land::at(rx + 2.0, dam_z - 3.5);
-        let downstream_k = land::at(rx + 6.0, dam_z + 3.5);
-        let up_before = w.village().unwrap().water.depth.get(&upstream_k).copied().unwrap_or(0.);
-        let down_before = w.village().unwrap().water.depth.get(&downstream_k).copied().unwrap_or(0.);
+        let (upstream_k, downstream_k) = (land::at(rx + 2.0, dam_z - 3.5), land::at(rx + 6.0, dam_z + 3.5));
+        let depth = |w: &HeadlessWorld, k| w.village().unwrap().water.depth.get(&k).copied().unwrap_or(0.);
+        let (up_before, down_before) = (depth(&w, upstream_k), depth(&w, downstream_k));
         for _ in 0..24 {
             w.advance_village().unwrap();
         }
-        let up_after = w.village().unwrap().water.depth.get(&upstream_k).copied().unwrap_or(0.);
-        let down_after = w.village().unwrap().water.depth.get(&downstream_k).copied().unwrap_or(0.);
-        assert!(up_after >= up_before, "water should pool upstream of dam: {up_before} -> {up_after}");
-        assert!(down_after <= down_before, "downstream should not back-fill uphill: {down_before} -> {down_after}");
+        assert!(depth(&w, upstream_k) >= up_before && depth(&w, downstream_k) <= down_before);
         assert_eq!(w.island_water_at(dam_x, dam_z), None);
 
-        // Basin pooling & spill + passability over deep water vs wooden bridge.
         let bridge = free(&w, "wooden_bridge");
         let [bx, bz] = [bridge.x, bridge.z];
-        // Give the bridge two level banks. At the centre, the model arches
-        // 0.75 m above the banks. Without a basin 1.85 m floods the deck.
         let bank = w.terrain().unwrap().surface().bed_height(bx, bz).unwrap().max(3.);
         for (radius, target) in [(14., bank), (3.8, bank - 1.5)] {
-            w.shape_island(Shape::Paint {
-                tool: Brush::Level,
-                center: [bx, bz],
-                radius,
-                target,
-                strength: 1.,
-                softness: 0.1,
-            })
-            .unwrap();
+            w.shape_island(paint(Brush::Level, [bx, bz], radius, 1., 0.1, target)).unwrap();
         }
-        // Shallow water (<= 0.6m) remains wadable; deep water (> 0.6m) blocks walking.
-        w.shape_island(Shape::Paint {
-            tool: Brush::Water,
-            center: [bx, bz],
-            radius: 2.5,
-            strength: 0.35,
-            softness: 0.5,
-            target: 0.,
-        })
-        .unwrap();
+        w.shape_island(paint(Brush::Water, [bx, bz], 2.5, 0.35, 0.5, 0.)).unwrap();
         assert!(w.terrain().unwrap().walkable(bx, bz));
-        w.shape_island(Shape::Paint {
-            tool: Brush::Water,
-            center: [bx, bz],
-            radius: 2.5,
-            strength: 1.5,
-            softness: 0.5,
-            target: 0.,
-        })
-        .unwrap();
+        w.shape_island(paint(Brush::Water, [bx, bz], 2.5, 1.5, 0.5, 0.)).unwrap();
         assert!(!w.terrain().unwrap().walkable(bx, bz));
-        // Placing and completing a wooden bridge over the deep pool restores passability across the deck.
         w.shape_island(Shape::Place(bridge.clone(), None)).unwrap();
         let bid = w.village().unwrap().latest();
         assert!(!w.terrain().unwrap().walkable(bx, bz));
@@ -1750,109 +1524,39 @@ mod tests {
         let surface = w.terrain().unwrap().surface();
         assert!(surface.height(bx, bz).unwrap() > surface.water_height_at(bx, bz).unwrap());
         assert!(w.terrain().unwrap().walkable(bx, bz));
-        let [ax, az] = bridge.span().end(-0.4);
-        let [cx, cz] = bridge.span().end(0.4);
+        let ([ax, az], [cx, cz]) = (bridge.span().end(-0.4), bridge.span().end(0.4));
         let a = Vec3f::new(ax, w.terrain().unwrap().surface().height(ax, az).unwrap(), az);
         let c = Vec3f::new(cx, w.terrain().unwrap().surface().height(cx, cz).unwrap(), cz);
         assert!(w.terrain().unwrap().resolve_move(a, c).is_some());
-        // Spring fills a basin and spills outward, and Restore clears painted water.
         let sp = free(&w, "camp_lantern");
-        w.shape_island(Shape::Paint {
-            tool: Brush::Spring,
-            center: [sp.x, sp.z],
-            radius: 1.5,
-            strength: 0.5,
-            softness: 0.5,
-            target: 0.,
-        })
-        .unwrap();
+        w.shape_island(paint(Brush::Spring, [sp.x, sp.z], 1.5, 0.5, 0.5, 0.)).unwrap();
         let initial_cells = w.village().unwrap().water.depth.len();
         for _ in 0..10 {
             w.advance_village().unwrap();
         }
         assert!(w.village().unwrap().water.depth.len() > initial_cells);
-        w.shape_island(Shape::Paint {
-            tool: Brush::Restore,
-            center: [sp.x, sp.z],
-            radius: 2.0,
-            strength: 1.0,
-            softness: 0.5,
-            target: 0.,
-        })
-        .unwrap();
+        w.shape_island(paint(Brush::Restore, [sp.x, sp.z], 2.0, 1.0, 0.5, 0.)).unwrap();
         assert!(!w.village().unwrap().terrain.springs.contains(&land::at(sp.x, sp.z)));
         assert!(!w.village().unwrap().water.depth.contains_key(&land::at(sp.x, sp.z)));
-    }
-
-    fn leaf_boat(w: &HeadlessWorld) -> WorldEntityId {
-        w.island_dressing_state()
-            .unwrap()
-            .care
-            .iter()
-            .find_map(|(&id, c)| (c.kind == IslandCareKind::LeafBoat).then_some(WorldEntityId(id)))
-            .expect("authored leaf boat")
-    }
-
-    fn grown_oak(w: &mut HeadlessWorld) -> (Arc<Village>, u64, WorldEntityId) {
-        let site = free(w, "hearth_pavilion");
-        let at = [site.x, site.z];
-        let before = w.shape_island(grow_at("hearth_oak", at, false)).unwrap();
-        let tree = w.village_snapshot().latest();
-        w.advance_shaping(1.6, None, Some((at, 1.))).unwrap();
-        let acorn = w.entity_id(&format!("village-fruit-{tree}")).unwrap();
-        assert_eq!(w.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
-        (before, tree, acorn)
-    }
-
-    fn wild_berry(w: &HeadlessWorld) -> (WorldEntityId, Shape) {
-        let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
-        island_dressing()
-            .iter()
-            .filter(|row| row.kind == "sunberry_bush")
-            .find_map(|row| {
-                let id = w.entity_id(&format!("{}-food", row.id))?;
-                let p = w.entity(id)?.position;
-                (w.terrain()?.walkable(p.x, p.z) && (p.x - resident.x).hypot(p.z - resident.z) > 10.)
-                    .then(|| (id, grow_at(&row.kind, [row.position[0], row.position[2]], true)))
-            })
-            .expect("walkable wild berry away from the nursery")
     }
 
     #[test]
     fn studio_place_flush_along_kiln_move_save_restore_and_reject_overlap() {
         let mut w = world();
-        // Find an open site with room for a standalone kiln + adjacent flush studio.
+        let piece = |kind: &str, x, z, yaw| Piece { kind: kind.into(), x, z, yaw, scale: 1., born: 0 };
         let mut site = None;
         'search: for x in 65..135 {
             for z in 162..205 {
-                let kiln = Piece {
-                    kind: "egg_incubator_cradle".into(),
-                    x: x as f32,
-                    z: z as f32,
-                    yaw: 0.,
-                    scale: 1.,
-                    born: 0,
-                };
-                let studio_x =
-                    Piece { kind: "studio".into(), x: x as f32 + 2.8, z: z as f32, yaw: 0., scale: 1., born: 0 };
-                let studio_z =
-                    Piece { kind: "studio".into(), x: x as f32, z: z as f32 + 2.35, yaw: 0., scale: 1., born: 0 };
-                let yaw = 0.5_f32;
-                let (sn, cs) = yaw.sin_cos();
-                let studio_rot = Piece {
-                    kind: "studio".into(),
-                    x: x as f32 + 2.8 * cs,
-                    z: z as f32 - 2.8 * sn,
-                    yaw,
-                    scale: 1.,
-                    born: 0,
-                };
-                if w.preview_piece(&kiln, None).is_ok()
-                    && w.preview_piece(&studio_x, None).is_ok()
-                    && w.preview_piece(&studio_z, None).is_ok()
-                    && w.preview_piece(&studio_rot, None).is_ok()
-                {
-                    site = Some((kiln, studio_x, studio_z));
+                let (fx, fz) = (x as f32, z as f32);
+                let (kiln, sx, sz) = (
+                    piece("egg_incubator_cradle", fx, fz, 0.),
+                    piece("studio", fx + 2.8, fz, 0.),
+                    piece("studio", fx, fz + 2.35, 0.),
+                );
+                let (sn, cs) = 0.5_f32.sin_cos();
+                let srot = piece("studio", fx + 2.8 * cs, fz - 2.8 * sn, 0.5);
+                if [&kiln, &sx, &sz, &srot].iter().all(|p| w.preview_piece(p, None).is_ok()) {
+                    site = Some((kiln, sx, sz));
                     break 'search;
                 }
             }
@@ -1861,35 +1565,32 @@ mod tests {
         w.shape_island(Shape::Place(kiln.clone(), None)).unwrap();
         let kiln_id = w.village().unwrap().latest();
         w.advance_shaping(3.0, Some(kiln_id), None).unwrap();
-
-        // Flush on X and flush on Z are both allowed; overlapping into the kiln is rejected.
-        assert!(w.preview_piece(&studio_x, None).is_ok());
-        assert!(w.preview_piece(&studio_z, None).is_ok());
-        let bad_x = Piece { x: kiln.x + 2.5, ..studio_x.clone() };
-        let bad_z = Piece { z: kiln.z + 2.1, ..studio_z.clone() };
-        assert_eq!(w.preview_piece(&bad_x, None), Err("Overlaps another structure"));
-        assert_eq!(w.preview_piece(&bad_z, None), Err("Overlaps another structure"));
-
-        // Place flush studio, save/reload mid-forming, complete, move, save/reload, and undo.
+        assert!(w.preview_piece(&studio_x, None).is_ok() && w.preview_piece(&studio_z, None).is_ok());
+        assert_eq!(
+            w.preview_piece(&Piece { x: kiln.x + 2.5, ..studio_x.clone() }, None),
+            Err("Overlaps another structure")
+        );
+        assert_eq!(
+            w.preview_piece(&Piece { z: kiln.z + 2.1, ..studio_z.clone() }, None),
+            Err("Overlaps another structure")
+        );
         let before_studio = w.shape_island(Shape::Place(studio_x.clone(), None)).unwrap();
         let studio_id = w.village().unwrap().latest();
         assert!(w.village().unwrap().forming.contains_key(&studio_id));
         w.advance_shaping(2.5, None, None).unwrap();
         assert!((w.village().unwrap().progress(studio_id) - 0.1).abs() < 0.001);
-        let mut w = reload(&w);
+        let mut w = test_json_reload(&w);
         assert!(w.village().unwrap().forming.contains_key(&studio_id));
         w.advance_shaping(2.5, Some(studio_id), None).unwrap();
         assert_eq!(w.village().unwrap().progress(studio_id), 1.0);
         assert!(w.village().unwrap().pieces[&studio_id].care().is_none());
-
-        // Move the completed studio to the flush-Z position along the same kiln.
         w.shape_island(Shape::Place(studio_z.clone(), Some(studio_id))).unwrap();
         assert_eq!(w.village().unwrap().progress(studio_id), 1.0);
-        let saved = reload(&w);
-        assert_eq!(saved.village().unwrap().pieces[&studio_id].x, studio_z.x);
-        assert_eq!(saved.village().unwrap().pieces[&studio_id].z, studio_z.z);
-
-        // Restoring before placing removes the added studio while keeping the initial studio.
+        let saved = test_json_reload(&w);
+        assert_eq!(
+            (saved.village().unwrap().pieces[&studio_id].x, saved.village().unwrap().pieces[&studio_id].z),
+            (studio_z.x, studio_z.z)
+        );
         w.restore_village(before_studio).unwrap();
         assert!(!w.village().unwrap().pieces.contains_key(&studio_id));
         assert_eq!(w.village().unwrap().pieces.values().filter(|q| q.kind == "studio").count(), 1);

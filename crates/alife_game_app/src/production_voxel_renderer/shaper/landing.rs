@@ -17,7 +17,6 @@ impl Landing {
         drop.present(world).then_some(drop)
     }
 
-    // Pickup can relabel produce without changing its ID or coordinates.
     fn matches(self, o: &alife_world::WorldObject) -> bool {
         o.id == self.id
             && o.kind == WorldObjectKind::Food
@@ -40,19 +39,14 @@ impl Landing {
     }
 }
 
-// Run after the hand and HUD have processed input. A stale frame must
-// retire the witness even if the worker owns the world until the next tick.
 pub(super) fn available(world: &World, drop: Landing) -> bool {
-    world
-        .get_resource::<LiveBrainPresentationFrameResource>()
-        .and_then(|f| f.current.object(drop.id))
-        .is_some_and(|o| drop.matches(o))
+    world.get_resource::<PresentationFrames>().and_then(|f| f.current.object(drop.id)).is_some_and(|o| drop.matches(o))
         && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some())
         && !world.get_resource::<care_dock::State>().is_some_and(|d| d.owns_ground_press() || d.hand_focus.is_some())
         && !world
-            .get_resource::<Fvr05ProductionUxStateResource>()
+            .get_resource::<PlayState>()
             .is_some_and(|u| u.show_help || u.debug_mode || u.pending_food_move.is_some())
-        && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts())
+        && !world.get_resource::<ConversationLineageUi>().is_some_and(|s| s.blocks_world_shortcuts())
         && !world.contains_resource::<graphics_capture::ReviewPointer>()
 }
 
@@ -64,6 +58,8 @@ pub(super) fn spawn(world: &mut World, root: Entity, drop: Landing) {
             drop,
             Name::new("Grow landing"),
             ChildOf(root),
+            Visibility::Hidden,
+            skin::decoration(),
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0.),
@@ -74,11 +70,8 @@ pub(super) fn spawn(world: &mut World, root: Entity, drop: Landing) {
                 align_items: AlignItems::Start,
                 ..default()
             },
-            Visibility::Hidden,
-            skin::decoration(),
         ))
         .id();
-    // The lower vertex of this diamond is the projected food center.
     world.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -103,52 +96,47 @@ pub(super) fn spawn(world: &mut World, root: Entity, drop: Landing) {
     ));
 }
 
-fn anchor(camera: &Camera, pose: &GlobalTransform, at: Vec3, scale: f32, display: &tray::Display) -> Option<Vec2> {
-    if !camera.is_active || !at.is_finite() || !scale.is_finite() || scale <= 0. {
-        return None;
-    }
-    let viewport = camera.logical_viewport_rect()?;
-    let tip = camera.world_to_viewport(pose, at).ok()? / scale;
-    let origin = tip - Vec2::new(SIZE.x * 0.5, SIZE.y);
-    let rect = Rect::from_corners(origin, origin + SIZE);
-    // Never slide a clipped tag onto another object, or cover the HUD.
-    (tip.is_finite()
-        && origin.y >= 56.
-        && rect.min.cmpge(viewport.min / scale).all()
-        && rect.max.cmplt(viewport.max / scale).all()
-        && display.dock_top.is_none_or(|top| rect.max.y < top)
-        && !display.tiles.iter().any(|tile| !rect.intersect(tile.rect).is_empty()))
-    .then_some(origin)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync(
     mut markers: Query<(&Landing, &mut UiTransform, &mut Visibility)>,
     objects: Query<(&LiveCareObject, &GlobalTransform, &Visibility), Without<Landing>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
+    frame: Option<Res<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     ui: Option<Res<bevy::ui::UiScale>>,
     display: Option<Res<tray::Display>>,
     menu: Option<Res<menu::MenuState>>,
 ) {
     for (&drop, mut transform, mut visibility) in &mut markers {
-        let project = || {
+        let pos = (|| {
             if menu.as_deref().is_some_and(menu::captures_input_state) {
                 return None;
             }
-            // The worker may own the runtime between ticks. Always check
-            // the published object and the matching, propagated scene root.
             let o = frame.as_ref()?.current.object(drop.id).filter(|o| drop.matches(o))?;
-            let (_, root, visible) = objects.iter().find(|(obj, ..)| obj.0 == drop.id)?;
+            let (_, root, vis) = objects.iter().find(|(obj, ..)| obj.0 == drop.id)?;
             let at = root.translation();
-            if *visible == Visibility::Hidden || at != live_food_projection::care_object_center(o, true, &surface) {
+            if *vis == Visibility::Hidden || at != live_food_projection::care_object_center(o, true, &surface) {
                 return None;
             }
             let (camera, pose) = cameras.single().ok()?;
-            anchor(camera, pose, at, ui.as_ref().map_or(1., |s| s.0), display.as_deref()?)
-        };
-        if let Some(p) = project() {
+            let scale = ui.as_ref().map_or(1., |s| s.0);
+            let display = display.as_deref()?;
+            if !camera.is_active || !at.is_finite() || !scale.is_finite() || scale <= 0. {
+                return None;
+            }
+            let viewport = camera.logical_viewport_rect()?;
+            let tip = camera.world_to_viewport(pose, at).ok()? / scale;
+            let origin = tip - Vec2::new(SIZE.x * 0.5, SIZE.y);
+            let rect = Rect::from_corners(origin, origin + SIZE);
+            (tip.is_finite()
+                && origin.y >= 56.
+                && rect.min.cmpge(viewport.min / scale).all()
+                && rect.max.cmplt(viewport.max / scale).all()
+                && display.dock_top.is_none_or(|top| rect.max.y < top)
+                && !display.tiles.iter().any(|t| !rect.intersect(t.rect).is_empty()))
+            .then_some(origin)
+        })();
+        if let Some(p) = pos {
             transform.set_if_neq(UiTransform::from_translation(bevy::ui::Val2::px(p.x, p.y)));
             visibility.set_if_neq(Visibility::Inherited);
         } else {

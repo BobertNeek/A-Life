@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ScaffoldContractError;
+use crate::ContractError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchemaKind {
@@ -95,19 +95,19 @@ impl SchemaVersions {
     }
 }
 
-pub fn require_current_version(kind: SchemaKind, actual: u16) -> Result<(), ScaffoldContractError> {
+pub fn require_current_version(kind: SchemaKind, actual: u16) -> crate::ContractResult<()> {
     let expected = SchemaVersions::current_for(kind).raw();
     if actual == expected {
         Ok(())
     } else {
-        Err(ScaffoldContractError::IncompatibleAbi { kind, expected, actual })
+        Err(ContractError::IncompatibleAbi { kind, expected, actual })
     }
 }
 
-pub fn require_version(kind: SchemaKind, expected: u16, actual: u16) -> Result<(), ScaffoldContractError> {
+pub fn require_version(kind: SchemaKind, expected: u16, actual: u16) -> crate::ContractResult<()> {
     if actual == expected {
         Ok(())
     } else {
-        Err(ScaffoldContractError::IncompatibleAbi { kind, expected, actual })
+        Err(ContractError::IncompatibleAbi { kind, expected, actual })
     }
 }

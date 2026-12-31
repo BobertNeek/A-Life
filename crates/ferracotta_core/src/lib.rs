@@ -25,9 +25,7 @@ mod part;
 pub mod regions;
 pub use regions::{bake_regions, SurfacePiece, SurfaceRegion};
 pub mod topology;
-pub use part::{PartBlueprint, SocketAlignment};
-#[cfg(any(feature = "metrics", test))]
-pub mod metrics;
+pub use part::PartBlueprint;
 pub mod sdf;
 
 pub use blueprint::{
@@ -46,9 +44,11 @@ pub use mesher::{
     bake_body_mesh, bake_limb_chain_mesh, bake_procedural_part_mesh, bake_sdf_surface_nets, evaluate_coat_color,
     mirror_baked_mesh_x, BakedMesh, MeshConfig,
 };
-#[cfg(any(feature = "metrics", test))]
-pub use metrics::{analyze_morphology, DietKind, MorphologyMetrics};
 pub use sdf::{canonical_socket_position, ResolvedAttachmentPoint, SdfHit, SdfSample, SpineSdf};
+
+fn hash_len(hasher: &mut blake3::Hasher, len: usize) {
+    hasher.update(&(len as u32).to_le_bytes());
+}
 
 #[cfg(test)]
 mod tests {
@@ -89,13 +89,16 @@ mod tests {
             let mesh = bake_body_mesh(&bp, MeshConfig::INTERACTIVE);
             assert!(!mesh.is_empty(), "{} baked empty mesh", bp.name);
             assert!(mesh.triangle_count() > 200);
-            assert_eq!(mesh.positions.len(), mesh.normals.len());
-            assert_eq!(mesh.positions.len(), mesh.uvs.len());
-            assert_eq!(mesh.positions.len(), mesh.colors.len());
-            assert_eq!(mesh.positions.len(), mesh.joint_indices.len());
-            assert_eq!(mesh.positions.len(), mesh.joint_weights.len());
-
-            // Verify every vertex has normalized skin weights and finite coordinates.
+            let n = mesh.positions.len();
+            assert!([
+                mesh.normals.len(),
+                mesh.uvs.len(),
+                mesh.colors.len(),
+                mesh.joint_indices.len(),
+                mesh.joint_weights.len()
+            ]
+            .into_iter()
+            .all(|l| l == n));
             for (i, pos) in mesh.positions.iter().enumerate() {
                 assert!(math::all_finite(*pos));
                 let wsum: f32 = mesh.joint_weights[i].iter().sum();
@@ -103,22 +106,15 @@ mod tests {
                 let d = sdf.eval(*pos);
                 assert!(d.abs() < 0.05, "surface vertex drifted too far from zero isosurface: {d}");
             }
-
-            // Verify majority (>95%) of triangles are wound strictly outward relative to analytic SDF normal.
-            let mut outward = 0usize;
-            let mut total = 0usize;
+            let (mut outward, mut total) = (0usize, 0usize);
             for tri in mesh.indices.as_chunks::<3>().0 {
-                let a = mesh.positions[tri[0] as usize];
-                let b = mesh.positions[tri[1] as usize];
-                let c = mesh.positions[tri[2] as usize];
+                let [a, b, c] = tri.map(|i| mesh.positions[i as usize]);
                 let face_n = cross(sub(b, a), sub(c, a));
                 if len(face_n) < 1.0e-8 {
                     continue;
                 }
-                let unit_face_n = normalize_or(face_n, [0.0, 1.0, 0.0]);
-                let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
-                let sdf_n = sdf.normal(centroid);
-                if dot(unit_face_n, sdf_n) > 0.0 {
+                let centroid = std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0);
+                if dot(normalize_or(face_n, [0.0, 1.0, 0.0]), sdf.normal(centroid)) > 0.0 {
                     outward += 1;
                 }
                 total += 1;
@@ -135,38 +131,21 @@ mod tests {
 
     #[test]
     fn procedural_ik_poses_are_finite_and_grounded_across_activities() {
+        use AnimationActivity::*;
         let presets = [
             CreatureBlueprint::preset_biped(),
             CreatureBlueprint::preset_quadruped(),
             CreatureBlueprint::preset_serpent(),
         ];
-        let activities = [
-            AnimationActivity::Idle,
-            AnimationActivity::Moving,
-            AnimationActivity::Inspecting,
-            AnimationActivity::Interacting,
-            AnimationActivity::Resting,
-            AnimationActivity::Sleeping,
-            AnimationActivity::Signaling,
-            AnimationActivity::Hurt,
-            AnimationActivity::Afraid,
-            AnimationActivity::Curious,
-        ];
-
+        let activities = [Idle, Moving, Inspecting, Interacting, Resting, Sleeping, Signaling, Hurt, Afraid, Curious];
         for bp in presets {
             for act in activities {
                 for step in 0..4 {
                     let pose = solve_creature_pose(&bp, act, step as f32 * 0.35, 0.85, 0.0);
-                    assert!(pose.root_y_offset.is_finite());
-                    assert!(math::all_finite(pose.root_rotation_xyz));
-                    for sp in &pose.spine_positions {
-                        assert!(math::all_finite(*sp));
-                    }
+                    assert!(pose.root_y_offset.is_finite() && math::all_finite(pose.root_rotation_xyz));
+                    assert!(pose.spine_positions.iter().all(|sp| math::all_finite(*sp)));
                     for limb in &pose.limbs {
-                        assert!(limb.joints.len() >= 2);
-                        for j in &limb.joints {
-                            assert!(math::all_finite(*j));
-                        }
+                        assert!(limb.joints.len() >= 2 && limb.joints.iter().all(|j| math::all_finite(*j)));
                     }
                 }
             }
@@ -224,5 +203,4 @@ mod tests {
             }
         }
     }
-
 }

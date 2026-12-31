@@ -169,15 +169,7 @@ fn replace(
     }
     let mat = material(world);
     *e = Some(
-        world
-            .spawn((
-                Mesh3d(h),
-                MeshMaterial3d(mat),
-                NotShadowCaster,
-                Transform::default(),
-                Fvr04ProductionRuntimeSceneRoot,
-            ))
-            .id(),
+        world.spawn((Mesh3d(h), MeshMaterial3d(mat), NotShadowCaster, Transform::default(), RuntimeSceneRoot)).id(),
     );
 }
 fn trim(mesh: &Mesh, tf: &GlobalTransform, s: &TerrainSurface, water: bool) -> Option<Mesh> {
@@ -205,7 +197,7 @@ fn trim(mesh: &Mesh, tf: &GlobalTransform, s: &TerrainSurface, water: bool) -> O
     (keep.len() != indices.len()).then(|| mesh.clone().with_inserted_indices(Indices::U32(keep)))
 }
 pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
-    let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
+    let Some(runtime) = world.get_non_send::<BrainRuntime>() else { return };
     let sim = runtime.runtime.world();
     let Some(terrain) =
         sim.terrain().filter(|_| sim.island_dressing_state().is_some_and(|d| d.village.is_some())).cloned()
@@ -312,4 +304,3 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     state.surface = Some(s);
     world.insert_resource(state);
 }
-

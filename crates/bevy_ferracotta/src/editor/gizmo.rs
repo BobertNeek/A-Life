@@ -21,6 +21,7 @@ enum Handle {
     Free(u32, bool),
     Lift,
 }
+
 struct Path {
     kind: Handle,
     points: Vec<Vec2>,
@@ -28,6 +29,7 @@ struct Path {
     label: &'static str,
     ring: bool,
 }
+
 /// Recover the angle in the ring's local plane. A screen-space tangent
 /// alone reverses once the pointer passes a quarter turn.
 struct RingDrag {
@@ -392,6 +394,13 @@ impl Overlay {
         }
     }
 }
+fn spine_lengths(nodes: &[SpineNode]) -> Vec<f32> {
+    nodes
+        .windows(2)
+        .map(|w| Vec3::from_array(w[1].position).distance(Vec3::from_array(w[0].position)).max(0.06))
+        .collect()
+}
+
 impl Drag {
     fn new(
         kind: Handle,
@@ -424,16 +433,12 @@ impl Drag {
             drag_steps(camera, view, visual, Vec3::from_array(d), cursor).unwrap_or_default();
         if matches!(kind, Handle::Free(id, true) if !bp.attachments.iter().any(|a| a.id == id && matches!(a.anchor, AttachmentAnchor::PartSurface{..})))
         {
-            // The blueprint stores the original side. Convert a movement
-            // of its reflection back into that side's local coordinates.
+            // Blueprint stores the original side; convert mirrored motion back to local coordinates.
             x_step.x = -x_step.x;
             y_step.x = -y_step.x;
         }
         let rope_lengths = match &bp.core {
-            BodyCore::SdfSpine { nodes, .. } => nodes
-                .windows(2)
-                .map(|w| Vec3::from_array(w[1].position).distance(Vec3::from_array(w[0].position)).max(0.06))
-                .collect(),
+            BodyCore::SdfSpine { nodes, .. } => spine_lengths(nodes),
             _ => Vec::new(),
         };
         Self {
@@ -621,12 +626,7 @@ impl Drag {
                     Handle::Extend(front) => {
                         let i = topology::spine(&mut current, None, true, front)?;
                         if let BodyCore::SdfSpine { nodes, .. } = &current.core {
-                            self.rope_lengths = nodes
-                                .windows(2)
-                                .map(|w| {
-                                    Vec3::from_array(w[1].position).distance(Vec3::from_array(w[0].position)).max(0.06)
-                                })
-                                .collect();
+                            self.rope_lengths = spine_lengths(nodes);
                         }
                         self.kind = Handle::Move(i);
                         i
@@ -972,4 +972,3 @@ fn dragging_a_spine_node_pulls_neighbors_like_a_heavy_rope() {
     assert_eq!(history.undo_stack.len(), 1);
     assert_eq!(history.undo(comp.blueprint), Some(before));
 }
-

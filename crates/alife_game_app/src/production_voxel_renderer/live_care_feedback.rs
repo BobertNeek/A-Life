@@ -40,7 +40,6 @@ impl CareGlyph {
 #[derive(Resource, Default)]
 pub(super) struct CareFeedbackEpoch(u64);
 
-#[cfg(any(feature = "gpu-runtime", test))]
 pub(super) fn reset(world: &mut World) {
     world.init_resource::<CareFeedbackEpoch>();
     let mut epoch = world.resource_mut::<CareFeedbackEpoch>();
@@ -86,8 +85,8 @@ pub(super) fn prepare_art(world: &mut World, icons: &BTreeMap<&'static str, Hand
 }
 
 fn cared_row(
-    root: &ProductionCreatureAssemblyRoot,
-    visual: &Fvr04ProductionCreatureVisualMarker,
+    root: &CreatureAssemblyRoot,
+    visual: &CreatureVisualMarker,
     object: Option<&alife_world::WorldObject>,
     row: Option<&WorldOrganismPresentationRow>,
 ) -> Option<alife_world::PlayerCareReceipt> {
@@ -114,8 +113,8 @@ fn cared_row(
 
 fn cared_receipt(
     frame: &LiveBrainPresentationFrame,
-    root: &ProductionCreatureAssemblyRoot,
-    visual: &Fvr04ProductionCreatureVisualMarker,
+    root: &CreatureAssemblyRoot,
+    visual: &CreatureVisualMarker,
 ) -> Option<alife_world::PlayerCareReceipt> {
     let receipt = cared_row(root, visual, frame.object(root.stable_id), frame.organism(root.stable_id))?;
     // A restored resident remembers the last touch indefinitely. Rebuilding
@@ -214,25 +213,19 @@ pub(super) fn sync(
     art: Option<Res<CareArt>>,
     epoch: Option<Res<CareFeedbackEpoch>>,
     time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    ux: Option<Res<PlayState>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     roots: Query<
-        (
-            Entity,
-            &ProductionCreatureAssemblyRoot,
-            &Fvr04ProductionCreatureVisualMarker,
-            &Transform,
-            Option<&hearthling::HearthlingVisual>,
-        ),
+        (Entity, &CreatureAssemblyRoot, &CreatureVisualMarker, &Transform, Option<&hearthling::HearthlingVisual>),
         Without<CareCue>,
     >,
-    cameras: Query<CueCamera<'_>, (With<Fvr03ProductionVoxelCamera>, Without<CareCue>)>,
-    mut cues: Query<(Entity, &mut CareCue, &mut Transform, &Children), Without<ProductionCreatureAssemblyRoot>>,
+    cameras: Query<CueCamera<'_>, (With<VoxelCamera>, Without<CareCue>)>,
+    mut cues: Query<(Entity, &mut CareCue, &mut Transform, &Children), Without<CreatureAssemblyRoot>>,
     mut glyphs: Query<
         (&CareGlyph, &mut Transform),
-        (Without<CareCue>, Without<ProductionCreatureAssemblyRoot>, Without<Fvr03ProductionVoxelCamera>),
+        (Without<CareCue>, Without<CreatureAssemblyRoot>, Without<VoxelCamera>),
     >,
     mut tracker: Local<FeedbackTracker>,
 ) {
@@ -249,6 +242,9 @@ pub(super) fn sync(
         }
     }
     tracker.last_world_tick = current_tick;
+    if !reset && cues.is_empty() && frame.as_ref().is_some_and(|f| !f.is_changed()) {
+        return;
+    }
 
     let paused = ux.as_ref().is_some_and(|u| u.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |u| u.animation_speed);
@@ -308,7 +304,7 @@ pub(super) fn sync(
             let showing = eligible.get(&key).filter(|(r, _, _)| *r == cue.root).map(|(_, p, r)| (*p, *r));
             if let Some((pose, receipt)) = showing {
                 if cue.shown_tick == receipt.applied_tick.raw() {
-                    cue.seconds = advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
+                    cue.seconds = advance_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
                     // Pause freezes the animal and the bob, not the lifetime of
                     // a past response. A lingering thumb can look like a reply
                     // to the next food offer, spoken word or leading gesture.
@@ -386,4 +382,3 @@ pub(super) fn sync(
             });
     }
 }
-

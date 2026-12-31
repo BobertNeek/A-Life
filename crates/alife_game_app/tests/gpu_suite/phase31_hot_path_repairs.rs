@@ -2,68 +2,29 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    path::Path,
+    time::{Duration, Instant},
 };
 
-use alife_core::{BrainScaleTier, ConsolidationState, OrganismId, ScaffoldContractError, Tick};
-use alife_game_app::{
-    create_canonical_new_game_runtime, CanonicalNewGameLaunchRequest, GameAppShellError, GpuDurableSaveManifest,
-    GpuLiveBrainRuntime, GpuManualCheckpointRequestDisposition, GpuManualCheckpointStatus,
-};
-use alife_world::{AssetManifest, RuntimeConfig};
+use alife_core::{ConsolidationState, ContractError, OrganismId, Tick};
+use alife_game_app::{GameAppShellError, GpuDurableSaveManifest, GpuLiveBrainRuntime, GpuManualCheckpointStatus};
+use alife_world::AssetManifest;
+
+use super::support::CanonicalRuntimeFixture;
 
 mod paused_restore;
 
-fn isolated_root() -> PathBuf {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    std::env::temp_dir().join(format!("alife-phase31-hot-path-{}-{nonce}", std::process::id()))
-}
-
-struct CanonicalRuntimeFixture {
-    root: PathBuf,
-    asset_root: PathBuf,
-    save_path: PathBuf,
-    runtime: GpuLiveBrainRuntime,
-    organisms: Vec<OrganismId>,
-}
-
 fn canonical_runtime(seed: u64, population: u16) -> CanonicalRuntimeFixture {
-    let root = isolated_root();
-    let asset_root = root.join("assets");
-    let save_path = root.join("save.json");
-    fs::create_dir_all(&asset_root).unwrap();
-    let mut config = RuntimeConfig::deterministic_default(seed, BrainScaleTier::Nano512);
-    config.features.gpu_backend_enabled = true;
-    let created = create_canonical_new_game_runtime(CanonicalNewGameLaunchRequest {
-        world_seed: seed,
-        population,
-        disable_age_death: false,
-        save_path: save_path.clone(),
-        asset_root: asset_root.clone(),
-        config,
-        assets: AssetManifest::empty(),
-    })
-    .unwrap();
+    let fixture = super::support::canonical_runtime("phase31-hot-path", seed, population);
     println!(
         "PHASE31_GPU_ADAPTER={} BACKEND_API=vulkan PROFILE=production_v1",
-        created.runtime.authority_telemetry().adapter
+        fixture.runtime.authority_telemetry().adapter
     );
-    let mut organisms = created
-        .runtime
-        .world_snapshot()
-        .organism_registry()
-        .iter()
-        .map(|record| record.organism_id())
-        .collect::<Vec<_>>();
-    organisms.sort_by_key(|organism_id| organism_id.raw());
-    assert_eq!(organisms.len(), usize::from(population));
-    CanonicalRuntimeFixture { root, asset_root, save_path, runtime: created.runtime, organisms }
+    fixture
 }
 
 fn authority_journal_artifact_path(save_path: &Path) -> std::path::PathBuf {
-    let name = save_path.file_name().unwrap().to_str().unwrap();
-    save_path.with_file_name(format!(".{name}.sleep-journal-v2.json"))
+    save_path.with_file_name(format!(".{}.sleep-journal-v2.json", save_path.file_name().unwrap().to_str().unwrap()))
 }
 
 fn wait_for_manual_save_while_paused(
@@ -80,8 +41,8 @@ fn wait_for_manual_save_while_paused(
         assert_eq!(runtime.world_tick_for_test(), requested_tick);
         match runtime.manual_checkpoint_status() {
             GpuManualCheckpointStatus::Complete { destination: actual, checkpoint_tick } => {
-                assert_eq!(actual, destination, "an older destination cannot complete this request");
-                assert!(*checkpoint_tick >= requested_tick, "an older capture cannot complete this request");
+                assert_eq!(actual, destination);
+                assert!(*checkpoint_tick >= requested_tick);
                 break *checkpoint_tick;
             }
             GpuManualCheckpointStatus::Queued { destination: actual, checkpoint_tick } => {
@@ -122,11 +83,9 @@ fn drive_to_durable_completed(runtime: &mut GpuLiveBrainRuntime, organisms: &[Or
         runtime.poll_exact_checkpoint_for_test().unwrap();
         let permitted = runtime.durable_completed_sleep_permitted_ids_for_test();
         if !permitted.is_empty() {
-            assert!(permitted.iter().all(|organism_id| organisms.contains(organism_id)));
+            assert!(permitted.iter().all(|id| organisms.contains(id)));
             return permitted;
         }
-        // Let the checkpoint worker finish without advancing past the
-        // Completed permit in the tick's own preflight poll.
         if runtime.exact_checkpoint_active_tick_for_test().is_some() {
             std::thread::sleep(Duration::from_millis(1));
         } else {
@@ -150,57 +109,12 @@ fn wait_for_exact_publication(runtime: &mut GpuLiveBrainRuntime) {
     }
 }
 
-fn wait_for_checkpoint_work(runtime: &mut GpuLiveBrainRuntime, target: &str) {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let (_, work) = runtime.exact_checkpoint_state_for_test();
-        if work == target {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline && !matches!(work, "Idle" | "AwaitingJournal"),
-            "expected {target}, stranded at {work}"
-        );
-        runtime.poll_exact_checkpoint_for_test().unwrap();
-        std::thread::park_timeout(Duration::from_millis(1));
-    }
-}
-
-fn assert_manual_fails_with_persistence(runtime: &mut GpuLiveBrainRuntime, destination: &Path) {
-    let tick = runtime.world_tick_for_test();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        assert!(Instant::now() < deadline, "manual request remained queued");
-        let outcome = runtime.poll_persistence_for_shutdown_for_test();
-        assert_eq!(runtime.world_tick_for_test(), tick);
-        if outcome.is_err() || runtime.exact_checkpoint_failed_for_test() {
-            assert!(runtime.exact_checkpoint_failed_for_test());
-            let failed = runtime.manual_checkpoint_status().clone();
-            assert!(
-                matches!(
-                    &failed,
-                    GpuManualCheckpointStatus::Failed { destination: actual, message }
-                        if actual == destination && !message.is_empty()
-                ),
-                "terminal poll left manual status {failed:?}"
-            );
-            assert!(!destination.exists());
-            assert!(runtime.request_manual_checkpoint(destination.with_extension("retry")).is_err());
-            assert_eq!(runtime.manual_checkpoint_status(), &failed);
-            return;
-        }
-        assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Queued { .. }));
-        std::thread::park_timeout(Duration::from_millis(1));
-    }
-}
-
 fn enter_recovery_sleep(runtime: &mut GpuLiveBrainRuntime, organisms: &[OrganismId]) {
-    // Accumulate real replay before requesting the ordinary recovery path.
     for _ in 0..8 {
         runtime.tick().unwrap();
     }
-    for &organism_id in organisms {
-        runtime.request_recovery_sleep(organism_id).unwrap();
+    for &id in organisms {
+        runtime.request_recovery_sleep(id).unwrap();
     }
 }
 
@@ -215,15 +129,19 @@ fn drain_completed_sleep_while_paused(runtime: &mut GpuLiveBrainRuntime) {
         assert_eq!(runtime.world_tick_for_test(), paused_tick);
         std::thread::park_timeout(Duration::from_millis(1));
     }
-    // More menu frames may drain again before Play.
     runtime.poll_persistence_for_shutdown_for_test().unwrap();
     assert!(runtime.persistence_idle_for_shutdown_for_test());
     assert_eq!(runtime.world_snapshot().canonical_signature_digest().unwrap(), paused_world);
     let after = runtime.performance_metrics();
-    assert_eq!(after.sleep_checkpoint_capture_calls, before.sleep_checkpoint_capture_calls);
-    assert_eq!(after.sleep_promotion_calls, before.sleep_promotion_calls);
-    assert_eq!(after.sleep_promotion_publish_calls, before.sleep_promotion_publish_calls);
+    assert_eq!(
+        (after.sleep_checkpoint_capture_calls, after.sleep_promotion_calls, after.sleep_promotion_publish_calls),
+        (before.sleep_checkpoint_capture_calls, before.sleep_promotion_calls, before.sleep_promotion_publish_calls)
+    );
     assert!(runtime.last_memory_compaction_receipts().is_empty());
+}
+
+fn sleep_states(runtime: &GpuLiveBrainRuntime, ids: &[OrganismId]) -> Vec<alife_core::SleepState> {
+    ids.iter().map(|id| runtime.sleep_state_for_test(*id).unwrap()).collect()
 }
 
 #[test]
@@ -236,168 +154,137 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     let completed_metrics = runtime.performance_metrics();
     assert_eq!(
         completed_metrics.sleep_checkpoint_capture_calls.saturating_sub(metrics_before.sleep_checkpoint_capture_calls),
-        1,
-        "one sleep cycle must capture the exact population only at Submitted -> Completed"
+        1
     );
     assert_eq!(
         completed_metrics
             .sleep_exact_neural_capture_organisms
             .saturating_sub(metrics_before.sleep_exact_neural_capture_organisms),
-        u64::try_from(organisms.len()).unwrap(),
-        "the single exact boundary must capture each resident once"
+        u64::try_from(organisms.len()).unwrap()
     );
 
     let (durable, exact_base) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
     let exact_anchor = exact_base.exact_save_anchor_digest().unwrap();
-    assert!(durable_completed.iter().all(|organism_id| matches!(
+    assert!(durable_completed.iter().all(|id| matches!(
         exact_base
             .save
             .creatures
             .iter()
-            .find(|creature| creature.organism_id == *organism_id)
-            .and_then(|creature| creature.gpu_brain.as_ref())
-            .map(|brain| brain.sleep.consolidation),
+            .find(|c| c.organism_id == *id)
+            .and_then(|c| c.gpu_brain.as_ref())
+            .map(|b| b.sleep.consolidation),
         Some(ConsolidationState::Completed { .. })
     )));
 
     let promotion_before = runtime.performance_metrics();
     runtime.tick().unwrap();
-    let promotion_after = runtime.performance_metrics();
     assert_eq!(
-        promotion_after.sleep_promotion_publish_calls, promotion_before.sleep_promotion_publish_calls,
-        "Completed -> Committed must publish only the rollback journal"
+        runtime.performance_metrics().sleep_promotion_publish_calls,
+        promotion_before.sleep_promotion_publish_calls
     );
-    let committed_states = durable_completed
-        .iter()
-        .map(|organism_id| runtime.sleep_state_for_test(*organism_id).unwrap())
-        .collect::<Vec<_>>();
-    assert!(committed_states.iter().all(|sleep| matches!(sleep.consolidation, ConsolidationState::Committed { .. })));
+    let committed_states = sleep_states(&runtime, &durable_completed);
+    assert!(committed_states.iter().all(|s| matches!(s.consolidation, ConsolidationState::Committed { .. })));
 
     wait_for_exact_publication(&mut runtime);
     let exact_base = durable.load().unwrap();
     assert_eq!(exact_base.exact_save_anchor_digest().unwrap(), exact_anchor);
     let journal = durable.load_sleep_transaction_journal(&exact_base).unwrap();
-    assert!(journal.entries.iter().any(|entry| matches!(
-        (entry.source.consolidation, entry.target.consolidation),
+    assert!(journal.entries.iter().any(|e| matches!(
+        (e.source.consolidation, e.target.consolidation),
         (ConsolidationState::Completed { .. }, ConsolidationState::Committed { .. })
     )));
     let journal_path = authority_journal_artifact_path(&save_path);
-    let journal_bytes = fs::read(&journal_path).unwrap();
-    let authority_bytes_before_tamper = fs::read(&save_path).unwrap();
+    let (journal_bytes, auth_before) = (fs::read(&journal_path).unwrap(), fs::read(&save_path).unwrap());
     let mut tampered = journal.clone();
     tampered.entries[0].organism_id = OrganismId(999);
     fs::write(&journal_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
     assert!(durable.load_sleep_transaction_journal(&exact_base).is_err());
-    assert!(
-        runtime.restored_clone_from_durability_for_test().is_err(),
-        "malformed rollback journal provenance must fail closed at restore admission"
-    );
-    assert_eq!(
-        fs::read(&save_path).unwrap(),
-        authority_bytes_before_tamper,
-        "rejected rollback provenance must not move the exact-save authority pointer"
-    );
+    assert!(runtime.restored_clone_from_durability_for_test().is_err());
+    assert_eq!(fs::read(&save_path).unwrap(), auth_before);
     fs::write(&journal_path, &journal_bytes).unwrap();
 
     let mut restored = runtime.restored_clone_from_durability_for_test().unwrap();
-    let recommit_metrics_before = restored.performance_metrics();
-    let batch_capture_before = restored.exact_population_capture_metrics_for_test();
-    assert_eq!(batch_capture_before.gpu_copy_submissions, 0);
-    assert_eq!(batch_capture_before.map_operations, 0);
-    assert_eq!(batch_capture_before.bytes_copied, 0);
-    assert_eq!(batch_capture_before.completed_captures, 0);
-    // The opening menu drains persistence before the first gameplay tick.
+    let rm_before = restored.performance_metrics();
+    let cap_before = restored.exact_population_capture_metrics_for_test();
+    assert_eq!(
+        (
+            cap_before.gpu_copy_submissions,
+            cap_before.map_operations,
+            cap_before.bytes_copied,
+            cap_before.completed_captures
+        ),
+        (0, 0, 0, 0)
+    );
     let paused_base = durable.load().unwrap();
     assert_eq!(paused_base.digest, exact_base.digest);
     assert_eq!(durable.load_sleep_transaction_journal(&paused_base).unwrap(), journal);
     assert!(!restored.persistence_idle_for_shutdown_for_test());
     drain_completed_sleep_while_paused(&mut restored);
     assert_eq!(durable.load().unwrap(), paused_base);
-    assert!(durable_completed.iter().all(|organism_id| matches!(
-        restored.sleep_state_for_test(*organism_id).unwrap().consolidation,
-        ConsolidationState::Completed { .. }
-    )));
-    for &organism_id in &durable_completed {
-        let ConsolidationState::Completed { request, .. } =
-            restored.sleep_state_for_test(organism_id).unwrap().consolidation
+    for &id in &durable_completed {
+        let ConsolidationState::Completed { request, .. } = restored.sleep_state_for_test(id).unwrap().consolidation
         else {
-            unreachable!("restored Completed state was checked above");
+            panic!("expected restored Completed state");
         };
-        assert_eq!(
-            restored.sleep_replay_for_test(organism_id).unwrap().canonical_digest,
-            request.replay_digest,
-            "reopen must retain the input replay until the ordinary commit"
-        );
+        assert_eq!(restored.sleep_replay_for_test(id).unwrap().canonical_digest, request.replay_digest);
     }
     restored.tick().unwrap();
     assert_eq!(restored.world_tick_for_test().raw(), paused_base.save.world.tick.raw() + 1);
     assert_eq!(restored.last_memory_compaction_receipts().len(), durable_completed.len());
-    let recommit_metrics_after = restored.performance_metrics();
-    let batch_capture_after = restored.exact_population_capture_metrics_for_test();
+    let rm_after = restored.performance_metrics();
     assert_eq!(
-        recommit_metrics_after.sleep_checkpoint_capture_calls,
-        recommit_metrics_before.sleep_checkpoint_capture_calls
+        (
+            rm_after.sleep_checkpoint_capture_calls,
+            rm_after.sleep_checkpoint_readback_calls,
+            rm_after.sleep_checkpoint_readback_bytes,
+            rm_after.checkpoint_snapshot_calls,
+            rm_after.checkpoint_snapshot_bytes,
+            restored.exact_population_capture_metrics_for_test(),
+        ),
+        (
+            rm_before.sleep_checkpoint_capture_calls,
+            rm_before.sleep_checkpoint_readback_calls,
+            rm_before.sleep_checkpoint_readback_bytes,
+            rm_before.checkpoint_snapshot_calls,
+            rm_before.checkpoint_snapshot_bytes,
+            cap_before,
+        )
     );
-    assert_eq!(
-        recommit_metrics_after.sleep_checkpoint_readback_calls,
-        recommit_metrics_before.sleep_checkpoint_readback_calls
-    );
-    assert_eq!(
-        recommit_metrics_after.sleep_checkpoint_readback_bytes,
-        recommit_metrics_before.sleep_checkpoint_readback_bytes
-    );
-    assert_eq!(recommit_metrics_after.checkpoint_snapshot_calls, recommit_metrics_before.checkpoint_snapshot_calls);
-    assert_eq!(recommit_metrics_after.checkpoint_snapshot_bytes, recommit_metrics_before.checkpoint_snapshot_bytes);
-    assert_eq!(batch_capture_after, batch_capture_before);
-    assert_eq!(
-        durable.load().unwrap().exact_save_anchor_digest().unwrap(),
-        exact_base.exact_save_anchor_digest().unwrap(),
-        "journal-only restart recommit must not replace the exact Completed save"
-    );
-    assert_eq!(
-        durable_completed
-            .iter()
-            .map(|organism_id| restored.sleep_state_for_test(*organism_id).unwrap())
-            .collect::<Vec<_>>(),
-        committed_states,
-        "restore must deterministically recommit from the exact Completed checkpoint"
-    );
+    assert_eq!(durable.load().unwrap().exact_save_anchor_digest().unwrap(), exact_anchor);
+    assert_eq!(sleep_states(&restored, &durable_completed), committed_states);
 
     wait_for_exact_publication(&mut restored);
-    let recommitted = durable.load_sleep_transaction_journal(&durable.load().unwrap()).unwrap();
-    assert_eq!(recommitted.entries, journal.entries, "delaying Play must produce the same journal exactly once");
+    assert_eq!(durable.load_sleep_transaction_journal(&durable.load().unwrap()).unwrap().entries, journal.entries);
     let manual = root.join("after-recommit.json");
-    let requested_tick = restored.world_tick_for_test();
+    let req_tick = restored.world_tick_for_test();
     restored.request_manual_checkpoint(manual.clone()).unwrap();
-    let recovered_tick = wait_for_manual_save_while_paused(&mut restored, &asset_root, &manual, requested_tick);
-    assert!(recovered_tick > exact_base.save.world.tick);
-    drop(restored);
-
-    drop(runtime);
+    assert!(
+        wait_for_manual_save_while_paused(&mut restored, &asset_root, &manual, req_tick) > exact_base.save.world.tick
+    );
+    drop((restored, runtime));
     fs::remove_dir_all(root).unwrap();
 
-    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms } = canonical_runtime(31_105, 4);
+    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms, .. } =
+        canonical_runtime(31_105, 4);
     enter_recovery_sleep(&mut runtime, &organisms);
     let durable_completed = drive_to_durable_completed(&mut runtime, &organisms);
     let (durable, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
     let mut external = loaded.into_save();
-    let expected_committed = durable_completed
+    let expected_committed: Vec<_> = durable_completed
         .iter()
-        .map(|organism_id| {
+        .map(|id| {
             external
                 .creatures
                 .iter()
-                .find(|creature| creature.organism_id == *organism_id)
-                .and_then(|creature| creature.gpu_brain.as_ref())
+                .find(|c| c.organism_id == *id)
+                .and_then(|c| c.gpu_brain.as_ref())
                 .unwrap()
                 .promoted_completed_sleep_state()
                 .unwrap()
                 .sleep
         })
-        .collect::<Vec<_>>();
+        .collect();
 
-    // Resume before the empty finalizer has returned its lease. The first
-    // gameplay attempt must wait in place, then retain normal CAS protection.
     let paused_tick = runtime.world_tick_for_test();
     runtime.poll_persistence_for_shutdown_for_test().unwrap();
     assert!(matches!(
@@ -409,30 +296,20 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     assert_eq!(runtime.world_tick_for_test(), paused_tick);
     drain_completed_sleep_while_paused(&mut runtime);
     let recovery_staging = runtime.new_staging_like_live().unwrap();
-    external.save_id = "phase31-valid-external-completed-base".to_string();
+    external.save_id = "phase31-valid-external-completed-base".into();
     GpuDurableSaveManifest::publish_snapshot(&save_path, &asset_root, &external).unwrap();
-    let save_before_failure = fs::read(&save_path).unwrap();
-    let durable_before_failure = durable.load().unwrap();
-    let journal_before_failure = durable.load_sleep_transaction_journal(&durable_before_failure).unwrap();
+    let save_before = fs::read(&save_path).unwrap();
+    let durable_before = durable.load().unwrap();
+    let journal_before = durable.load_sleep_transaction_journal(&durable_before).unwrap();
     runtime.tick().unwrap();
     let blocked_manual = root.join("blocked-by-promotion-conflict.json");
     runtime.request_manual_checkpoint(blocked_manual.clone()).unwrap();
-    assert_eq!(
-        durable_completed
-            .iter()
-            .map(|organism_id| runtime.sleep_state_for_test(*organism_id).unwrap())
-            .collect::<Vec<_>>(),
-        expected_committed,
-        "runtime promotion may become visible only before the sole worker reports its CAS failure"
-    );
+    assert_eq!(sleep_states(&runtime, &durable_completed), expected_committed);
     let deadline = Instant::now() + Duration::from_secs(30);
     let publication_error = loop {
         match runtime.poll_exact_checkpoint_for_test() {
             Ok(()) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "journal CAS conflict must reach the runtime through the retained worker"
-                );
+                assert!(Instant::now() < deadline, "journal CAS conflict must reach the runtime");
                 std::thread::yield_now();
             }
             Err(error) => break error,
@@ -448,25 +325,18 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
             if destination == &blocked_manual && message.contains("compare-and-swap conflict")
     ));
     assert!(!blocked_manual.exists());
-    assert_eq!(fs::read(&save_path).unwrap(), save_before_failure);
-    let durable_after_failure = durable.load().unwrap();
-    assert_eq!(durable_after_failure, durable_before_failure);
-    assert_eq!(durable.load_sleep_transaction_journal(&durable_after_failure).unwrap(), journal_before_failure);
-    assert!(matches!(runtime.tick(), Err(GameAppShellError::Core(ScaffoldContractError::NeuralBackendUnavailable))));
+    assert_eq!(fs::read(&save_path).unwrap(), save_before);
+    let durable_after = durable.load().unwrap();
+    assert_eq!(durable_after, durable_before);
+    assert_eq!(durable.load_sleep_transaction_journal(&durable_after).unwrap(), journal_before);
+    assert!(matches!(runtime.tick(), Err(GameAppShellError::Core(ContractError::NeuralBackendUnavailable))));
 
     runtime.replace_from_durable_save(recovery_staging, durable).unwrap();
-    assert!(durable_completed.iter().all(|organism_id| matches!(
-        runtime.sleep_state_for_test(*organism_id).unwrap().consolidation,
-        ConsolidationState::Completed { .. }
-    )));
+    assert!(sleep_states(&runtime, &durable_completed)
+        .iter()
+        .all(|s| matches!(s.consolidation, ConsolidationState::Completed { .. })));
     runtime.tick().unwrap();
-    assert_eq!(
-        durable_completed
-            .iter()
-            .map(|organism_id| runtime.sleep_state_for_test(*organism_id).unwrap())
-            .collect::<Vec<_>>(),
-        expected_committed
-    );
+    assert_eq!(sleep_states(&runtime, &durable_completed), expected_committed);
     drop(runtime);
     fs::remove_dir_all(root).unwrap();
 }
@@ -478,22 +348,18 @@ fn live_gpu_sleep_submits_commits_wakes_and_retains_learning() {
     let CanonicalRuntimeFixture { root, mut runtime, organisms, .. } = canonical_runtime(7_701, 1);
     let organism_id = organisms[0];
     let learned = runtime.tick().unwrap();
-    assert_eq!(learned.len(), 1);
-    assert!(learned[0].patch_sealed);
-    assert!(runtime.last_learning_receipts().iter().any(|receipt| receipt.fast_weights_changed > 0));
-    let learning_before_sleep = runtime.learning_state_for_test(organism_id).unwrap();
-    let fast_before_sleep = runtime.active_fast_weights_for_test(organism_id).unwrap();
-    assert!(fast_before_sleep.iter().any(|value| *value != 0.0));
+    assert!(learned.len() == 1 && learned[0].patch_sealed);
+    assert!(runtime.last_learning_receipts().iter().any(|r| r.fast_weights_changed > 0));
+    let learning_before = runtime.learning_state_for_test(organism_id).unwrap();
+    assert!(runtime.active_fast_weights_for_test(organism_id).unwrap().iter().any(|&v| v != 0.0));
 
     let mut sleepy = runtime.homeostasis_for_test(organism_id).unwrap();
     sleepy.drives.fatigue = 0.99;
     sleepy.hormones.sleep_pressure = 0.99;
     runtime.set_homeostasis_for_test(organism_id, sleepy).unwrap();
 
-    let dispatches_before_sleep = runtime.completed_dispatch_count_for_test();
-    let mut saw_submitted = false;
-    let mut saw_completed = false;
-    let mut woke = false;
+    let dispatches_before = runtime.completed_dispatch_count_for_test();
+    let (mut saw_submitted, mut saw_completed, mut woke) = (false, false, false);
     let mut memory_compactions = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(90);
     while runtime.world_tick_for_test().raw() < 65 && Instant::now() < deadline {
@@ -517,9 +383,10 @@ fn live_gpu_sleep_submits_commits_wakes_and_retains_learning() {
         saw_submitted |= matches!(state.consolidation, ConsolidationState::Submitted { .. });
         saw_completed |= matches!(state.consolidation, ConsolidationState::Completed { .. });
         if state.phase != SleepPhase::Awake || state.last_consolidated_cycle_id == 1 {
-            assert_eq!(summaries[0].status, BrainTickStatus::SafeIdle);
-            assert_eq!(summaries[0].selected_action_id, None);
-            assert!(!summaries[0].patch_sealed);
+            assert_eq!(
+                (summaries[0].status, summaries[0].selected_action_id, summaries[0].patch_sealed),
+                (BrainTickStatus::SafeIdle, None, false)
+            );
         }
         if state.phase == SleepPhase::Awake && state.last_consolidated_cycle_id == 1 {
             woke = true;
@@ -527,8 +394,7 @@ fn live_gpu_sleep_submits_commits_wakes_and_retains_learning() {
         }
     }
 
-    assert!(saw_submitted);
-    assert!(saw_completed);
+    assert!(saw_submitted && saw_completed);
     assert!(
         woke,
         "failed to wake at {:?}: {:?} {:?}",
@@ -537,17 +403,18 @@ fn live_gpu_sleep_submits_commits_wakes_and_retains_learning() {
         runtime.sleep_state_for_test(organism_id)
     );
     assert_eq!(memory_compactions.len(), 1);
-    assert_eq!(memory_compactions[0].identity.organism_id_raw, organism_id.raw());
-    assert_eq!(memory_compactions[0].identity.cycle_id, 1);
-    let memory_checkpoint =
-        runtime.memory_compaction_checkpoint(organism_id).expect("organism-owned memory checkpoint");
-    assert_eq!(memory_checkpoint.last_committed_cycle_id, Some(1));
-    assert!(matches!(memory_checkpoint.phase, alife_core::MemoryCompactionPhase::Committed { cycle_id: 1, .. }));
-    assert_eq!(runtime.completed_dispatch_count_for_test(), dispatches_before_sleep);
-    let learning_after_sleep = runtime.learning_state_for_test(organism_id).unwrap();
-    assert_eq!(learning_after_sleep.active_weight_generation, learning_before_sleep.active_weight_generation + 1);
-    assert_ne!(learning_after_sleep.active_weight_bank, learning_before_sleep.active_weight_bank);
-    assert!(runtime.active_lifetime_weights_for_test(organism_id).unwrap().iter().any(|value| *value != 0.0));
+    assert_eq!(
+        (memory_compactions[0].identity.organism_id_raw, memory_compactions[0].identity.cycle_id),
+        (organism_id.raw(), 1)
+    );
+    let mem_ckpt = runtime.memory_compaction_checkpoint(organism_id).unwrap();
+    assert_eq!(mem_ckpt.last_committed_cycle_id, Some(1));
+    assert!(matches!(mem_ckpt.phase, alife_core::MemoryCompactionPhase::Committed { cycle_id: 1, .. }));
+    assert_eq!(runtime.completed_dispatch_count_for_test(), dispatches_before);
+    let learning_after = runtime.learning_state_for_test(organism_id).unwrap();
+    assert_eq!(learning_after.active_weight_generation, learning_before.active_weight_generation + 1);
+    assert_ne!(learning_after.active_weight_bank, learning_before.active_weight_bank);
+    assert!(runtime.active_lifetime_weights_for_test(organism_id).unwrap().iter().any(|&v| v != 0.0));
 
     let resumed = loop {
         let result = runtime.tick().unwrap();
@@ -557,9 +424,8 @@ fn live_gpu_sleep_submits_commits_wakes_and_retains_learning() {
         assert!(Instant::now() < deadline, "awake dispatch did not resume");
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert_eq!(resumed[0].status, BrainTickStatus::Normal);
-    assert!(resumed[0].patch_sealed);
-    assert_eq!(runtime.completed_dispatch_count_for_test(), dispatches_before_sleep + 1);
+    assert_eq!((resumed[0].status, resumed[0].patch_sealed), (BrainTickStatus::Normal, true));
+    assert_eq!(runtime.completed_dispatch_count_for_test(), dispatches_before + 1);
     assert!(runtime.world_tick_for_test().raw() > Tick::ZERO.raw());
     drop(runtime);
     fs::remove_dir_all(root).unwrap();

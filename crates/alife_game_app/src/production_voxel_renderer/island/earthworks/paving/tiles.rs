@@ -123,4 +123,3 @@ pub(super) fn fire(index: usize) -> (Image, Image) {
     }
     (image_with_mips(N as u32, pigment, false, true), image_with_mips(N as u32, relief, true, true))
 }
-

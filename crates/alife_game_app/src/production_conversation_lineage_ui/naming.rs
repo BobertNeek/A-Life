@@ -80,16 +80,16 @@ fn collect_opening(world: &mut World) -> Option<bool> {
     let focused = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
     let blocked = menu_blocked(world)
         || crate::production_voxel_renderer::station_or_shaper_open(world)
-        || world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
+        || world.resource::<PlayState>().debug_mode;
     let hover = !blocked && focused && buttons.iter().any(|(e, i)| *i != UiPointer::None && shown(world, *e));
-    if world.resource::<ProductionConversationLineageUiState>().name_pointer_capture != hover {
-        world.resource_mut::<ProductionConversationLineageUiState>().name_pointer_capture = hover;
+    if world.resource::<ConversationLineageUi>().name_pointer_capture != hover {
+        world.resource_mut::<ConversationLineageUi>().name_pointer_capture = hover;
     }
-    if !focused && world.resource::<ProductionConversationLineageUiState>().naming.is_some() {
-        cancel(&mut world.resource_mut::<ProductionConversationLineageUiState>());
+    if !focused && world.resource::<ConversationLineageUi>().naming.is_some() {
+        cancel(&mut world.resource_mut::<ConversationLineageUi>());
         return None;
     }
-    let st = world.resource::<ProductionConversationLineageUiState>();
+    let st = world.resource::<ConversationLineageUi>();
     if blocked || !focused || st.input_open || st.input_capture_held {
         return None;
     }
@@ -112,11 +112,8 @@ pub(super) fn collect_input(world: &mut World) {
 }
 
 fn open_selected(world: &mut World, kb: bool) {
-    let (sel, creatures) = (
-        world.resource::<Fvr03ProductionVoxelSelectionResource>(),
-        world.resource::<Fvr04ProductionCreatureSceneResource>(),
-    );
-    let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
+    let (sel, creatures) = (world.resource::<VoxelSelection>(), world.resource::<CreatureScene>());
+    let Some(rt) = world.get_non_send::<BrainRuntime>() else { return };
     let Some(stable_id) = sel.selected.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id)
     else {
         return;
@@ -147,12 +144,12 @@ fn open_selected(world: &mut World, kb: bool) {
         pending_input: None,
         error: None,
     };
-    open(&mut world.resource_mut::<ProductionConversationLineageUiState>(), draft);
+    open(&mut world.resource_mut::<ConversationLineageUi>(), draft);
 }
 
 pub(super) fn sync_ime_window(world: &mut World) {
     let active = {
-        let st = world.resource::<ProductionConversationLineageUiState>();
+        let st = world.resource::<ConversationLineageUi>();
         st.naming.is_some() && st.input_open && !st.input_help_open
     };
     let target = (active && !menu_blocked(world)).then(|| focused_primary_window(world)).flatten();
@@ -171,18 +168,13 @@ pub(super) fn sync_ime_window(world: &mut World) {
         if !w.ime_enabled {
             w.ime_enabled = true;
         }
-    } else if world
-        .resource::<ProductionConversationLineageUiState>()
-        .naming
-        .as_ref()
-        .is_some_and(|d| !d.preedit.is_empty())
-    {
-        world.resource_mut::<ProductionConversationLineageUiState>().naming.as_mut().unwrap().preedit.clear();
+    } else if world.resource::<ConversationLineageUi>().naming.as_ref().is_some_and(|d| !d.preedit.is_empty()) {
+        world.resource_mut::<ConversationLineageUi>().naming.as_mut().unwrap().preedit.clear();
     }
 }
 
 fn collect_ordered_input(world: &mut World) {
-    let state = world.resource::<ProductionConversationLineageUiState>();
+    let state = world.resource::<ConversationLineageUi>();
     let naming = state.naming.is_some();
     let clicked = state.input_open
         && state.naming.as_ref().map_or_else(
@@ -217,15 +209,11 @@ fn collect_ordered_input(world: &mut World) {
             WindowEvent::KeyboardInput(k) if k.window == window && !k.repeat => Some(k),
             _ => None,
         });
-        append_player_speech_key_text(
-            &mut world.resource_mut::<ProductionConversationLineageUiState>().input,
-            keys,
-            false,
-        );
+        append_player_speech_key_text(&mut world.resource_mut::<ConversationLineageUi>().input, keys, false);
         return;
     }
     let ime_win = world.resource::<OpenInput>().ime_window.map(|(e, _)| e);
-    let mut st = world.resource_mut::<ProductionConversationLineageUiState>();
+    let mut st = world.resource_mut::<ConversationLineageUi>();
     let Some(draft) = st.naming.as_mut() else { return };
     draft.pending_input = msgs.map(|ms| {
         ms.into_iter()
@@ -245,7 +233,7 @@ fn collect_ordered_input(world: &mut World) {
     });
 }
 
-fn apply_ime(state: &mut ProductionConversationLineageUiState, ime: Ime) {
+fn apply_ime(state: &mut ConversationLineageUi, ime: Ime) {
     match ime {
         Ime::Preedit { value, .. } => {
             state.naming.as_mut().unwrap().preedit =
@@ -264,32 +252,25 @@ fn apply_ime(state: &mut ProductionConversationLineageUiState, ime: Ime) {
     }
 }
 
-fn open(state: &mut ProductionConversationLineageUiState, draft: Draft) {
+fn open(state: &mut ConversationLineageUi, draft: Draft) {
     state.input.clear();
     state.input_open = true;
     state.input_help_open = false;
     state.input_cue = SpeechInputCue::None;
     state.input_error = None;
     state.naming = Some(draft);
-    state.status = "Naming the selected individual".into();
 }
 
-fn cancel(state: &mut ProductionConversationLineageUiState) {
+fn cancel(state: &mut ConversationLineageUi) {
     state.naming = None;
     state.input_open = false;
     state.input.clear();
     state.input_help_open = false;
     state.input_cue = SpeechInputCue::None;
     state.input_error = None;
-    state.status = "Name entry cancelled".into();
 }
 
-fn target_matches(
-    d: &Draft,
-    sel: &Fvr03ProductionVoxelSelectionResource,
-    org: Option<OrganismId>,
-    world: &HeadlessWorld,
-) -> bool {
+fn target_matches(d: &Draft, sel: &VoxelSelection, org: Option<OrganismId>, world: &HeadlessWorld) -> bool {
     sel.selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id == Some(d.stable_id))
         && org == Some(d.organism_id)
         && world.entity(d.stable_id).is_some_and(|o| {
@@ -309,10 +290,10 @@ pub(super) fn handle_input<'a>(
     kb: &ButtonInput<KeyCode>,
     msgs: impl Iterator<Item = &'a KeyboardInput>,
     ptr: Option<composer::Control>,
-    sel: &Fvr03ProductionVoxelSelectionResource,
-    creatures: &Fvr04ProductionCreatureSceneResource,
+    sel: &VoxelSelection,
+    creatures: &CreatureScene,
     rt: &mut GpuLiveBrainRuntime,
-    state: &mut ProductionConversationLineageUiState,
+    state: &mut ConversationLineageUi,
     #[cfg(feature = "production-voxel-frontend")] dock: Option<&mut care_dock::State>,
 ) {
     let d = state.naming.as_ref().unwrap();
@@ -336,7 +317,7 @@ pub(super) fn handle_input<'a>(
 }
 
 fn edit<'a>(
-    state: &mut ProductionConversationLineageUiState,
+    state: &mut ConversationLineageUi,
     kb: &ButtonInput<KeyCode>,
     msgs: impl Iterator<Item = &'a KeyboardInput>,
     ptr: Option<composer::Control>,
@@ -405,14 +386,10 @@ fn edit<'a>(
     opening.is_none() && !ime_confirm && (submit || ptr == Some(composer::Control::Send))
 }
 
-fn complete(state: &mut ProductionConversationLineageUiState, result: Result<(), alife_world::RenameAgentError>) {
+fn complete(state: &mut ConversationLineageUi, result: Result<(), alife_world::RenameAgentError>) {
     use alife_world::RenameAgentError::*;
     match result {
-        Ok(()) => {
-            cancel(state);
-            state.status = "Individual name saved in the world; save the game to keep it across sessions".into();
-        }
-        Err(InvalidTarget) => cancel(state),
+        Ok(()) | Err(InvalidTarget) => cancel(state),
         Err(err) => {
             let msg = match err {
                 EmptyName => "Choose a name.",
@@ -423,7 +400,6 @@ fn complete(state: &mut ProductionConversationLineageUiState, result: Result<(),
                 InvalidTarget => unreachable!(),
             };
             state.naming.as_mut().unwrap().error = Some(msg);
-            state.status = msg.into();
         }
     }
 }

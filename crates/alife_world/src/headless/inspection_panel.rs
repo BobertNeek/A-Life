@@ -21,18 +21,14 @@ pub struct InspectionPanel {
 }
 
 impl InspectionPanel {
-    pub(crate) fn validate(
-        &self,
-        kind: WorldObjectKind,
-        visible_material: [f32; 3],
-    ) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != 1
-            || kind != WorldObjectKind::ActivityToy
-            || self.covered_material.into_iter().chain(self.inner_material).any(|v| !(0.0..=1.0).contains(&v))
-            || visible_material != self.reveal.map_or(self.covered_material, |_| self.inner_material)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    pub(crate) fn validate(&self, kind: WorldObjectKind, visible_material: [f32; 3]) -> alife_core::ContractResult<()> {
+        bail_if!(
+            self.schema_version != 1
+                || kind != WorldObjectKind::ActivityToy
+                || self.covered_material.into_iter().chain(self.inner_material).any(|v| !(0.0..=1.0).contains(&v))
+                || visible_material != self.reveal.map_or(self.covered_material, |_| self.inner_material),
+            ContractError::InvalidId
+        );
         if let Some(reveal) = self.reveal {
             reveal.actor.validate()?;
         }
@@ -45,12 +41,12 @@ impl HeadlessWorld {
         &mut self,
         id: WorldEntityId,
         inner_material: [f32; 3],
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> alife_core::ContractResult<()> {
         let object = self
             .objects
             .get_mut(&id.raw())
             .filter(|o| o.inspection_panel.is_none() && !o.consumed)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .ok_or(ContractError::InvalidId)?;
         let panel = InspectionPanel {
             schema_version: 1,
             covered_material: object.grounded_physical.material,

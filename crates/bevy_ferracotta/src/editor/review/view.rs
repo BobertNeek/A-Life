@@ -74,11 +74,6 @@ impl View {
             (around - (around - self.camera.pan) * (self.camera.zoom / old)).clamp(Vec2::splat(-3.), Vec2::splat(3.));
         self.size = UVec2::ZERO;
     }
-    #[cfg(test)]
-    pub fn camera(&self) -> (f32, Vec2) {
-        (self.camera.zoom, self.camera.pan)
-    }
-
     pub fn project(&mut self, size: Vec2, style: &StudioTheme) {
         let extent = (size * (1400. / size.max_element()).min(1.6)).round().max(Vec2::splat(8.)).as_uvec2();
         let backdrop = [theme::v(style.ink), theme::v(style.halo), theme::v(style.accent), theme::v(style.highlight)];

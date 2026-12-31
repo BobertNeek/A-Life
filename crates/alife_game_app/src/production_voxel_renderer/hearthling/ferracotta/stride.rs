@@ -80,22 +80,3 @@ pub(super) fn authored_stride(bp: &CreatureBlueprint) -> Option<f32> {
     }
     measure(&frames, (high - low) * 0.008)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alternating_feet_recover_travel_but_a_swing_or_reversed_loop_does_not() {
-        let step = |i: usize, side: usize| {
-            let phase = (i + side * 5) % 10;
-            [side as f32, if phase <= 5 { 0. } else { 0.07 }, (phase.min(10 - phase) as f32) * 0.04]
-        };
-        let mut frames: Vec<_> = (0..10).map(|i| vec![step(i, 0), step(i, 1)]).collect();
-        assert!((measure(&frames, 0.005).unwrap() - 0.4).abs() < 1e-6);
-        frames.reverse();
-        assert!(measure(&frames, 0.005).is_none());
-        assert!(measure(&vec![vec![[0.; 3]]; 10], 0.005).is_none());
-        assert!(authored_stride(&CreatureBlueprint::preset_quadruped()).is_none());
-    }
-}

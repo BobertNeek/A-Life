@@ -35,12 +35,12 @@ Controls rendering quality, post-processing, lighting, shadows, and world scale 
 | Setting | Control Type | Options / Values | Default | Apply Mode | Impact (`GPU/CPU/VRAM`) | Engine Wiring Target |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Graphics Preset** | Dropdown | `Low`, `Medium`, `High`, `Ultra`, `Custom` | Auto-detected | Requires Apply | High / Med / Med | Applies coordinated quality settings |
-| **World Scale Profile** | Dropdown | `MinimumSettings30x30`, `MinSpecComfort1080p`, `Balanced1080p`, `HighSpecScaleUp`, `ResearchScale` | `MinSpecComfort1080p` | **Restart Required** | High / High / High | `Fvr05ProductionUxSettings.preferred_profile_for_next_launch` |
+| **World Scale Profile** | Dropdown | `MinimumSettings30x30`, `MinSpecComfort1080p`, `Balanced1080p`, `HighSpecScaleUp`, `ResearchScale` | `MinSpecComfort1080p` | **Restart Required** | High / High / High | `PlaySettings.preferred_profile_for_next_launch` |
 | **Anti-Aliasing** | Dropdown | `Off`, `FXAA`, `SMAA Low`, `SMAA Medium`, `SMAA High`, `MSAA 4x` | `FXAA` | Requires Apply | Med / Low / Med | `Fxaa.enabled`, `Smaa`, `Msaa::Off`/`Sample4` |
 | **Sharpening (CAS)** | Slider | `0%` to `100%` | `25%` | Live Preview | Low / Low / Low | `ContrastAdaptiveSharpening` |
 | **Texture Filtering (Anisotropic)** | Dropdown | `Trilinear`, `2x`, `4x`, `8x`, `16x` | `16x` | Requires Apply | Low / Low / Low | `ImageSamplerDescriptor.anisotropy_clamp` on terrain/material textures |
 | **Shadow Quality** | Dropdown | `Off`, `Low`, `Medium`, `High`, `Ultra` | `High` | Requires Apply | High / Med / Med | `DirectionalLightShadowMap.size`, `shadows_enabled`, `ShadowFilteringMethod`, cascades |
-| **Soft Contact Shadows** | Toggle | `Off`, `On` | `On` | Requires Apply | Low / Low / Low | `groundlight::Pool` & `Fvr11ProductionContactShadow` visibility |
+| **Soft Contact Shadows** | Toggle | `Off`, `On` | `On` | Requires Apply | Low / Low / Low | `groundlight::Pool` & `ContactShadow` visibility |
 | **Terrain Ambient Occlusion** | Dropdown | `Off`, `Low`, `Medium`, `High` | `High` | Requires Apply | Low / Low / Low | `IslandTerrainUniform.detail_params.y` (horizon AO strength) |
 | **Atmospheric Fog** | Dropdown | `Off`, `Low`, `Medium`, `High` | `Medium` | Requires Apply | Low / Low / Low | `DistanceFog` alpha and falloff distances |
 | **View / Draw Distance** | Dropdown | `Low`, `Medium`, `High`, `Ultra` | `High` | Requires Apply | High / Med / Low | `island.rs` chunk LOD & prop visibility distance multiplier |
@@ -118,12 +118,12 @@ Controls simulation focus pause, default playback speed, periodic auto-save, cam
 
 | Setting | Control Type | Options / Values | Default | Apply Mode | Impact (`GPU/CPU/VRAM`) | Engine Wiring Target |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Pause on Focus Loss** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `handle_pause_on_focus_loss` & `Fvr05ProductionUxSettings.pause_on_focus_loss` |
+| **Pause on Focus Loss** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `handle_pause_on_focus_loss` & `PlaySettings.pause_on_focus_loss` |
 | **Default Playback Speed** | Dropdown | `1x`, `Max` | `1x` | Live Preview | Low / Low / Low | Startup `ProductionRunMode` |
 | **Auto-Save Frequency** | Dropdown | `Off`, `Every 5 Min`, `Every 10 Min`, `Every 15 Min` | `Every 10 Min` | Live Preview | Low / Low / Low | `tick_auto_save` calling `menu::save` |
-| **Default Camera Mode** | Dropdown | `Isometric`, `Orbit` | `Isometric` | Live Preview | Low / Low / Low | `Fvr05ProductionUxSettings.camera_mode` & reset view |
+| **Default Camera Mode** | Dropdown | `Isometric`, `Orbit` | `Isometric` | Live Preview | Low / Low / Low | `PlaySettings.camera_mode` & reset view |
 | **Camera Zoom Distance** | Dropdown | `Close`, `Medium`, `Far` | `Medium` | Live Preview | Low / Low / Low | `OrthographicProjection.scale` on reset |
-| **Auto-Follow Selection** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `Fvr04ProductionCreatureFollowResource` default |
+| **Auto-Follow Selection** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `CreatureFollow` default |
 | **Smooth Portrait Camera** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `encounter_camera` tilt & `orchard::fx::frame_hand_focus` |
 | **Contextual Hints** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `care_dock::FirstGesture` invitation visibility |
 | **Creature Footprints** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `field_signs::Trail` visibility |
@@ -144,8 +144,8 @@ Controls HUD visibility, opacity, UI scale, speech subtitles, and the live perfo
 | **Selected Creature Panel** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `status_hud::HudRoot` visibility |
 | **Care Dock** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `care_dock::DockRoot` visibility |
 | **Menu & Shutter Buttons** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | Corner menu button & field camera shutter button visibility |
-| **Creature Focus Lantern** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `Fvr04ProductionCreatureWorldLabel` visibility |
-| **Subtitles** | Dropdown | `Off`, `Speech Only`, `Full + Translation` | `Speech Only` | Live Preview | Low / Low / Low | Subtitle Banner & `ProductionConversationLineageUiState` |
+| **Creature Focus Lantern** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `CreatureWorldLabel` visibility |
+| **Subtitles** | Dropdown | `Off`, `Speech Only`, `Full + Translation` | `Speech Only` | Live Preview | Low / Low / Low | Subtitle Banner & `ConversationLineageUi` |
 | **Speech Frequency** | Dropdown | `Off`, `Sparse`, `Normal`, `Frequent` | `Normal` | Live Preview | Low / Low / Low | `NarrationDisplayFrequency` sync |
 | **Subtitle Text Size** | Dropdown | `Small`, `Medium`, `Large`, `Extra Large` | `Medium` | Live Preview | Low / Low / Low | Subtitle Banner font size |
 | **Subtitle Background Opacity** | Slider | `0%` to `100%` | `60%` | Live Preview | Low / Low / Low | Subtitle Banner background alpha |

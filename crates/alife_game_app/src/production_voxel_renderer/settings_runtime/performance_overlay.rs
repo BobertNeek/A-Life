@@ -93,4 +93,3 @@ fn process_sample() -> (Option<CpuTimes>, Option<f64>) {
     let memory_gib = memory_ok.then(|| memory.WorkingSetSize as f64 / 1_073_741_824.);
     (times, memory_gib)
 }
-

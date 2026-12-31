@@ -7,8 +7,8 @@ use crate::SchemaKind;
 // Declaration order is the serialized DiagnosticCode discriminant.
 macro_rules! contract_errors {
     ($($name:ident $({ $($field:ident: $ty:ty),+ })? => $message:literal,)*) => {
-        #[derive(Debug, Error, PartialEq, Eq)]
-        pub enum ScaffoldContractError {
+        #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+        pub enum ContractError {
             $(#[error($message)] $name $({ $($field: $ty),+ })?,)*
         }
 
@@ -17,7 +17,7 @@ macro_rules! contract_errors {
             $($name,)*
         }
 
-        impl ScaffoldContractError {
+        impl ContractError {
             pub(crate) const fn diagnostic_code(&self) -> DiagnosticCode {
                 match self {
                     $(Self::$name { .. } => DiagnosticCode::$name,)*

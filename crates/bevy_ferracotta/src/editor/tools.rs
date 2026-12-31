@@ -28,6 +28,7 @@ pub enum Tool {
     Morph,
     Body,
 }
+
 /// A latched alternative to holding a key during a pointer gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DragMode {
@@ -54,6 +55,7 @@ pub(super) enum FileAction {
     AsCreature,
     SavePart(Option<u32>),
 }
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Command {
     Rig(rigging::Action),
@@ -241,10 +243,7 @@ pub(super) fn body_part(a: &ModularAttachment) -> bool {
 }
 
 pub(super) fn pickable(mode: Tool, a: &ModularAttachment) -> bool {
-    match mode {
-        Tool::Body => body_part(a),
-        _ => true,
-    }
+    mode != Tool::Body || body_part(a)
 }
 
 pub(super) fn apply(
@@ -564,4 +563,3 @@ pub(super) fn advance(
         state.tools.jump = false;
     }
 }
-

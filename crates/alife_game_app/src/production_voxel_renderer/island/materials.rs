@@ -304,7 +304,7 @@ pub(super) fn spawn(world: &mut World, terrain: &alife_world::TerrainSurface, se
         NoFrustumCulling,
         NotShadowCaster,
         bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
     world.spawn((
         Name::new("Island ocean"),
@@ -313,7 +313,7 @@ pub(super) fn spawn(world: &mut World, terrain: &alife_world::TerrainSurface, se
         Transform::from_translation(sea_center),
         NotShadowCaster,
         bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
     let emitters = GLOW_ART
         .iter()
@@ -540,11 +540,6 @@ pub(super) fn disable_hdr(e: &mut EntityWorldMut) {
     e.remove::<(Hdr, bevy::post_process::bloom::Bloom)>();
 }
 
-#[cfg(test)]
-pub(in crate::production_voxel_renderer) fn filter_terrain_texture(img: &mut Image) {
-    filter_terrain_texture_with_anisotropy(img, 8);
-}
-
 pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotropy(image: &mut Image, aniso: u16) {
     use bevy::image::{ImageFilterMode, ImageSamplerDescriptor};
     let d = &mut image.texture_descriptor;
@@ -587,4 +582,3 @@ pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotro
         (ImageFilterMode::Linear, ImageFilterMode::Linear, ImageFilterMode::Linear, aniso.clamp(1, 16));
     image.sampler = ImageSampler::Descriptor(s);
 }
-

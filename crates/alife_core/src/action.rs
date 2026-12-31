@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_optional_target, ActionId, Confidence, DurationTicks, Intensity, OrganismId,
-    ScaffoldContractError, SchemaKind, SchemaVersions, Validate, Vec3f, WorldEntityId,
+    ensure_current_version, validate_optional_target, ActionId, Confidence, ContractError, ContractResult,
+    DurationTicks, Intensity, OrganismId, SchemaKind, SchemaVersions, Validate, Vec3f, WorldEntityId,
 };
 
 #[repr(u8)]
@@ -26,7 +26,7 @@ impl ActionKind {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_raw(raw: u8) -> ContractResult<Self> {
         match raw {
             0 => Ok(Self::Idle),
             1 => Ok(Self::Hold),
@@ -38,7 +38,7 @@ impl ActionKind {
             7 => Ok(Self::Write),
             8 => Ok(Self::Gesture),
             9 => Ok(Self::Look),
-            _ => Err(ScaffoldContractError::InvalidActionCandidate),
+            _ => Err(ContractError::InvalidActionCandidate),
         }
     }
     pub const fn canonical_id(self) -> ActionId {
@@ -76,11 +76,11 @@ impl ActionArbitrationTraceRef {
     pub const fn is_valid(self) -> bool {
         self.0 != 0
     }
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
+    pub fn validate(self) -> ContractResult<Self> {
         if self.is_valid() {
             Ok(self)
         } else {
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         }
     }
 }
@@ -102,10 +102,10 @@ pub struct TeacherLessonMetadata {
 }
 
 impl TeacherLessonMetadata {
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
+    pub fn validate(self) -> ContractResult<Self> {
         validate_optional_target(self.teacher_entity)?;
         if self.lesson_id == 0 {
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         } else {
             Ok(self)
         }
@@ -127,13 +127,9 @@ pub struct MotorPayloadRef {
 }
 
 impl MotorPayloadRef {
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
-        if self.payload_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if self.schema_version == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    pub fn validate(self) -> ContractResult<Self> {
+        bail_if!(self.payload_id == 0, ContractError::InvalidId);
+        bail_if!(self.schema_version == 0, ContractError::ScalarOutOfRange);
         Ok(self)
     }
 }
@@ -149,7 +145,7 @@ impl ActionTarget {
     pub const fn new(entity: Option<WorldEntityId>, position: Option<Vec3f>) -> Self {
         Self { entity, position }
     }
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
+    pub fn validate(self) -> ContractResult<Self> {
         validate_optional_target(self.entity)?;
         if let Some(position) = self.position {
             position.validate()?;
@@ -183,7 +179,7 @@ impl ActionCommand {
         target_entity: Option<WorldEntityId>,
         confidence: Confidence,
         duration_ticks: DurationTicks,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::structured(
             organism_id,
             kind.canonical_id(),
@@ -211,8 +207,8 @@ impl ActionCommand {
         teacher_lesson: Option<TeacherLessonMetadata>,
         motor_payload: Option<MotorPayloadRef>,
         arbitration_trace: Option<ActionArbitrationTraceRef>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let command = Self {
+    ) -> ContractResult<Self> {
+        Self {
             abi_version: Self::ABI_VERSION,
             organism_id,
             action_id,
@@ -226,22 +222,19 @@ impl ActionCommand {
             teacher_lesson,
             motor_payload,
             arbitration_trace,
-        };
-        command.validate_contract()?;
-        Ok(command)
+        }
+        .validated()
     }
 }
 
 impl Validate for ActionCommand {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::ActionAbi, self.abi_version)?;
         self.organism_id.validate()?;
         self.action_id.validate()?;
         ActionTarget::new(self.target_entity, self.target_position).validate()?;
         Intensity::new(self.intensity.raw())?;
-        if self.duration_ticks.raw() == 0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+        bail_if!(self.duration_ticks.raw() == 0, ContractError::ScalarOutOfRange);
         Confidence::new(self.confidence.raw())?;
         if let Some(teacher_lesson) = self.teacher_lesson {
             teacher_lesson.validate()?;

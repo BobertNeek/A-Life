@@ -1,71 +1,9 @@
-//! Static, world-aligned island shore color and mipmapped water normals.
-//! All depth samples come from the selected collision surface. No world writes,
-//! extra water geometry, per-frame texture updates, or custom shaders.
+//! Mipmapped image builder for procedural island textures.
 use super::*;
 use bevy::{
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    mesh::UvChannel,
-    prelude::Meshable,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
-
-const SHORE_SIZE: u32 = 1024;
-const RIPPLE_SIZE: u32 = 128;
-const SHORE_PADDING: f32 = 80.0;
-const RIPPLE_METRES: f32 = 32.0;
-
-fn smooth(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn water_color(x: f32, z: f32, ground: Option<f32>, shore_distance: f32) -> [f32; 4] {
-    let depth = (-ground.unwrap_or(-12.0)).max(0.0);
-    let near_shore = 1.0 - smooth(8.0, 45.0, shore_distance);
-    let shallow = (1.0 - smooth(0.3, 10.0, depth)) * near_shore;
-    let deep = Vec3::new(0.008, 0.055, 0.180);
-    let turquoise = Vec3::new(0.035, 0.250, 0.300);
-    let mut color = deep.lerp(turquoise, shallow);
-    // Quiet, irregular wave bands; fade to the deep color at texture edges.
-    let bands = (x * 0.61 + z * 0.37 + (z * 0.043).sin()).sin() * (x * 0.19 - z * 0.31).sin();
-    color *= 1.0 + bands * shallow * 0.07;
-    let broken = smooth(-0.5, 0.7, (x * 0.33 + (z * 0.19).sin()).sin());
-    let foam = smooth(0.0, 0.07, depth) * (1.0 - smooth(0.16, 0.85, depth)) * (0.35 + 0.45 * broken) * near_shore;
-    color = color.lerp(Vec3::new(0.72, 0.78, 0.73), foam);
-    [color.x, color.y, color.z, 1.0]
-}
-
-fn distances_to_dry_land(ground: &[Option<f32>], width: usize, step: bevy::prelude::Vec2) -> Vec<f32> {
-    // Two bounded chamfer passes. This presentation mask prevents an existing
-    // shallow sea-floor channel from drawing a long colored ribbon offshore.
-    let height = ground.len() / width;
-    let diagonal = step.length();
-    let mut distances: Vec<_> =
-        ground.iter().map(|h| if h.is_some_and(|h| h >= 0.0) { 0.0 } else { f32::INFINITY }).collect();
-    for reverse in [false, true] {
-        for index in 0..distances.len() {
-            let i = if reverse { distances.len() - 1 - index } else { index };
-            let (x, y) = (i % width, i / width);
-            let mut distance = distances[i];
-            let horizontal = if reverse { (x + 1 < width).then_some(i + 1) } else { (x > 0).then(|| i - 1) };
-            if let Some(other) = horizontal {
-                distance = distance.min(distances[other] + step.x);
-            }
-            let vertical = if reverse { (y + 1 < height).then_some(i + width) } else { (y > 0).then(|| i - width) };
-            if let Some(other) = vertical {
-                distance = distance.min(distances[other] + step.y);
-                if x > 0 {
-                    distance = distance.min(distances[other - 1] + diagonal);
-                }
-                if x + 1 < width {
-                    distance = distance.min(distances[other + 1] + diagonal);
-                }
-            }
-            distances[i] = distance;
-        }
-    }
-    distances
-}
 
 pub(super) fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: bool) -> Image {
     let mut data = Vec::with_capacity((size * size * 4 * 4 / 3) as usize);
@@ -98,8 +36,6 @@ pub(super) fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool
                     }
                 }
                 if normal {
-                    // Coarser mip footprints represent more distant or grazing rays.
-                    // Reduce their lateral slope as the sampled area grows.
                     average = Vec3::new(average.x * 0.38, average.y * 0.38, average.z).normalize();
                 }
                 smaller.push([average.x, average.y, average.z, 1.0]);
@@ -127,71 +63,3 @@ pub(super) fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool
     });
     image
 }
-
-pub(super) fn island_water(
-    surface: &alife_world::TerrainSurface,
-    size: bevy::prelude::Vec2,
-    center: Vec3,
-) -> (Mesh, StandardMaterial, [Image; 2]) {
-    let span = bevy::prelude::Vec2::new(
-        (surface.width - 1) as f32 * surface.spacing,
-        (surface.depth - 1) as f32 * surface.spacing,
-    ) + bevy::prelude::Vec2::splat(SHORE_PADDING * 2.0);
-    let origin =
-        bevy::prelude::Vec2::new(surface.origin_x, surface.origin_z) - bevy::prelude::Vec2::splat(SHORE_PADDING);
-    let mut ground = Vec::with_capacity((SHORE_SIZE * SHORE_SIZE) as usize);
-    for y in 0..SHORE_SIZE {
-        for x in 0..SHORE_SIZE {
-            let world_x = origin.x + (x as f32 + 0.5) / SHORE_SIZE as f32 * span.x;
-            let world_z = origin.y + (y as f32 + 0.5) / SHORE_SIZE as f32 * span.y;
-            ground.push(surface.height(world_x, world_z));
-        }
-    }
-    let distances = distances_to_dry_land(&ground, SHORE_SIZE as usize, span / SHORE_SIZE as f32);
-    let shore = ground
-        .iter()
-        .zip(distances)
-        .enumerate()
-        .map(|(i, (&ground, distance))| {
-            let world_x = origin.x + (i as u32 % SHORE_SIZE) as f32 / SHORE_SIZE as f32 * span.x;
-            let world_z = origin.y + (i as u32 / SHORE_SIZE) as f32 / SHORE_SIZE as f32 * span.y;
-            water_color(world_x, world_z, ground, distance)
-        })
-        .collect();
-    let mut normals = Vec::with_capacity((RIPPLE_SIZE * RIPPLE_SIZE) as usize);
-    for y in 0..RIPPLE_SIZE {
-        for x in 0..RIPPLE_SIZE {
-            let u = x as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
-            let v = y as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
-            let nx = 0.042 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos() + 0.019 * (u * 9.0 - v * 3.0).cos();
-            let ny = 0.022 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos() - 0.008 * (u * 9.0 - v * 3.0).cos();
-            let n = Vec3::new(nx, ny, 1.0).normalize();
-            normals.push([n.x, n.y, n.z, 1.0]);
-        }
-    }
-    let mut mesh = Mesh::from(bevy::prelude::Plane3d::default().mesh().size(size.x, size.y));
-    let bevy::mesh::VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
-    else {
-        unreachable!()
-    };
-    let uv0: Vec<_> = positions
-        .iter()
-        .map(|p| [(p[0] + center.x - origin.x) / span.x, (p[2] + center.z - origin.y) / span.y])
-        .collect();
-    let uv1: Vec<_> =
-        positions.iter().map(|p| [(p[0] + center.x) / RIPPLE_METRES, (p[2] + center.z) / RIPPLE_METRES]).collect();
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1);
-    mesh.generate_tangents().expect("valid water plane UVs");
-    (
-        mesh,
-        StandardMaterial {
-            perceptual_roughness: 0.38,
-            reflectance: 0.35,
-            normal_map_channel: UvChannel::Uv1,
-            ..default()
-        },
-        [image_with_mips(SHORE_SIZE, shore, false, false), image_with_mips(RIPPLE_SIZE, normals, true, true)],
-    )
-}
-

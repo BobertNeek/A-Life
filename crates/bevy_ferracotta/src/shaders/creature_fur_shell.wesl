@@ -137,11 +137,18 @@ fn vertex(raw: Vertex) -> FurVertexOutput {
 // Consistent downward/tailward V-axis triplanar lookup so combed locks flow smoothly across every plane!
 fn triplanar_strand(pos: vec3<f32>, blend: vec3<f32>, tiling: f32) -> vec4<f32> {
     // Explicit LOD: these calls follow a non-uniform discard, where implicit
-    // derivatives are undefined.
-    let sx = textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.z, -pos.y) * tiling, 0.0);
-    let sy = textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.x, pos.z) * tiling, 0.0);
-    let sz = textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.x, -pos.y) * tiling, 0.0);
-    return sx * blend.x + sy * blend.y + sz * blend.z;
+    // derivatives are undefined. Skip near-zero axes (blend uses pow 5).
+    var acc = vec4<f32>(0.0);
+    if blend.x > 0.005 {
+        acc += textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.z, -pos.y) * tiling, 0.0) * blend.x;
+    }
+    if blend.y > 0.005 {
+        acc += textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.x, pos.z) * tiling, 0.0) * blend.y;
+    }
+    if blend.z > 0.005 {
+        acc += textureSampleLevel(strand_tex, strand_sampler, vec2<f32>(pos.x, -pos.y) * tiling, 0.0) * blend.z;
+    }
+    return acc;
 }
 
 @fragment

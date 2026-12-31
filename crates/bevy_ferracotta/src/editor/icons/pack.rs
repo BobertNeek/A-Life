@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-/// Stable identifiers shared by the editor, import dialog and CLI.
+/// Stable identifiers shared by the editor, import dialog and CLI (kept strictly sorted for binary search).
 pub const ICON_NAMES: &[&str] = &[
     "adult",
     "afraid",
@@ -259,4 +259,3 @@ impl Skin<'_> {
         ImageNode { color: if tint { color } else { Color::WHITE }, ..ImageNode::new(image) }
     }
 }
-

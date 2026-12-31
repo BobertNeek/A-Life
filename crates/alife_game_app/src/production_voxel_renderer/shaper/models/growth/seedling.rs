@@ -203,4 +203,3 @@ pub(super) fn mesh(kind: &str, progress: f32, leader: [Vec3; 4]) -> Mesh {
     }
     shoot.finish()
 }
-

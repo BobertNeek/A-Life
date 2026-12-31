@@ -1,7 +1,7 @@
 //! Nonblocking exact-population GPU checkpoint capture.
 //!
-//! This is a persistence transaction boundary. It copies one immutable view of
-//! every admitted resident into one staging arena and maps that arena once.
+//! Copies one immutable view of every admitted resident into one staging arena
+//! and maps that arena once.
 
 use std::{
     ops::Range,
@@ -9,12 +9,13 @@ use std::{
 };
 
 use alife_core::{
-    BrainClassId, BrainWorkReceipt, CanonicalDigestBuilder, GpuConsolidationRequest, NeuralThrottleDecision,
-    OrganismId, OutcomeCreditReplayKey, PhenotypeHash, ScaffoldContractError, Tick,
+    BrainClassId, BrainWorkReceipt, CanonicalDigestBuilder, ContractError, ContractResult, GpuConsolidationRequest,
+    NeuralThrottleDecision, OrganismId, OutcomeCreditReplayKey, PhenotypeHash, Tick,
 };
 
 use crate::{
     closed_loop_buffers::{GpuBrainSlot, GpuFixedSlotRanges, GpuFixedSlotUpload},
+    closed_loop_runtime::ResidentLearningBanks,
     GpuActivityRuntimeSnapshot, GpuBrainHandle, GpuClosedLoopBackend, GpuCompactCheckpointAuthorityV1,
     GpuPendingEligibilityRecord, GpuSleepStagingReceipt, GpuSlotLearningStateRecord, GpuV11Checkpoint,
     PendingEligibilityReceipt,
@@ -22,6 +23,9 @@ use crate::{
 
 pub const GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION: u16 = 1;
 const GPU_EXACT_POPULATION_SET_DIGEST_DOMAIN: &[u8] = b"alife.gpu.exact-population-set.v1";
+const ERR_OWN: ContractError = ContractError::BrainOwnershipMismatch;
+const ERR_CGM: ContractError = ContractError::ConsolidationGenerationMismatch;
+const ERR_UNAVAIL: ContractError = ContractError::NeuralBackendUnavailable;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuExactPopulationCaptureMetricsV1 {
@@ -87,62 +91,44 @@ impl GpuExactPopulationCaptureRowV1 {
     pub const fn identity(&self) -> &GpuExactPopulationCaptureIdentityV1 {
         &self.identity
     }
-
-    pub fn brain_slot_bytes(&self) -> &[u8] {
-        &self.brain_slot_bytes
+    alife_core::slice_getters! {
+        brain_slot_bytes: &[u8],
+        phenotype_identity_bytes: &[u8],
+        immutable_plan_bytes: &[u8],
+        immutable_weight_bytes: &[u8],
+        mutable_state_bytes: &[u8],
     }
-
-    pub fn phenotype_identity_bytes(&self) -> &[u8] {
-        &self.phenotype_identity_bytes
-    }
-
-    pub fn immutable_plan_bytes(&self) -> &[u8] {
-        &self.immutable_plan_bytes
-    }
-
-    pub fn immutable_weight_bytes(&self) -> &[u8] {
-        &self.immutable_weight_bytes
-    }
-
-    pub fn mutable_state_bytes(&self) -> &[u8] {
-        &self.mutable_state_bytes
-    }
-
     pub const fn activity_snapshot(&self) -> &GpuActivityRuntimeSnapshot {
         &self.activity_snapshot
     }
-
     pub const fn completed_sleep(&self) -> Option<&GpuExactCompletedSleepCaptureV1> {
         self.completed_sleep.as_ref()
     }
 
-    pub fn compact_checkpoint_authority(&self) -> Result<GpuCompactCheckpointAuthorityV1, ScaffoldContractError> {
+    pub fn compact_checkpoint_authority(&self) -> ContractResult<GpuCompactCheckpointAuthorityV1> {
         let pending =
             self.pending_eligibility.map(crate::closed_loop_checkpoint::pending_parts_from_receipt).transpose()?;
+        let id = &self.identity;
         GpuCompactCheckpointAuthorityV1::try_new(
-            self.identity.active_activation_side,
-            self.identity.logical_dispatch_generation,
-            self.identity.active_weight_generation,
-            self.identity.active_weight_bank,
-            self.identity.active_eligibility_generation,
-            self.identity.inactive_eligibility_generation,
-            self.identity.active_eligibility_bank,
-            self.identity.replay_journal_generation,
-            self.identity.replay_journal_cursor,
-            self.identity.replay_journal_event_count,
-            self.identity.transaction_generation,
+            id.active_activation_side,
+            id.logical_dispatch_generation,
+            id.active_weight_generation,
+            id.active_weight_bank,
+            id.active_eligibility_generation,
+            id.inactive_eligibility_generation,
+            id.active_eligibility_bank,
+            id.replay_journal_generation,
+            id.replay_journal_cursor,
+            id.replay_journal_event_count,
+            id.transaction_generation,
             self.last_learning_replay_key,
             pending,
-            self.identity.v11.clone(),
+            id.v11.clone(),
         )
     }
 
-    pub(crate) fn fixed_slot_upload(&self) -> Result<GpuFixedSlotUpload, ScaffoldContractError> {
-        let words = |bytes: &[u8]| -> Result<Vec<u32>, ScaffoldContractError> {
-            bytemuck::try_cast_slice::<u8, u32>(bytes)
-                .map(<[u32]>::to_vec)
-                .map_err(|_| ScaffoldContractError::ConsolidationGenerationMismatch)
-        };
+    pub(crate) fn fixed_slot_upload(&self) -> ContractResult<GpuFixedSlotUpload> {
+        let words = |b: &[u8]| bytemuck::try_cast_slice::<u8, u32>(b).map(<[u32]>::to_vec).map_err(|_| ERR_CGM);
         Ok(GpuFixedSlotUpload::from_existing_slot(
             self.brain_slot.clone(),
             self.ranges.clone(),
@@ -172,22 +158,14 @@ pub struct GpuExactPopulationCaptureV1 {
 }
 
 impl GpuExactPopulationCaptureV1 {
-    pub const fn checkpoint_tick(&self) -> Tick {
-        self.checkpoint_tick
+    alife_core::copy_getters! {
+        checkpoint_tick: Tick,
+        capture_transaction_generation: u64,
+        population_set_digest: [u64; 4],
     }
-
-    pub const fn capture_transaction_generation(&self) -> u64 {
-        self.capture_transaction_generation
-    }
-
-    pub const fn population_set_digest(&self) -> [u64; 4] {
-        self.population_set_digest
-    }
-
     pub fn rows(&self) -> &[GpuExactPopulationCaptureRowV1] {
         &self.rows
     }
-
     pub const fn bytes_copied(&self) -> u64 {
         self.bytes_copied
     }
@@ -253,23 +231,14 @@ impl GpuExactPopulationCaptureTicketV1 {
             1
         }
     }
-
     pub const fn map_operations(&self) -> u64 {
         self.gpu_copy_submissions()
     }
-
-    pub const fn staging_bytes(&self) -> u64 {
-        self.staging_bytes
+    alife_core::copy_getters! {
+        staging_bytes: u64,
+        capture_transaction_generation: u64,
+        population_set_digest: [u64; 4],
     }
-
-    pub const fn capture_transaction_generation(&self) -> u64 {
-        self.capture_transaction_generation
-    }
-
-    pub const fn population_set_digest(&self) -> [u64; 4] {
-        self.population_set_digest
-    }
-
     pub fn retained_staging_bytes(&self) -> u64 {
         if self.staging.is_some() {
             self.staging_bytes
@@ -289,16 +258,15 @@ impl GpuExactPopulationCaptureTicketV1 {
 impl GpuClosedLoopBackend {
     /// A restored Completed sleep permit occupies a checkpoint transaction
     /// even though its capture already resides on disk.
-    pub fn reserve_restored_recommit_generation(&mut self, generation: u64) -> Result<(), ScaffoldContractError> {
+    pub fn reserve_restored_recommit_generation(&mut self, generation: u64) -> ContractResult<()> {
         self.require_production()?;
         self.ensure_ready()?;
-        if generation != self.next_exact_population_capture_generation
-            || !self.sleep_jobs.values().any(|job| job.restored_staging_digest.is_some())
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        self.next_exact_population_capture_generation =
-            generation.checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        bail_if!(
+            generation != self.next_exact_population_capture_generation
+                || !self.sleep_jobs.values().any(|job| job.restored_staging_digest.is_some()),
+            ERR_CGM
+        );
+        self.next_exact_population_capture_generation = generation.checked_add(1).ok_or(ERR_CGM)?;
         Ok(())
     }
 
@@ -306,24 +274,15 @@ impl GpuClosedLoopBackend {
         self.exact_population_capture_metrics
     }
 
-    /// Check the complete ordered population against both the backend index
-    /// and occupied slots, including their generations. No GPU work is issued.
     pub fn validate_exact_population_residents(
         &self,
         handles: impl ExactSizeIterator<Item = GpuBrainHandle>,
-    ) -> Result<(), ScaffoldContractError> {
-        if handles.len() != self.organisms.len() {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
+    ) -> ContractResult<()> {
+        bail_if!(handles.len() != self.organisms.len(), ERR_OWN);
         for (handle, resident) in handles.zip(self.organisms.values()) {
-            if handle != *resident {
-                return Err(ScaffoldContractError::BrainOwnershipMismatch);
-            }
+            bail_if!(handle != *resident, ERR_OWN);
             self.validate_handle_backend(handle)?;
-            self.class_buckets
-                .get(&handle.class_id().raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-                .resident(handle)?;
+            self.resident(handle)?;
         }
         Ok(())
     }
@@ -333,29 +292,22 @@ impl GpuClosedLoopBackend {
         checkpoint_tick: Tick,
         capture_transaction_generation: u64,
         handles: &[GpuBrainHandle],
-    ) -> Result<GpuExactPopulationCaptureTicketV1, ScaffoldContractError> {
+    ) -> ContractResult<GpuExactPopulationCaptureTicketV1> {
         self.require_production()?;
         self.ensure_ready()?;
-        if capture_transaction_generation == 0
-            || capture_transaction_generation != self.next_exact_population_capture_generation
-            || handles.windows(2).any(|pair| pair[0].organism_id().raw() >= pair[1].organism_id().raw())
-        {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
-        let next_capture_transaction_generation =
-            capture_transaction_generation.checked_add(1).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-
-        // Complete preflight precedes encoder creation. A stale or foreign row
-        // therefore cannot submit a partial population capture.
+        bail_if!(
+            capture_transaction_generation == 0
+                || capture_transaction_generation != self.next_exact_population_capture_generation
+                || handles.windows(2).any(|p| p[0].organism_id().raw() >= p[1].organism_id().raw()),
+            ERR_OWN
+        );
+        let next_gen = capture_transaction_generation.checked_add(1).ok_or(ERR_UNAVAIL)?;
         self.validate_exact_population_residents(handles.iter().copied())?;
         let population_set_digest = population_set_digest(handles);
 
-        // The exact resident set can be empty after the final death. Preserve
-        // the normal transaction identity without allocating or mapping a GPU
-        // buffer when there is no neural state to capture.
         if handles.is_empty() {
             let (_, receiver) = mpsc::channel();
-            self.next_exact_population_capture_generation = next_capture_transaction_generation;
+            self.next_exact_population_capture_generation = next_gen;
             return Ok(GpuExactPopulationCaptureTicketV1 {
                 backend_instance_id: self.backend_instance_id,
                 capture_transaction_generation,
@@ -370,34 +322,25 @@ impl GpuClosedLoopBackend {
             });
         }
 
-        let mut destination_cursor = 0_u64;
+        let mut cursor = 0_u64;
         let mut rows = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let bucket = self
-                .class_buckets
-                .get(&handle.class_id().raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-                .bucket_for_handle(*handle)?;
-            let resident = bucket
-                .slots
-                .get(handle.slot() as usize)
-                .and_then(Option::as_ref)
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        for &handle in handles {
+            let bucket = self.bucket_for_handle(handle)?;
+            let resident = bucket.slots.get(handle.slot() as usize).and_then(Option::as_ref).ok_or(ERR_OWN)?;
             let active_activation_side = bucket
                 .pipelines
                 .slot_active_side(handle.slot(), handle.generation())
                 .map_err(super::closed_loop_runtime::map_gpu_contract_error)?;
-            let activity_snapshot = self.snapshot_activity_state(*handle)?;
-            let mut matching_sleep_jobs = self.sleep_jobs.values().filter(|job| job.handle == *handle);
-            let completed_sleep = matching_sleep_jobs.next().map(|job| GpuExactCompletedSleepCaptureV1 {
-                request: job.request,
-                receipt: job.receipt,
-                restored_completed: job.restored_staging_digest.is_some(),
-                restored_staging_digest: job.restored_staging_digest,
+            let activity_snapshot = self.snapshot_activity_state(handle)?;
+            let mut matching_sleep = self.sleep_jobs.values().filter(|j| j.handle == handle);
+            let completed_sleep = matching_sleep.next().map(|j| GpuExactCompletedSleepCaptureV1 {
+                request: j.request,
+                receipt: j.receipt,
+                restored_completed: j.restored_staging_digest.is_some(),
+                restored_staging_digest: j.restored_staging_digest,
             });
-            if matching_sleep_jobs.next().is_some() {
-                return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-            }
+            bail_if!(matching_sleep.next().is_some(), ERR_CGM);
+            let b = resident.banks;
             let identity = GpuExactPopulationCaptureIdentityV1 {
                 schema_version: GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION,
                 organism_id: handle.organism_id(),
@@ -405,49 +348,41 @@ impl GpuClosedLoopBackend {
                 phenotype_hash: handle.phenotype_hash(),
                 slot: handle.slot(),
                 slot_generation: handle.generation(),
-                graph_epoch: resident.transaction_generation,
+                graph_epoch: b.transaction_generation,
                 active_activation_side,
                 logical_dispatch_generation: resident.logical_dispatch_generation,
-                active_weight_generation: resident.active_weight_generation,
-                active_weight_bank: resident.active_weight_bank,
-                active_eligibility_generation: resident.active_eligibility_generation,
-                inactive_eligibility_generation: resident.inactive_eligibility_generation,
-                active_eligibility_bank: resident.active_eligibility_bank,
-                replay_journal_generation: resident.replay_journal_generation,
-                replay_journal_cursor: resident.replay_journal_cursor,
-                replay_journal_event_count: resident.replay_journal_event_count,
-                transaction_generation: resident.transaction_generation,
+                active_weight_generation: b.active_weight_generation,
+                active_weight_bank: b.active_weight_bank,
+                active_eligibility_generation: b.active_eligibility_generation,
+                inactive_eligibility_generation: b.inactive_eligibility_generation,
+                active_eligibility_bank: b.active_eligibility_bank,
+                replay_journal_generation: b.replay_journal_generation,
+                replay_journal_cursor: b.replay_journal_cursor,
+                replay_journal_event_count: b.replay_journal_event_count,
+                transaction_generation: b.transaction_generation,
                 activity_sequence_cursor: resident.activity_sequence_cursor,
                 brain_atp_q16: resident.brain_atp_q16,
                 last_world_atp_tick: resident.last_world_atp_tick,
-                last_activity_dispatch_generation: activity_snapshot
-                    .pressure
-                    .map_or(0, |pressure| pressure.dispatch_generation),
-                last_activity_frame_digest: activity_snapshot.pressure.map_or([0; 4], |pressure| pressure.frame_digest),
+                last_activity_dispatch_generation: activity_snapshot.pressure.map_or(0, |p| p.dispatch_generation),
+                last_activity_frame_digest: activity_snapshot.pressure.map_or([0; 4], |p| p.frame_digest),
                 last_completed_gpu_time_ns: resident.last_completed_gpu_time_ns,
                 last_throttle: activity_snapshot.throttle.clone(),
                 last_work: activity_snapshot.work.clone(),
                 v11: resident.v11.checkpoint(),
             };
             validate_capture_identity(&identity)?;
-            let ranges = &resident.ranges;
-            let brain_slot = reserve_destination(&ranges.brain_slot_bytes, &mut destination_cursor)?;
-            let phenotype_identity = reserve_destination(&ranges.identity_bytes, &mut destination_cursor)?;
-            let immutable_plan =
-                reserve_destination(&words_to_bytes(ranges.immutable_plan_words.clone())?, &mut destination_cursor)?;
-            let immutable_weight =
-                reserve_destination(&words_to_bytes(ranges.immutable_weight_words.clone())?, &mut destination_cursor)?;
-            let mutable_state =
-                reserve_destination(&words_to_bytes(ranges.mutable_state_words.clone())?, &mut destination_cursor)?;
-            let learning_state = destination_subrange(
-                &mutable_state,
-                ranges.mutable_state_words.start,
-                &ranges.layout.learning_state_words,
-            )?;
+            let r = &resident.ranges;
+            let brain_slot = reserve_destination(&r.brain_slot_bytes, &mut cursor)?;
+            let phenotype_identity = reserve_destination(&r.identity_bytes, &mut cursor)?;
+            let immutable_plan = reserve_destination(&words_to_bytes(&r.immutable_plan_words)?, &mut cursor)?;
+            let immutable_weight = reserve_destination(&words_to_bytes(&r.immutable_weight_words)?, &mut cursor)?;
+            let mutable_state = reserve_destination(&words_to_bytes(&r.mutable_state_words)?, &mut cursor)?;
+            let learning_state =
+                destination_subrange(&mutable_state, r.mutable_state_words.start, &r.layout.learning_state_words)?;
             rows.push(CapturedRowLayout {
                 identity,
                 brain_slot_model: resident.brain_slot.clone(),
-                ranges: resident.ranges.clone(),
+                ranges: r.clone(),
                 last_learning_replay_key: resident.learning_sequence_guard.last_committed(),
                 pending_eligibility: resident.pending_eligibility,
                 pending_eligibility_record: resident.pending_eligibility_record,
@@ -463,45 +398,28 @@ impl GpuClosedLoopBackend {
                 learning_state,
             });
         }
-        if destination_cursor == 0 || destination_cursor > self.device.limits().max_buffer_size {
-            return Err(ScaffoldContractError::NeuralBackendUnavailable);
-        }
-        let staging = self.exact_capture_staging_pool.take(
-            &self.device,
-            destination_cursor,
-            "alife-exact-population-checkpoint-staging-v1",
-        );
-
-        // Destination offsets and the final staging size are now known.
+        bail_if!(cursor == 0 || cursor > self.device.limits().max_buffer_size, ERR_UNAVAIL);
+        let staging =
+            self.exact_capture_staging_pool.take(&self.device, cursor, "alife-exact-population-checkpoint-staging-v1");
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("alife-exact-population-checkpoint-copy-v1"),
         });
-        for (handle, layout) in handles.iter().zip(&rows) {
-            let bucket = self
-                .class_buckets
-                .get(&handle.class_id().raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-                .bucket_for_handle(*handle)?;
-            let resident = bucket
-                .slots
-                .get(handle.slot() as usize)
-                .and_then(Option::as_ref)
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        for (&handle, layout) in handles.iter().zip(&rows) {
+            let bucket = self.bucket_for_handle(handle)?;
+            let resident = bucket.slots.get(handle.slot() as usize).and_then(Option::as_ref).ok_or(ERR_OWN)?;
             record_row_copies(&mut encoder, &bucket.buffers.neural_buffers(), &resident.ranges, &staging, layout)?;
         }
         let command = encoder.finish();
         let (sender, receiver) = mpsc::channel();
-        command.map_buffer_on_submit(&staging, wgpu::MapMode::Read, 0..destination_cursor, move |result| {
-            let _ = sender.send(result);
+        command.map_buffer_on_submit(&staging, wgpu::MapMode::Read, 0..cursor, move |res| {
+            let _ = sender.send(res);
         });
         self.queue.submit(Some(command));
-        self.next_exact_population_capture_generation = next_capture_transaction_generation;
-        self.exact_population_capture_metrics.gpu_copy_submissions =
-            self.exact_population_capture_metrics.gpu_copy_submissions.saturating_add(1);
-        self.exact_population_capture_metrics.map_operations =
-            self.exact_population_capture_metrics.map_operations.saturating_add(1);
-        self.exact_population_capture_metrics.bytes_copied =
-            self.exact_population_capture_metrics.bytes_copied.saturating_add(destination_cursor);
+        self.next_exact_population_capture_generation = next_gen;
+        let m = &mut self.exact_population_capture_metrics;
+        m.gpu_copy_submissions = m.gpu_copy_submissions.saturating_add(1);
+        m.map_operations = m.map_operations.saturating_add(1);
+        m.bytes_copied = m.bytes_copied.saturating_add(cursor);
         Ok(GpuExactPopulationCaptureTicketV1 {
             backend_instance_id: self.backend_instance_id,
             capture_transaction_generation,
@@ -510,7 +428,7 @@ impl GpuClosedLoopBackend {
             staging: Some(staging),
             receiver,
             rows,
-            staging_bytes: destination_cursor,
+            staging_bytes: cursor,
             completed: false,
             failure: None,
         })
@@ -519,77 +437,64 @@ impl GpuClosedLoopBackend {
     pub fn poll_exact_population_capture(
         &mut self,
         ticket: &mut GpuExactPopulationCaptureTicketV1,
-    ) -> Result<GpuExactPopulationCapturePollV1, ScaffoldContractError> {
+    ) -> ContractResult<GpuExactPopulationCapturePollV1> {
+        use GpuExactPopulationCaptureFailureStageV1 as Stage;
         self.ensure_ready()?;
-        if ticket.backend_instance_id != self.backend_instance_id {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
+        bail_if!(ticket.backend_instance_id != self.backend_instance_id, ERR_OWN);
         if let Some(failure) = ticket.failure {
             return Ok(GpuExactPopulationCapturePollV1::Failed(failure));
         }
-        if ticket.completed {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
+        bail_if!(ticket.completed, ERR_OWN);
         self.exact_population_capture_metrics.poll_calls =
             self.exact_population_capture_metrics.poll_calls.saturating_add(1);
         if ticket.rows.is_empty() {
-            ticket.completed = true;
-            self.exact_population_capture_metrics.completed_captures =
-                self.exact_population_capture_metrics.completed_captures.saturating_add(1);
-            return Ok(GpuExactPopulationCapturePollV1::Ready(GpuExactPopulationCaptureV1 {
-                schema_version: GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION,
-                capture_transaction_generation: ticket.capture_transaction_generation,
-                population_set_digest: ticket.population_set_digest,
-                checkpoint_tick: ticket.checkpoint_tick,
-                rows: Vec::new(),
-                bytes_copied: 0,
-            }));
+            return Ok(self.finish_exact_capture(ticket, Vec::new(), 0));
         }
         if self.device.poll(wgpu::PollType::Poll).is_err() {
-            return Ok(self.fail_exact_population_capture(ticket, GpuExactPopulationCaptureFailureStageV1::DevicePoll));
+            return Ok(self.fail_exact_population_capture(ticket, Stage::DevicePoll));
         }
         match ticket.receiver.try_recv() {
             Err(TryRecvError::Empty) => return Ok(GpuExactPopulationCapturePollV1::Pending),
             Err(TryRecvError::Disconnected) | Ok(Err(_)) => {
-                return Ok(
-                    self.fail_exact_population_capture(ticket, GpuExactPopulationCaptureFailureStageV1::MapCallback)
-                );
+                return Ok(self.fail_exact_population_capture(ticket, Stage::MapCallback));
             }
             Ok(Ok(())) => {}
         }
-        let staging = ticket.staging.take().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let staging = ticket.staging.take().ok_or(ERR_OWN)?;
         let Ok(mapped) = staging.slice(..ticket.staging_bytes).get_mapped_range() else {
             ticket.staging = Some(staging);
-            return Ok(self.fail_exact_population_capture(ticket, GpuExactPopulationCaptureFailureStageV1::MapCallback));
+            return Ok(self.fail_exact_population_capture(ticket, Stage::MapCallback));
         };
         let decoded = ticket.rows.iter().map(|layout| decode_row(&mapped, layout)).collect::<Result<Vec<_>, _>>();
         drop(mapped);
         staging.unmap();
         self.exact_capture_staging_pool.put(staging);
-        self.record_exact_population_staging_release(ticket.staging_bytes);
-        let rows = match decoded {
-            Ok(rows) => rows,
-            Err(_) => {
-                let failure = GpuExactPopulationCaptureFailureV1 {
-                    capture_transaction_generation: ticket.capture_transaction_generation,
-                    stage: GpuExactPopulationCaptureFailureStageV1::DecodeIdentity,
-                };
-                ticket.completed = true;
-                ticket.failure = Some(failure);
-                return Ok(GpuExactPopulationCapturePollV1::Failed(failure));
-            }
+        self.exact_population_capture_metrics.released_staging_bytes =
+            self.exact_population_capture_metrics.released_staging_bytes.saturating_add(ticket.staging_bytes);
+        let Ok(rows) = decoded else {
+            return Ok(self.fail_exact_population_capture(ticket, Stage::DecodeIdentity));
         };
+        let bytes = ticket.staging_bytes;
+        Ok(self.finish_exact_capture(ticket, rows, bytes))
+    }
+
+    fn finish_exact_capture(
+        &mut self,
+        ticket: &mut GpuExactPopulationCaptureTicketV1,
+        rows: Vec<GpuExactPopulationCaptureRowV1>,
+        bytes_copied: u64,
+    ) -> GpuExactPopulationCapturePollV1 {
         ticket.completed = true;
         self.exact_population_capture_metrics.completed_captures =
             self.exact_population_capture_metrics.completed_captures.saturating_add(1);
-        Ok(GpuExactPopulationCapturePollV1::Ready(GpuExactPopulationCaptureV1 {
+        GpuExactPopulationCapturePollV1::Ready(GpuExactPopulationCaptureV1 {
             schema_version: GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION,
             capture_transaction_generation: ticket.capture_transaction_generation,
             population_set_digest: ticket.population_set_digest,
             checkpoint_tick: ticket.checkpoint_tick,
             rows,
-            bytes_copied: ticket.staging_bytes,
-        }))
+            bytes_copied,
+        })
     }
 
     fn fail_exact_population_capture(
@@ -599,7 +504,8 @@ impl GpuClosedLoopBackend {
     ) -> GpuExactPopulationCapturePollV1 {
         if let Some(staging) = ticket.staging.take() {
             staging.unmap();
-            self.record_exact_population_staging_release(ticket.staging_bytes);
+            self.exact_population_capture_metrics.released_staging_bytes =
+                self.exact_population_capture_metrics.released_staging_bytes.saturating_add(ticket.staging_bytes);
         }
         let failure = GpuExactPopulationCaptureFailureV1 {
             capture_transaction_generation: ticket.capture_transaction_generation,
@@ -609,86 +515,59 @@ impl GpuClosedLoopBackend {
         ticket.failure = Some(failure);
         GpuExactPopulationCapturePollV1::Failed(failure)
     }
-
-    fn record_exact_population_staging_release(&mut self, bytes: u64) {
-        self.exact_population_capture_metrics.released_staging_bytes =
-            self.exact_population_capture_metrics.released_staging_bytes.saturating_add(bytes);
-    }
 }
 
-fn validate_capture_identity(identity: &GpuExactPopulationCaptureIdentityV1) -> Result<(), ScaffoldContractError> {
-    identity.organism_id.validate()?;
-    if identity.schema_version != GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION
-        || identity.slot_generation == 0
-        || identity.graph_epoch == 0
-        || identity.active_activation_side > 1
-        || identity.logical_dispatch_generation == 0
-        || identity.active_weight_generation == 0
-        || identity.active_weight_bank > 1
-        || identity.active_eligibility_generation == 0
-        || identity.active_eligibility_bank > 1
-        || identity.replay_journal_generation == 0
-        || identity.transaction_generation == 0
-        || identity.graph_epoch != identity.transaction_generation
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
-    Ok(())
+fn validate_capture_identity(id: &GpuExactPopulationCaptureIdentityV1) -> ContractResult<()> {
+    id.organism_id.validate()?;
+    alife_core::reject_if(
+        id.schema_version != GPU_EXACT_POPULATION_CAPTURE_SCHEMA_VERSION
+            || id.slot_generation == 0
+            || id.graph_epoch == 0
+            || id.active_activation_side > 1
+            || id.logical_dispatch_generation == 0
+            || id.active_weight_generation == 0
+            || id.active_weight_bank > 1
+            || id.active_eligibility_generation == 0
+            || id.active_eligibility_bank > 1
+            || id.replay_journal_generation == 0
+            || id.transaction_generation == 0
+            || id.graph_epoch != id.transaction_generation,
+        ERR_CGM,
+    )
 }
 
-fn words_to_bytes(words: Range<u32>) -> Result<Range<u64>, ScaffoldContractError> {
-    Ok(u64::from(words.start).checked_mul(4).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?
-        ..u64::from(words.end).checked_mul(4).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?)
+fn words_to_bytes(words: &Range<u32>) -> ContractResult<Range<u64>> {
+    Ok(u64::from(words.start).checked_mul(4).ok_or(ERR_UNAVAIL)?
+        ..u64::from(words.end).checked_mul(4).ok_or(ERR_UNAVAIL)?)
 }
 
-fn destination_subrange(
-    destination: &Range<u64>,
-    source_base_words: u32,
-    source_subrange_words: &Range<u32>,
-) -> Result<Range<u64>, ScaffoldContractError> {
-    let local_start = source_subrange_words
-        .start
-        .checked_sub(source_base_words)
-        .and_then(|value| u64::from(value).checked_mul(4))
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let local_end = source_subrange_words
-        .end
-        .checked_sub(source_base_words)
-        .and_then(|value| u64::from(value).checked_mul(4))
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let start = destination.start.checked_add(local_start).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let end = destination
-        .start
-        .checked_add(local_end)
-        .filter(|end| *end <= destination.end)
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+fn destination_subrange(dst: &Range<u64>, base: u32, sub: &Range<u32>) -> ContractResult<Range<u64>> {
+    let rel = |w: u32| w.checked_sub(base).and_then(|v| u64::from(v).checked_mul(4)).ok_or(ERR_UNAVAIL);
+    let start = dst.start.checked_add(rel(sub.start)?).ok_or(ERR_UNAVAIL)?;
+    let end = dst.start.checked_add(rel(sub.end)?).filter(|&end| end <= dst.end).ok_or(ERR_UNAVAIL)?;
     Ok(start..end)
 }
 
 fn population_set_digest(handles: &[GpuBrainHandle]) -> [u64; 4] {
     let mut digest = CanonicalDigestBuilder::new(GPU_EXACT_POPULATION_SET_DIGEST_DOMAIN);
     digest.write_sequence_len(handles.len());
-    for handle in handles {
-        digest.write_u64(handle.organism_id().raw());
-        digest.write_u16(handle.class_id().raw());
-        digest.write_u32(handle.slot());
-        digest.write_u32(handle.generation());
-        for word in handle.phenotype_hash().0 {
-            digest.write_u64(word);
+    for h in handles {
+        digest.write_u64(h.organism_id().raw());
+        digest.write_u16(h.class_id().raw());
+        digest.write_u32(h.slot());
+        digest.write_u32(h.generation());
+        for w in h.phenotype_hash().0 {
+            digest.write_u64(w);
         }
     }
     digest.finish256()
 }
 
-fn reserve_destination(source: &Range<u64>, destination_cursor: &mut u64) -> Result<Range<u64>, ScaffoldContractError> {
-    let size = source
-        .end
-        .checked_sub(source.start)
-        .filter(|size| *size > 0 && *size % 4 == 0)
-        .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    let start = *destination_cursor;
-    let end = start.checked_add(size).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-    *destination_cursor = end;
+fn reserve_destination(source: &Range<u64>, cursor: &mut u64) -> ContractResult<Range<u64>> {
+    let size = source.end.checked_sub(source.start).filter(|&s| s > 0 && s % 4 == 0).ok_or(ERR_UNAVAIL)?;
+    let start = *cursor;
+    let end = start.checked_add(size).ok_or(ERR_UNAVAIL)?;
+    *cursor = end;
     Ok(start..end)
 }
 
@@ -698,77 +577,38 @@ fn record_row_copies(
     ranges: &GpuFixedSlotRanges,
     staging: &wgpu::Buffer,
     layout: &CapturedRowLayout,
-) -> Result<(), ScaffoldContractError> {
-    let sources = [
-        (buffers[0], ranges.brain_slot_bytes.clone()),
-        (buffers[1], ranges.identity_bytes.clone()),
-        (buffers[2], words_to_bytes(ranges.immutable_plan_words.clone())?),
-        (buffers[3], words_to_bytes(ranges.immutable_weight_words.clone())?),
-        (buffers[6], words_to_bytes(ranges.mutable_state_words.clone())?),
-    ];
-    let destinations = [
-        &layout.brain_slot,
-        &layout.phenotype_identity,
-        &layout.immutable_plan,
-        &layout.immutable_weight,
-        &layout.mutable_state,
-    ];
-    for ((source, source_range), destination) in sources.into_iter().zip(destinations) {
-        let source_size =
-            source_range.end.checked_sub(source_range.start).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-        let destination_size =
-            destination.end.checked_sub(destination.start).ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-        if source_size != destination_size {
-            return Err(ScaffoldContractError::NeuralBackendUnavailable);
-        }
-        encoder.copy_buffer_to_buffer(source, source_range.start, staging, destination.start, source_size);
+) -> ContractResult<()> {
+    for ((src, sr), dst) in [
+        ((buffers[0], ranges.brain_slot_bytes.clone()), &layout.brain_slot),
+        ((buffers[1], ranges.identity_bytes.clone()), &layout.phenotype_identity),
+        ((buffers[2], words_to_bytes(&ranges.immutable_plan_words)?), &layout.immutable_plan),
+        ((buffers[3], words_to_bytes(&ranges.immutable_weight_words)?), &layout.immutable_weight),
+        ((buffers[6], words_to_bytes(&ranges.mutable_state_words)?), &layout.mutable_state),
+    ] {
+        let size = sr.end.checked_sub(sr.start).ok_or(ERR_UNAVAIL)?;
+        bail_if!(dst.end.checked_sub(dst.start) != Some(size), ERR_UNAVAIL);
+        encoder.copy_buffer_to_buffer(src, sr.start, staging, dst.start, size);
     }
     Ok(())
 }
 
-fn decode_row(
-    mapped: &[u8],
-    layout: &CapturedRowLayout,
-) -> Result<GpuExactPopulationCaptureRowV1, ScaffoldContractError> {
-    let take = |range: &Range<u64>| -> Result<Vec<u8>, ScaffoldContractError> {
-        let start = usize::try_from(range.start).map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
-        let end = usize::try_from(range.end).map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
-        mapped.get(start..end).map(<[u8]>::to_vec).ok_or(ScaffoldContractError::NeuralBackendUnavailable)
+fn decode_row(mapped: &[u8], layout: &CapturedRowLayout) -> ContractResult<GpuExactPopulationCaptureRowV1> {
+    let take = |r: &Range<u64>| -> ContractResult<Vec<u8>> {
+        let (s, end) =
+            (usize::try_from(r.start).map_err(|_| ERR_UNAVAIL)?, usize::try_from(r.end).map_err(|_| ERR_UNAVAIL)?);
+        mapped.get(s..end).map(<[u8]>::to_vec).ok_or(ERR_UNAVAIL)
     };
     let brain_slot_bytes = take(&layout.brain_slot)?;
     let phenotype_identity_bytes = take(&layout.phenotype_identity)?;
-    if brain_slot_bytes != layout.expected_brain_slot_bytes
-        || phenotype_identity_bytes != layout.expected_phenotype_identity_bytes
-    {
-        return Err(ScaffoldContractError::BrainOwnershipMismatch);
-    }
-    let learning_state_bytes = take(&layout.learning_state)?;
-    if learning_state_bytes.len() != std::mem::size_of::<GpuSlotLearningStateRecord>() {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
-    let learning_state = bytemuck::pod_read_unaligned::<GpuSlotLearningStateRecord>(&learning_state_bytes);
-    let identity = &layout.identity;
-    if learning_state.active_weight_bank != u32::from(identity.active_weight_bank)
-        || join_u32_pair(learning_state.active_weight_generation_lo, learning_state.active_weight_generation_hi)
-            != identity.active_weight_generation
-        || learning_state.active_eligibility_bank != u32::from(identity.active_eligibility_bank)
-        || join_u32_pair(
-            learning_state.active_eligibility_generation_lo,
-            learning_state.active_eligibility_generation_hi,
-        ) != identity.active_eligibility_generation
-        || join_u32_pair(
-            learning_state.inactive_eligibility_generation_lo,
-            learning_state.inactive_eligibility_generation_hi,
-        ) != identity.inactive_eligibility_generation
-        || join_u32_pair(learning_state.replay_generation_lo, learning_state.replay_generation_hi)
-            != identity.replay_journal_generation
-        || learning_state.replay_cursor != identity.replay_journal_cursor
-        || learning_state.replay_event_count != identity.replay_journal_event_count
-        || join_u32_pair(learning_state.transaction_generation_lo, learning_state.transaction_generation_hi)
-            != identity.transaction_generation
-    {
-        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-    }
+    bail_if!(
+        brain_slot_bytes != layout.expected_brain_slot_bytes
+            || phenotype_identity_bytes != layout.expected_phenotype_identity_bytes,
+        ERR_OWN
+    );
+    let ls_bytes = take(&layout.learning_state)?;
+    bail_if!(ls_bytes.len() != std::mem::size_of::<GpuSlotLearningStateRecord>(), ERR_CGM);
+    let ls = bytemuck::pod_read_unaligned::<GpuSlotLearningStateRecord>(&ls_bytes);
+    bail_if!(!ResidentLearningBanks::from_capture_identity(&layout.identity).matches_record(&ls), ERR_CGM);
     Ok(GpuExactPopulationCaptureRowV1 {
         identity: layout.identity.clone(),
         brain_slot: layout.brain_slot_model.clone(),
@@ -784,8 +624,4 @@ fn decode_row(
         immutable_weight_bytes: take(&layout.immutable_weight)?,
         mutable_state_bytes: take(&layout.mutable_state)?,
     })
-}
-
-fn join_u32_pair(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | (u64::from(hi) << 32)
 }

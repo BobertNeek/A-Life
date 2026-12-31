@@ -53,7 +53,6 @@ pub use record::{BrainPhenotype, CognitiveArchitecturePlan};
 pub struct PhenotypeHash(pub [u64; 4]);
 
 pub use weight_edits::{
-    validate_n2048_weight_edits, weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto, LobeKindDto,
-    ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, SynapseWeightEdit, WeightEditGuardrails,
-    WeightEditScope, WeightEditValidationError,
+    weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto, LobeKindDto, ProjectionTypeDto, SignPolicyDto,
+    SynapseAddressInfo, SynapseKindDto,
 };

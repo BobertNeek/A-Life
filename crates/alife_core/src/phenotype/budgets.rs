@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::BrainCapacityClass;
-use crate::{BrainClassId, ScaffoldContractError};
+use crate::{BrainClassId, ContractError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteBudgetReceipt {
@@ -19,6 +19,26 @@ pub struct RouteBudgetReceipt {
 }
 
 impl RouteBudgetReceipt {
+    pub(super) const fn exact(
+        route_index: u16,
+        active_tiles: u32,
+        recurrent_synapses: u32,
+        action_decoder_synapses: u32,
+        memory_decoder_synapses: u32,
+    ) -> Self {
+        let len = recurrent_synapses + action_decoder_synapses + memory_decoder_synapses;
+        Self {
+            route_index,
+            active_tiles,
+            recurrent_synapses,
+            action_decoder_synapses,
+            memory_decoder_synapses,
+            immutable_payload_words: len,
+            tile_ceiling: active_tiles,
+            synapse_ceiling: len,
+            payload_word_ceiling: len,
+        }
+    }
     pub fn total_synapses(&self) -> Option<u32> {
         self.recurrent_synapses.checked_add(self.action_decoder_synapses)?.checked_add(self.memory_decoder_synapses)
     }
@@ -86,19 +106,19 @@ pub struct CompiledBudgets {
 }
 
 impl CompiledBudgets {
-    pub fn sum_route_synapses(&self) -> Result<u32, ScaffoldContractError> {
+    pub fn sum_route_synapses(&self) -> crate::ContractResult<u32> {
         self.routes.iter().try_fold(0_u32, |sum, route| {
             sum.checked_add(route.total_synapses().ok_or_else(compile_error)?).ok_or_else(compile_error)
         })
     }
-    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, capacity: &BrainCapacityClass) -> crate::ContractResult<()> {
         capacity.validate_contract()?;
-        if self.capacity_class_id != capacity.id()
-            || self.execution_abi_digest != capacity.canonical_digest()
-            || self.routes.is_empty()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            self.capacity_class_id != capacity.id()
+                || self.execution_abi_digest != capacity.canonical_digest()
+                || self.routes.is_empty(),
+            ContractError::PhenotypeCompile
+        );
         let mut active_tiles = 0_u32;
         let mut recurrent_synapses = 0_u32;
         let mut action_decoder_synapses = 0_u32;
@@ -113,9 +133,7 @@ impl CompiledBudgets {
                     .into_iter()
                     .filter(|populated| *populated)
                     .count();
-            if populated_categories != 1 {
-                return Err(compile_error());
-            }
+            bail_if!(populated_categories != 1, compile_error());
             active_tiles = active_tiles.checked_add(route.active_tiles).ok_or_else(compile_error)?;
             recurrent_synapses = recurrent_synapses.checked_add(route.recurrent_synapses).ok_or_else(compile_error)?;
             action_decoder_synapses =
@@ -126,25 +144,25 @@ impl CompiledBudgets {
                 immutable_payload_words.checked_add(route.immutable_payload_words).ok_or_else(compile_error)?;
         }
         let global = &self.global;
-        if global.neuron_count != capacity.execution().max_neurons()
-            || global.active_tiles != active_tiles
-            || global.recurrent_synapses != recurrent_synapses
-            || global.action_decoder_synapses != action_decoder_synapses
-            || global.memory_decoder_synapses != memory_decoder_synapses
-            || global.immutable_payload_words != immutable_payload_words
-            || !global.within(capacity.execution())
-            || self.sum_route_synapses()? != global.total_synapses
-        {
-            return Err(compile_error());
-        }
+        bail_if!(
+            global.neuron_count != capacity.execution().max_neurons()
+                || global.active_tiles != active_tiles
+                || global.recurrent_synapses != recurrent_synapses
+                || global.action_decoder_synapses != action_decoder_synapses
+                || global.memory_decoder_synapses != memory_decoder_synapses
+                || global.immutable_payload_words != immutable_payload_words
+                || !global.within(capacity.execution())
+                || self.sum_route_synapses()? != global.total_synapses,
+            compile_error()
+        );
         Ok(())
     }
 }
 
-fn checked_synapse_sum(recurrent: u32, action_decoder: u32, memory_decoder: u32) -> Result<u32, ScaffoldContractError> {
+fn checked_synapse_sum(recurrent: u32, action_decoder: u32, memory_decoder: u32) -> crate::ContractResult<u32> {
     recurrent.checked_add(action_decoder).and_then(|sum| sum.checked_add(memory_decoder)).ok_or_else(compile_error)
 }
 
-const fn compile_error() -> ScaffoldContractError {
-    ScaffoldContractError::PhenotypeCompile
+const fn compile_error() -> ContractError {
+    ContractError::PhenotypeCompile
 }

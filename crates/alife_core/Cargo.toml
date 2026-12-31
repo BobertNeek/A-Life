@@ -8,13 +8,10 @@ repository.workspace = true
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-bincode.workspace = true
 
 [features]
 # Build context only. An experiment must be requested separately, and a

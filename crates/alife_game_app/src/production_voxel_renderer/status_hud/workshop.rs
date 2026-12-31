@@ -1,14 +1,25 @@
 //! An explicit camera command. Station entry still belongs to the island picker.
 use super::*;
 use crate::production_voxel_renderer::hearthling::ferracotta::kiln::StudioDraft;
+use crate::production_voxel_renderer::ui_kit::set_display_shown;
 use alife_world::{Piece, Village};
 use bevy::camera::ScalingMode;
 
 const FOV: f32 = 0.68;
+const INSTRUCTION: &str = "Find a building, then click it to open it.";
+const RETRY: &str = "Island view unavailable. Try again in a moment.";
 
 struct View {
     pose: Transform,
     span: f32,
+}
+impl View {
+    fn looking(eye: Vec3, center: Vec3) -> Self {
+        Self {
+            pose: Transform::from_translation(eye).looking_at(center, Vec3::Y),
+            span: 2. * eye.distance(center) * (FOV * 0.5).tan(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,9 +32,10 @@ pub(crate) enum Station {
 struct Tools;
 #[derive(Component)]
 struct Hint;
-
-const INSTRUCTION: &str = "Find a building, then click it to open it.";
-const RETRY: &str = "Island view unavailable. Try again in a moment.";
+#[derive(Component)]
+struct DraftRow;
+#[derive(Component)]
+struct DraftLabel;
 
 pub(super) fn spawn(world: &mut World, panel: Entity) {
     let tools = world
@@ -63,11 +75,6 @@ pub(super) fn spawn(world: &mut World, panel: Entity) {
     ));
 }
 
-#[derive(Component)]
-struct DraftRow;
-#[derive(Component)]
-struct DraftLabel;
-
 pub(super) fn draft_count(world: &mut World) -> usize {
     world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice).map_or(0, |(_, count, _)| count)
 }
@@ -82,38 +89,33 @@ fn sync_drafts(world: &mut World, visible: bool) {
         })
         .flatten();
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<DraftRow>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if choice.is_some() { Display::Flex } else { Display::None });
-        vis.set_if_neq(if choice.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+        set_shown(&mut node, &mut vis, choice.is_some());
     }
     let Some((label, description, count)) = choice else { return };
-    for mut text in world.query_filtered::<&mut Text, With<DraftLabel>>().iter_mut(world) {
-        set_text_if_changed(&mut text, &label);
-    }
+    set_text::<DraftLabel>(world, &label);
     for (control, mut node, mut a11y) in world.query::<(&Control, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
     {
         match control {
             Control::FindDraft if a11y.label() != Some(description.as_str()) => a11y.set_label(description.as_str()),
-            Control::NextDraft => {
-                set_display_if_changed(&mut node, if count > 1 { Display::Flex } else { Display::None });
-            }
+            Control::NextDraft => set_display_shown(&mut node, count > 1),
             _ => {}
         }
     }
 }
 
 pub(super) fn next_draft(world: &mut World) {
-    let Ok(mut drafts) = world.query::<&mut StudioDraft>().single_mut(world) else { return };
-    if drafts.choice().is_none_or(|(_, count, _)| count <= 1) {
-        return;
-    }
-    drafts.browse_next();
-    let Some((i, count, name)) = drafts.choice() else { return };
-    let label = format!("Draft {i} of {count} · {name:.24}");
-    hint(world, &label);
+    let msg = {
+        let Ok(mut drafts) = world.query::<&mut StudioDraft>().single_mut(world) else { return };
+        if drafts.choice().is_none_or(|(_, count, _)| count <= 1) {
+            return;
+        }
+        drafts.browse_next();
+        let Some((i, count, name)) = drafts.choice() else { return };
+        format!("Draft {i} of {count} · {name:.24}")
+    };
+    hint(world, &msg);
 }
 
-// Like Find Studio, this only moves the camera. A plain click on the
-// building opens the chosen draft. Dropping a clay ball still edits that ball.
 pub(super) fn find_draft(world: &mut World) {
     let Some((i, _, _)) = world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice) else {
         return hint(world, "No draft on this island.");
@@ -127,7 +129,7 @@ pub(super) fn find_draft(world: &mut World) {
     }
     let Ok(mut draft) = world.query::<&mut StudioDraft>().single_mut(world) else { return };
     draft.select(id);
-    world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+    world.resource_mut::<PlayState>().show_help = false;
     world
         .resource_mut::<care_dock::State>()
         .garden_note(format!("Click the Studio to edit draft {i}. Drop a ball to edit it instead."));
@@ -136,8 +138,7 @@ pub(super) fn find_draft(world: &mut World) {
 pub(super) fn sync(world: &mut World, visible: bool) {
     sync_drafts(world, visible);
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<Tools>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if visible { Display::Flex } else { Display::None });
-        vis.set_if_neq(if visible { Visibility::Inherited } else { Visibility::Hidden });
+        set_shown(&mut node, &mut vis, visible);
     }
     for (mut text, mut a11y) in
         world.query_filtered::<(&mut Text, &mut AccessibilityNode), With<Hint>>().iter_mut(world)
@@ -145,13 +146,7 @@ pub(super) fn sync(world: &mut World, visible: bool) {
         if !visible && set_text_if_changed(&mut text, INSTRUCTION) {
             a11y.set_label(INSTRUCTION);
         }
-        if visible == a11y.is_hidden() {
-            if visible {
-                a11y.clear_hidden();
-            } else {
-                a11y.set_hidden();
-            }
-        }
+        set_a11y_hidden(&mut a11y, !visible);
     }
 }
 
@@ -177,18 +172,15 @@ impl Station {
                 "Kiln under construction. Resume or open Shaper.",
             ),
         };
-        let mut reason = missing;
-        let mut found = None;
-        let mut best = f32::INFINITY;
+        let (mut reason, mut found, mut best) = (missing, None, f32::INFINITY);
         for (&id, p) in &village.pieces {
             if p.kind != kind {
                 continue;
             }
             if village.progress(id) >= 1. {
-                let distance = p.distance(from.x, from.y);
-                if distance < best {
-                    best = distance;
-                    found = Some((id, p));
+                let d = p.distance(from.x, from.y);
+                if d < best {
+                    (best, found) = (d, Some((id, p)));
                 }
             } else {
                 reason = forming;
@@ -198,34 +190,22 @@ impl Station {
     }
 
     fn view(self, p: &Piece, ground: f32, aspect: f32) -> View {
-        // The starting pavilion stands between the two entrances. See the
-        // Studio past the corner post and look under the beam at the Kiln.
         let (height, offset) = match self {
             Self::Studio => (1.4, Vec3::new(7., 4.6, 4.3)),
             Self::Kiln => (0.7, Vec3::new(0.12, 1., 3.65)),
         };
         let center = Vec3::new(p.x, ground + height * p.scale, p.z);
-        let eye = center + Quat::from_rotation_y(p.yaw) * offset * (p.scale / aspect.clamp(0.25, 1.));
-        View {
-            pose: Transform::from_translation(eye).looking_at(center, Vec3::Y),
-            span: 2. * eye.distance(center) * (FOV * 0.5).tan(),
-        }
+        View::looking(center + Quat::from_rotation_y(p.yaw) * offset * (p.scale / aspect.clamp(0.25, 1.)), center)
     }
 }
 
-// Find the nearest face in the building's own coordinates. When the front
-// step is occupied, a new ball may be beside or behind the Studio instead.
 fn ball_view(studio: &Piece, center: Vec3) -> Option<View> {
     let turn = Quat::from_rotation_y(studio.yaw);
     let local = (turn.inverse() * (center - Vec3::new(studio.x, center.y, studio.z))).xz();
     let half = Vec2::from_array(studio.extent());
     let normal = (local - local.clamp(-half, half)).try_normalize()?;
     let outside = turn * Vec3::new(normal.x, 0., normal.y);
-    let eye = center + outside * 3.85 + Vec3::Y * 2.7;
-    Some(View {
-        pose: Transform::from_translation(eye).looking_at(center, Vec3::Y),
-        span: 2. * eye.distance(center) * (FOV * 0.5).tan(),
-    })
+    Some(View::looking(center + outside * 3.85 + Vec3::Y * 2.7, center))
 }
 
 pub(in crate::production_voxel_renderer) fn show_studio_ball(
@@ -248,20 +228,14 @@ fn locate(world: &mut World, station: Station) -> Result<(u64, View), &'static s
     if world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some()) {
         return Err("Free your hand before finding a building.");
     }
-    if world.resource::<Fvr05ProductionUxStateResource>().pending_food_move.is_some() {
-        return Err("Finish moving food first.");
-    }
+    alife_core::bail_if!(world.resource::<PlayState>().pending_food_move.is_some(), "Finish moving food first.");
     if world.get_resource::<care_dock::State>().is_some_and(|d| d.garden_armed || !d.camera_keys_allowed()) {
         return Err("Press Esc to put the current tool away first.");
     }
-    let (pose, cam) = world
-        .query_filtered::<(&Transform, &Camera), With<Fvr03ProductionVoxelCamera>>()
-        .single(world)
-        .map_err(|_| RETRY)?;
+    let (pose, cam) =
+        world.query_filtered::<(&Transform, &Camera), With<VoxelCamera>>().single(world).map_err(|_| RETRY)?;
     let size = cam.logical_viewport_size().unwrap_or(Vec2::ONE);
-    // This click requires a full Update. Never cache a village or replay an
-    // old request after a camera input if the tick worker owns the runtime.
-    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().ok_or(RETRY)?.runtime.world();
+    let live = world.get_non_send::<BrainRuntime>().ok_or(RETRY)?.runtime.world();
     let village = live.island_dressing_state().and_then(|d| d.village.as_deref()).ok_or(RETRY)?;
     let surface = live.terrain().ok_or(RETRY)?.surface();
     let (id, p) = station.nearest(village, island::focus_on_surface(pose, surface).xz())?;
@@ -269,13 +243,11 @@ fn locate(world: &mut World, station: Station) -> Result<(u64, View), &'static s
     Ok((id, station.view(p, ground, size.x / size.y.max(1.))))
 }
 
-// One cut, including in reduced motion. Leave projection mode and selection
-// alone, and yield immediately to the next camera gesture.
 fn frame(
     In(view): In<View>,
     mut travel: camera_navigation::CameraTravel,
-    mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
-    mut camera: Query<(&mut Transform, &mut Projection), With<Fvr03ProductionVoxelCamera>>,
+    mut follow: ResMut<CreatureFollow>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<VoxelCamera>>,
 ) -> bool {
     let Ok((mut pose, mut projection)) = camera.single_mut() else { return false };
     match &mut *projection {
@@ -308,10 +280,9 @@ pub(super) fn find(world: &mut World, station: Station) {
     if let Err(message) = frame_station(world, station) {
         return hint(world, message);
     }
-    world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+    world.resource_mut::<PlayState>().show_help = false;
     world.resource_mut::<care_dock::State>().garden_note(match station {
         Station::Studio => "Click the Studio to open it.",
         Station::Kiln => "Click the Kiln to open it.",
     });
 }
-

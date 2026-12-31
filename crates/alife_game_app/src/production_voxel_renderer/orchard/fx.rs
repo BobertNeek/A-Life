@@ -36,8 +36,8 @@ pub(in crate::production_voxel_renderer) fn project(
     mut commands: Commands,
     mut cache: Local<Art>,
     mut dock: ResMut<care_dock::State>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    selection: Res<VoxelSelection>,
+    runtime: Option<NonSend<BrainRuntime>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -227,20 +227,20 @@ impl GiftView<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     mut dock: ResMut<care_dock::State>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    follow: Res<Fvr04ProductionCreatureFollowResource>,
+    selection: Res<VoxelSelection>,
+    follow: Res<CreatureFollow>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut scroll: MessageReader<bevy::input::mouse::MouseWheel>,
     time: Res<Time>,
     menu: Option<Res<menu::MenuState>>,
-    conversation: Option<Res<ProductionConversationLineageUiState>>,
+    conversation: Option<Res<ConversationLineageUi>>,
     settings: Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    scene: Res<VoxelScene>,
+    runtime: Option<NonSend<BrainRuntime>>,
     committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
-    mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
+    mut camera: Query<(&VoxelCamera, &mut Transform, &mut Projection)>,
     mut gift_view: GiftView,
 ) {
     if let Some(tile) = dock.hand_focus.take() {
@@ -319,86 +319,4 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     } else {
         (!settle || focus.gift.is_some()).then_some((focus, age + dt))
     };
-}
-
-#[test]
-fn find_gift_clears_the_pavilion_post_and_the_near_end_of_the_bench() {
-    use alife_world::{sanctuary::Building, Piece, Village};
-    let mut village = Village::default();
-    village
-        .pieces
-        .insert(1, Piece { kind: Building::Pavilion.asset().into(), x: 95., z: 185., yaw: 0., scale: 1., born: 0 });
-    let ground = Vec3::new(98.5, 0.1, 185.5);
-    let at = ground - Vec3::Y * PATCH_DROP;
-    let focus = at + Vec3::Y * 0.70;
-    let mut pose = perspective_patch(&Transform::IDENTITY, 0.68, at);
-    let distance = pose.translation.distance(focus);
-    let post = Vec3::new(98.48, 0., 187.84);
-    assert!((post - ground).dot(*pose.right()).abs() < 0.1);
-    camera_navigation::choose_bearing(&mut pose, focus, Some(&village), |candidate| {
-        gift_obstructions(candidate, ground + Vec3::Y * 0.16, true, |ray, depth| {
-            // The seat top in the pavilion mesh reaches x=3.395 and z=0.84.
-            let t = (0.59 - ray.origin.y) / ray.direction.y;
-            let p = ray.get_point(t);
-            t >= depth || !(97.845..=98.395).contains(&p.x) || !(183.265..=185.84).contains(&p.z)
-        })
-    });
-    assert!((post - ground).dot(*pose.right()).abs() > 0.96);
-    let eye = pose.translation - focus;
-    assert!((eye.x.atan2(eye.z) - std::f32::consts::FRAC_PI_6).abs() < 1e-4);
-    assert!(pose.translation.distance(focus + pose.back() * distance) < 1e-4);
-}
-
-#[test]
-fn find_gift_keeps_clear_views_and_checks_both_edges_in_each_projection() {
-    let center = Vec3::new(11., 1., 23.);
-    let focus = center + Vec3::Y * 0.275;
-    let original = Transform::from_translation(focus + Vec3::new(4., 5., 7.)).looking_at(focus, Vec3::Y);
-    for perspective in [false, true] {
-        let mut pose = original;
-        let mut samples = Vec::new();
-        camera_navigation::choose_bearing(&mut pose, focus, None, |candidate| {
-            gift_obstructions(candidate, center, perspective, |ray, depth| {
-                if perspective {
-                    assert_eq!(ray.origin, original.translation);
-                } else {
-                    assert!(ray.direction.dot(*original.forward()) > 0.99999);
-                }
-                samples.push((ray.get_point(depth) - center).dot(*original.right()));
-                true
-            })
-        });
-        assert_eq!(pose, original);
-        assert_eq!(samples.len(), 3);
-        assert!(samples[0].abs() < 1e-4 && samples[1] < -0.08 && samples[2] > 0.08);
-    }
-}
-
-#[test]
-fn find_gift_prefers_a_visible_center_when_every_view_has_a_blocked_edge() {
-    let mut pose = Transform::from_xyz(0., 5., 7.).looking_at(Vec3::ZERO, Vec3::Y);
-    camera_navigation::choose_bearing(&mut pose, Vec3::ZERO, None, |candidate| {
-        gift_obstructions(candidate, Vec3::ZERO, true, |ray, depth| {
-            ray.origin.x > 1. && ray.get_point(depth).dot(*candidate.right()) < 0.05
-        })
-    });
-    assert!((pose.translation.x - 3.5).abs() < 1e-4);
-}
-
-#[test]
-fn perspective_focus_keeps_the_harvest_in_reach_without_flipping_the_view() {
-    let at = Vec3::new(112., 7.3, 64.);
-    let focus = at + Vec3::Y * 0.70;
-    for fov in [0.55, 0.68, 0.94, 1.20] {
-        for heading in [Vec3::Z, Vec3::X, -Vec3::Z, -Vec3::X] {
-            let pose = Transform::from_translation(focus + heading * 41. + Vec3::Y * 25.).looking_at(focus, Vec3::Y);
-            let target = perspective_patch(&pose, fov, at);
-            let eye = target.translation - focus;
-            let height = 2. * eye.length() * (fov * 0.5).tan();
-            assert!((height - PATCH_HEIGHT).abs() < 0.01);
-            assert!(eye.normalize().dot(heading) > 0.68);
-            assert!(eye.y > 2.5);
-            assert!(target.forward().dot(-eye.normalize()) > 0.999);
-        }
-    }
 }

@@ -32,7 +32,7 @@ pub enum GpuRuntimeError {
     #[error("persistence/config error: {0}")]
     Persistence(#[from] alife_world::persistence::PersistenceError),
     #[error("core contract error: {0}")]
-    Core(#[from] alife_core::ScaffoldContractError),
+    Core(#[from] alife_core::ContractError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
@@ -55,6 +55,19 @@ pub enum GpuRuntimeError {
 }
 
 type GameAppShellError = GpuRuntimeError;
+
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err(($err).into());
+        }
+    };
+}
+pub(crate) use bail_if;
+
+pub(crate) fn invalid(msg: impl Into<String>) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend { message: msg.into() }
+}
 
 #[cfg(feature = "hot-weight-workbench")]
 pub use checkpoint_assets::WorkbenchPortableRestoreClosure;

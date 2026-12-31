@@ -13,12 +13,9 @@ fn birth_life_checkpoint_and_reopen_roundtrip() {
     let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.5).unwrap());
     let base = PhenotypeCompiler::compile(&genome, &cap, &dev, SensorProfile::GroundedTerrainVisionV1).unwrap();
     let weights: Vec<f32> = base.synapses().iter().map(|s| s.genetic_weight()).collect();
-    let asset = FoundationWeightAsset::from_trained_weights(
-        &base,
-        weights,
-        alife_core::TrainingStageManifest::new(1, 1, 1),
-    )
-    .unwrap();
+    let asset =
+        FoundationWeightAsset::from_trained_weights(&base, weights, alife_core::TrainingStageManifest::new(1, 1, 1))
+            .unwrap();
     let foundation_bytes = asset.encode_canonical().unwrap();
     let (phenotype, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(genome.clone(), dev, asset).unwrap();
     let org = OrganismId(7);

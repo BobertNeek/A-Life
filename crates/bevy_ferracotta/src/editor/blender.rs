@@ -160,14 +160,6 @@ pub fn convert(path: &Path) -> Result<CreatureBlueprint, String> {
     Ok(*bp)
 }
 
-/// Treat the complete visible model as a single socketed accessory.
-/// This conversion is independent of the Studio's local library.
-pub fn convert_part(path: &Path) -> Result<PartBlueprint, String> {
-    let draft = ImportDraft::read(path, ferracotta_core::ImportMode::Part)?;
-    let Imported::Part(item) = draft.resolve(draft.plan())? else { unreachable!() };
-    Ok(*item)
-}
-
 fn combine(title: &str, objects: Vec<Object>) -> Result<PartBlueprint, String> {
     let mut all = objects.into_iter();
     let (_, mut single, _) = all.next().ok_or("No mesh objects to convert")?;
@@ -538,4 +530,3 @@ fn append_mesh_keeps_color_parity_and_rejects_bad_indices_and_budget() {
     let objects: Vec<Object> = vec![("A".into(), tri(vec![]), default()), ("B".into(), bad, default())];
     assert!(combine("Broken", objects).is_err());
 }
-

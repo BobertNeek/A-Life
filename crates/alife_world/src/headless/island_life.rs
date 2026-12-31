@@ -2,6 +2,7 @@
 use super::*;
 use crate::sanctuary;
 use crate::{DayPhase, FoodVariety, IslandWater, IslandWeather, ISLAND_DAY_TICKS};
+use alife_core::ContractResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FoodStage {
@@ -14,96 +15,80 @@ pub enum FoodStage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn via_json(world: &HeadlessWorld) -> HeadlessWorld {
-        let state = world.save_state();
-        let restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert_eq!(state, restored);
-        let restored = HeadlessWorld::from_save_state(&restored).unwrap();
-        assert_eq!(world.canonical_signature_digest().unwrap(), restored.canonical_signature_digest().unwrap());
-        restored
+    fn nursery(founders: u16) -> HeadlessWorld {
+        test_island_v2_world(2026120804, founders)
+    }
+    fn terrain_pos(world: &HeadlessWorld, x: f32, z: f32) -> Vec3f {
+        Vec3f::new(x, world.terrain.as_ref().unwrap().surface().height(x, z).unwrap(), z)
     }
 
     #[test]
     fn player_lift_and_release_refresh_cover_without_advancing_biology() {
-        let mut world = nursery();
+        let mut world = nursery(1);
         let org = OrganismId(1);
         let id = world.agent_for(org).unwrap().id;
-        let initial = world.entity(id).unwrap().position;
-        let before = world.island_vitals(org).unwrap();
-        let bio = *world.organism_registry().get(org).unwrap().biochemistry();
-        let tick = world.tick();
+        let (initial, before, bio, tick) = (
+            world.entity(id).unwrap().position,
+            world.island_vitals(org).unwrap(),
+            *world.organism_registry().get(org).unwrap().biochemistry(),
+            world.tick(),
+        );
         assert_eq!(before.shelter, Some(IslandShelter::Pavilion));
-        let check = |w: &HeadlessWorld, expected_at: Vec3f, cover: Option<IslandShelter>| {
-            assert_eq!(w.entity(id).unwrap().position, expected_at);
-            assert_eq!(w.village_shelter(expected_at), cover);
-            assert_eq!(
-                w.island_vitals(org),
-                Some(IslandVitals { last_position: expected_at, shelter: cover, ..before })
-            );
-            assert_eq!(w.organism_registry().get(org).unwrap().biochemistry(), &bio);
-            assert_eq!(w.tick(), tick);
+        let check = |w: &HeadlessWorld, at: Vec3f, cover: Option<IslandShelter>| {
+            assert_eq!((w.entity(id).unwrap().position, w.village_shelter(at)), (at, cover));
+            assert_eq!(w.island_vitals(org), Some(IslandVitals { last_position: at, shelter: cover, ..before }));
+            assert_eq!((w.organism_registry().get(org).unwrap().biochemistry(), w.tick()), (&bio, tick));
         };
         let meadow = terrain_pos(&world, -48.0, 180.0);
         let lifted = world.begin_player_hold(id).unwrap();
         check(&world, lifted, None);
         let carried = world.move_player_hold(meadow).unwrap();
         check(&world, carried, None);
-        let mut restored = via_json(&world);
+        let mut restored = test_json_reload(&world);
         assert_eq!(restored.release_player_hold().unwrap(), Some(id));
         check(&restored, meadow, None);
         restored.begin_player_hold(id).unwrap();
         restored.move_player_hold(initial).unwrap();
         assert_eq!(restored.release_player_hold().unwrap(), Some(id));
         check(&restored, initial, Some(IslandShelter::Pavilion));
-        check(&via_json(&restored), initial, Some(IslandShelter::Pavilion));
+        check(&test_json_reload(&restored), initial, Some(IslandShelter::Pavilion));
     }
 
     #[test]
     fn fourteen_foods_and_every_spoilage_stage_restore_and_regrow() {
-        // Island Life is hashed as JSON by the exact-world signature.
         let pre_dressing = r#"{"foods":{},"bodies":{}}"#;
-        let legacy: IslandLife = serde_json::from_str(pre_dressing).unwrap();
-        assert_eq!(serde_json::to_string(&legacy).unwrap(), pre_dressing);
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<IslandLife>(pre_dressing).unwrap()).unwrap(),
+            pre_dressing
+        );
         let mut world = HeadlessWorld::new(715);
         world.enable_island_v2_for_new_game().unwrap();
         assert_eq!(world.last_player_gift(), None);
-        let native =
-            world.island_life.as_ref().unwrap().foods.values().filter(|record| record.source.is_some()).count();
-        assert_eq!(native, FoodVariety::ISLAND.len());
-        for variety in FoodVariety::ISLAND {
-            assert!(world.island_life.as_ref().unwrap().foods.values().any(|record| record.variety == variety));
-        }
-        let id = WorldEntityId(
-            *world
-                .island_life
-                .as_ref()
-                .unwrap()
-                .foods
-                .iter()
-                .find(|(_, food)| food.variety == FoodVariety::LanternPear)
-                .unwrap()
-                .0,
-        );
+        let foods = &world.island_life.as_ref().unwrap().foods;
+        assert_eq!(foods.values().filter(|r| r.source.is_some()).count(), FoodVariety::ISLAND.len());
+        assert!(FoodVariety::ISLAND.iter().all(|&v| foods.values().any(|r| r.variety == v)));
+        let id = WorldEntityId(*foods.iter().find(|(_, f)| f.variety == FoodVariety::LanternPear).unwrap().0);
         let fresh_ticks = FoodVariety::LanternPear.recipe().fresh_ticks;
+        let step_to = |w: &mut HeadlessWorld, tick| {
+            w.tick = Tick::new(tick);
+            w.advance_island_climate();
+            w.advance_island_food().unwrap();
+        };
         for (tick, stage) in [
             (0, FoodStage::Fresh),
             (fresh_ticks * 3 / 4, FoodStage::Aging),
             (fresh_ticks, FoodStage::Spoiled),
             (fresh_ticks + ISLAND_DAY_TICKS / 2, FoodStage::Composted),
         ] {
-            world.tick = Tick::new(tick);
-            world.advance_island_climate();
-            world.advance_island_food().unwrap();
+            step_to(&mut world, tick);
             assert_eq!(world.island_food(id).unwrap().stage, stage);
-            world = via_json(&world);
+            world = test_json_reload(&world);
         }
         let mut with_gift = world.clone();
         let gift_born = with_gift.tick.raw();
         let gift = with_gift.spawn_player_food(crate::NURSERY_CENTER, FoodVariety::HoneyMelon).unwrap();
         let gift_fresh = FoodVariety::HoneyMelon.recipe().fresh_ticks;
-        with_gift.tick = Tick::new(fresh_ticks + ISLAND_DAY_TICKS);
-        with_gift.advance_island_climate();
-        with_gift.advance_island_food().unwrap();
+        step_to(&mut with_gift, fresh_ticks + ISLAND_DAY_TICKS);
         assert!(with_gift.entity(id).is_none());
         assert!(with_gift
             .island_life
@@ -111,117 +96,101 @@ mod tests {
             .unwrap()
             .foods
             .values()
-            .any(|food| food.source == Some(0) && food.stage == FoodStage::Fresh));
+            .any(|f| f.source == Some(0) && f.stage == FoodStage::Fresh));
         assert_eq!(with_gift.last_player_gift(), Some(gift));
-        with_gift = via_json(&with_gift);
-        // Player food transitioning through spoilage, composting, and post-compost removal
-        // must remain valid across save/load without losing provenance to wild regrowth.
+        with_gift = test_json_reload(&with_gift);
         for (tick, stage) in [
             (gift_born + gift_fresh * 3 / 4, FoodStage::Aging),
             (gift_born + gift_fresh, FoodStage::Spoiled),
             (gift_born + gift_fresh + ISLAND_DAY_TICKS / 2, FoodStage::Composted),
         ] {
-            with_gift.tick = Tick::new(tick);
-            with_gift.advance_island_climate();
-            with_gift.advance_island_food().unwrap();
-            assert_eq!(with_gift.island_food(gift).unwrap().stage, stage);
-            assert_eq!(with_gift.last_player_gift(), Some(gift));
-            with_gift = via_json(&with_gift);
+            step_to(&mut with_gift, tick);
+            assert_eq!((with_gift.island_food(gift).unwrap().stage, with_gift.last_player_gift()), (stage, Some(gift)));
+            with_gift = test_json_reload(&with_gift);
         }
-        with_gift.tick = Tick::new(gift_born + gift_fresh + ISLAND_DAY_TICKS);
-        with_gift.advance_island_climate();
-        with_gift.advance_island_food().unwrap();
-        assert!(with_gift.entity(gift).is_none());
-        assert_eq!(with_gift.last_player_gift(), Some(gift));
-        via_json(&with_gift);
+        step_to(&mut with_gift, gift_born + gift_fresh + ISLAND_DAY_TICKS);
+        assert_eq!((with_gift.entity(gift).is_none(), with_gift.last_player_gift()), (true, Some(gift)));
+        test_json_reload(&with_gift);
 
-        world.tick = Tick::new(fresh_ticks + ISLAND_DAY_TICKS);
-        world.advance_island_climate();
-        world.advance_island_food().unwrap();
-        assert!(world.entity(id).is_none());
+        step_to(&mut world, fresh_ticks + ISLAND_DAY_TICKS);
+        assert!(world.entity(id).is_none() && world.last_player_gift().is_none());
         assert!(world
             .island_life
             .as_ref()
             .unwrap()
             .foods
             .values()
-            .any(|food| food.source == Some(0) && food.stage == FoodStage::Fresh));
-        assert_eq!(world.last_player_gift(), None);
-        via_json(&world);
-    }
-    fn nursery() -> HeadlessWorld {
-        nursery_with_founders(1)
-    }
-    fn nursery_with_founders(founders: u16) -> HeadlessWorld {
-        let foundation =
-            alife_core::FoundationWeightAsset::builtin_nano512_v1(alife_core::SensorProfile::GroundedObjectSlotsV1)
-                .unwrap();
-        let config = crate::CanonicalNewGameConfig::phase3(2026120804, founders).unwrap();
-        let mut world = crate::create_canonical_new_game(&config, &foundation).unwrap().world;
-        world.enable_island_v2_for_new_game().unwrap();
-        world
+            .any(|f| f.source == Some(0) && f.stage == FoodStage::Fresh));
+        test_json_reload(&world);
     }
 
     #[test]
     fn melon_keeps_grip_between_three_real_bites_and_preserves_the_remaining_portion() {
-        let mut world = nursery();
+        let mut world = nursery(1);
         let founder = OrganismId(1);
         let position = world.agent_for(founder).unwrap().position;
         let fruit = world.spawn_player_food(position, FoodVariety::HoneyMelon).unwrap();
         let eat = HeadlessWorldCommand::eat(founder, fruit).unwrap();
         for (index, left) in [2, 1, 0].into_iter().enumerate() {
             let result = world.apply_command(&eat).unwrap();
-            assert!(result.execution.succeeded);
-            assert_eq!(result.phase, ActionPhase::Completed);
-            assert_eq!(result.execution.physical.contact, PhysicalContactKind::Consumed);
-            assert_eq!(result.execution.physical.energy_cost.raw(), if index == 0 { 0.06 } else { 0.03 });
+            assert_eq!(
+                (
+                    result.execution.succeeded,
+                    result.phase,
+                    result.execution.physical.contact,
+                    result.execution.physical.energy_cost.raw()
+                ),
+                (true, ActionPhase::Completed, PhysicalContactKind::Consumed, if index == 0 { 0.06 } else { 0.03 })
+            );
             assert!((result.body_event.nutrition - FoodVariety::HoneyMelon.nutrition() / 3.0).abs() < 1e-6);
             assert_eq!(world.island_food(fruit).unwrap().bites_left, left);
             let object = world.entity(fruit).unwrap();
-            assert_eq!(object.carried_by, (left > 0).then_some(founder));
-            assert_eq!(object.consumed, left == 0);
+            assert_eq!((object.carried_by, object.consumed), ((left > 0).then_some(founder), left == 0));
             if index == 0 {
-                assert_eq!(result.grip_transfers.len(), 1);
-                assert_eq!(result.grip_transfers[0].kind, GripTransferKind::Acquired);
-                assert!(object.activity_hold);
+                assert_eq!(
+                    (result.grip_transfers.len(), result.grip_transfers[0].kind, object.activity_hold),
+                    (1, GripTransferKind::Acquired, true)
+                );
             } else if left == 0 {
-                assert_eq!(result.grip_transfers.len(), 1);
-                assert_eq!(result.grip_transfers[0].kind, GripTransferKind::Consumed);
-                assert!(!object.activity_hold);
+                assert_eq!(
+                    (result.grip_transfers.len(), result.grip_transfers[0].kind, object.activity_hold),
+                    (1, GripTransferKind::Consumed, false)
+                );
             } else {
                 assert!(result.grip_transfers.is_empty());
             }
-            world = via_json(&world);
+            world = test_json_reload(&world);
         }
         let stale = world.apply_command(&eat).unwrap();
-        assert!(!stale.execution.succeeded);
-        assert_eq!(stale.body_event.nutrition, 0.0);
-        // Explicit Grab on a fresh loose HoneyMelon still carries without biting.
+        assert_eq!((stale.execution.succeeded, stale.body_event.nutrition), (false, 0.0));
         let second = world.spawn_player_food(position, FoodVariety::HoneyMelon).unwrap();
         let grab =
             HeadlessWorldCommand::structured(founder, HeadlessActionIds::GRAB, ActionKind::Hold, Some(second), None)
                 .unwrap();
         let grabbed = world.apply_command(&grab).unwrap();
-        assert!(grabbed.execution.succeeded);
-        assert_eq!(grabbed.execution.physical.contact, PhysicalContactKind::Touch);
-        assert_eq!(grabbed.body_event.nutrition, 0.0);
-        assert_eq!(world.island_food(second).unwrap().bites_left, 3);
-        assert_eq!(world.entity(second).unwrap().carried_by, Some(founder));
-        assert!(!world.entity(second).unwrap().activity_hold);
+        assert_eq!(
+            (grabbed.execution.succeeded, grabbed.execution.physical.contact, grabbed.body_event.nutrition),
+            (true, PhysicalContactKind::Touch, 0.0)
+        );
+        assert_eq!(
+            (
+                world.island_food(second).unwrap().bites_left,
+                world.entity(second).unwrap().carried_by,
+                world.entity(second).unwrap().activity_hold
+            ),
+            (3, Some(founder), false)
+        );
     }
-    fn terrain_pos(world: &HeadlessWorld, x: f32, z: f32) -> Vec3f {
-        let y = world.terrain.as_ref().unwrap().surface().height(x, z).unwrap();
-        Vec3f::new(x, y, z)
-    }
+
     fn perceive_island_pair(world: &HeadlessWorld, organism: OrganismId) -> PerceptionFrameDraft {
         let bio = *world.organism_registry().get(organism).unwrap().biochemistry();
         let index = world.build_perception_batch_index().unwrap();
-        let mut canonical_world = world.clone();
-        let canonical = canonical_world
+        let canonical = world
+            .clone()
             .perception_frame_draft(organism, bio.tick, SensorProfile::GroundedTerrainVisionV1, bio.homeostasis)
             .unwrap();
-        let mut indexed_world = world.clone();
-        let indexed = indexed_world
+        let indexed = world
+            .clone()
             .perception_frame_draft_indexed(
                 organism,
                 bio.tick,
@@ -240,15 +209,8 @@ mod tests {
 
     #[test]
     fn island_thermal_discomfort_feeds_temperature_stress_respects_tolerance_and_recovers_by_hearth() {
-        let foundation =
-            alife_core::FoundationWeightAsset::builtin_nano512_v1(alife_core::SensorProfile::GroundedObjectSlotsV1)
-                .unwrap();
         let seed = 2026120804;
-        let config = crate::CanonicalNewGameConfig::phase3(seed, 2).unwrap();
-        let mut base_world = crate::create_canonical_new_game(&config, &foundation).unwrap().world;
-        base_world.enable_island_v2_for_new_game().unwrap();
-        // Stage two mature adults differing only in genetic `temperature_tolerance` at Night.
-        let mut snapshot = base_world.save_state();
+        let mut snapshot = nursery(2).save_state();
         let adult_tick = Tick::new(
             u64::from(snapshot.organism_records.as_ref().unwrap()[0].phenotype().development.maturation_duration_ticks)
                 + 1,
@@ -274,39 +236,22 @@ mod tests {
         snapshot.island_climate = Some(crate::IslandClimate::at(seed, adult_tick, night_offset));
         let mut world = HeadlessWorld::from_save_state(&snapshot).unwrap();
         assert_eq!(world.island_climate().unwrap().phase(), DayPhase::Night);
-        let sensitive = OrganismId(1);
-        let hardy = OrganismId(2);
-        let sensitive_entity = world.organism_registry().get(sensitive).unwrap().world_entity_id();
-        let hardy_entity = world.organism_registry().get(hardy).unwrap().world_entity_id();
-        // 1. Cold exposure at Night on Eagle Crest Summit drives ambient cold tactile[4] and
-        //    temperature_stress, modulated strongly by genetic temperature_tolerance.
-        let summit_a = terrain_pos(&world, 20.0, -290.0);
-        let summit_b = terrain_pos(&world, 22.0, -290.0);
-        world.editor_move_object(sensitive_entity, summit_a).unwrap();
-        world.editor_move_object(hardy_entity, summit_b).unwrap();
-        let cold_frame = perceive_island_pair(&world, sensitive);
-        assert!(
-            cold_frame.sensory().channels.tactile_contact[4] > 0.35,
-            "Eagle Crest Summit at Night must register strong ambient cold on tactile_contact[4]: {}",
-            cold_frame.sensory().channels.tactile_contact[4]
+        let (sensitive, hardy) = (OrganismId(1), OrganismId(2));
+        let (sensitive_entity, hardy_entity) = (
+            world.organism_registry().get(sensitive).unwrap().world_entity_id(),
+            world.organism_registry().get(hardy).unwrap().world_entity_id(),
         );
+        world.editor_move_object(sensitive_entity, terrain_pos(&world, 20.0, -290.0)).unwrap();
+        world.editor_move_object(hardy_entity, terrain_pos(&world, 22.0, -290.0)).unwrap();
+        assert!(perceive_island_pair(&world, sensitive).sensory().channels.tactile_contact[4] > 0.35);
         for _ in 0..80 {
             world.try_advance_tick().unwrap();
         }
-        let sensitive_cold =
-            world.organism_registry().get(sensitive).unwrap().biochemistry().homeostasis.drives.temperature_stress;
-        let hardy_cold =
-            world.organism_registry().get(hardy).unwrap().biochemistry().homeostasis.drives.temperature_stress;
-        assert!(
-            sensitive_cold > 0.55,
-            "cold exposure on Eagle Crest Summit at Night must drive active/emergency temperature_stress: {sensitive_cold}"
-        );
-        assert!(
-            sensitive_cold > hardy_cold + 0.15,
-            "genetic temperature_tolerance must dampen Island cold stress: sensitive={sensitive_cold}, hardy={hardy_cold}"
-        );
-        // 2. Returning to the Pavilion Hearth at Night registers radiant warmth tactile[3],
-        //    clears ambient cold tactile[4], and passively relieves awake temperature_stress to calm.
+        let stress_of = |w: &HeadlessWorld, id| {
+            w.organism_registry().get(id).unwrap().biochemistry().homeostasis.drives.temperature_stress
+        };
+        let (sensitive_cold, hardy_cold) = (stress_of(&world, sensitive), stress_of(&world, hardy));
+        assert!(sensitive_cold > 0.55 && sensitive_cold > hardy_cold + 0.15);
         let pavilion = [
             [PAVILION_HEARTH_XZ[0], PAVILION_HEARTH_XZ[1] + 1.3],
             [PAVILION_HEARTH_XZ[0], PAVILION_HEARTH_XZ[1] - 1.3],
@@ -324,80 +269,27 @@ mod tests {
                         || distance(pos, o.position) > o.radius.max(HEADLESS_CONTACT_RADIUS) + 0.1
                 })
         })
-        .expect("hearth test needs a clear spot away from other surface temperatures");
+        .expect("clear hearth spot");
         world.editor_move_object(sensitive_entity, pavilion).unwrap();
         let hearth_frame = perceive_island_pair(&world, sensitive);
         assert!(
-            hearth_frame.sensory().channels.tactile_contact[3] > 0.25,
-            "Pavilion hearth at Night must register radiant warmth on tactile_contact[3]: {}",
-            hearth_frame.sensory().channels.tactile_contact[3]
+            hearth_frame.sensory().channels.tactile_contact[3] > 0.25
+                && hearth_frame.sensory().channels.tactile_contact[4] == 0.0
         );
-        assert_eq!(hearth_frame.sensory().channels.tactile_contact[4], 0.0);
         for _ in 0..120 {
             world.try_advance_tick().unwrap();
         }
-        let recovered_stress =
-            world.organism_registry().get(sensitive).unwrap().biochemistry().homeostasis.drives.temperature_stress;
-        assert!(
-            recovered_stress < 0.25,
-            "Pavilion hearth comfort at Night must relieve awake temperature_stress to calm: {recovered_stress}"
-        );
-        // 3. Staying right beside the Pavilion Hearth at hot Midday (air ~1.15 > 1.03) causes
-        //    overheating stress on `temperature_stress` (showing both cold and heat discomfort work).
+        assert!(stress_of(&world, sensitive) < 0.25);
         let day_offset = ((ISLAND_DAY_TICKS - (world.tick().raw() % ISLAND_DAY_TICKS)) % ISLAND_DAY_TICKS) as u32;
         world.island_climate = Some(crate::IslandClimate::at(seed, world.tick(), day_offset));
         assert_eq!(world.island_climate().unwrap().phase(), DayPhase::Day);
-        let stress_before_heat =
-            world.organism_registry().get(sensitive).unwrap().biochemistry().homeostasis.drives.temperature_stress;
+        let stress_before_heat = stress_of(&world, sensitive);
         for _ in 0..80 {
             world.try_advance_tick().unwrap();
         }
-        let heat_stress =
-            world.organism_registry().get(sensitive).unwrap().biochemistry().homeostasis.drives.temperature_stress;
-        assert!(
-            heat_stress > stress_before_heat + 0.15,
-            "midday overheating beside Pavilion hearth must elevate temperature_stress: before={stress_before_heat}, after={heat_stress}"
-        );
-        via_json(&world);
+        assert!(stress_of(&world, sensitive) > stress_before_heat + 0.15);
+        test_json_reload(&world);
     }
-
-    fn channel_cmd(
-        channel: MotorChannel,
-        primitive: ActionId,
-        target: Option<WorldEntityId>,
-        direction: Vec3f,
-    ) -> ChannelCommand {
-        ChannelCommand::new(
-            channel,
-            primitive,
-            target.map(|entity| alife_core::ActionTarget::new(Some(entity), None)),
-            direction,
-            Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            0.0,
-            Confidence::new(0.9).unwrap(),
-            0,
-        )
-        .unwrap()
-    }
-
-    fn injure_organism(world: &mut HeadlessWorld, organism: OrganismId, health: f32, energy: f32) {
-        let existing = world.organism_registry().get(organism).unwrap().clone();
-        let mut bio = *existing.biochemistry();
-        bio.body.set_health(health).unwrap();
-        bio.body.set_energy(energy).unwrap();
-        let updated = WorldOrganismRecord::new(
-            existing.organism_id(),
-            existing.world_entity_id(),
-            existing.genome().clone(),
-            existing.phenotype().clone(),
-            bio,
-            existing.birth_tick(),
-        )
-        .unwrap();
-        world.replace_organism_record_exact(updated).unwrap();
-    }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -480,7 +372,6 @@ pub struct IslandLife {
 }
 
 impl IslandLife {
-    // Adult trials skip childhood without simulating any food aging or regrowth.
     pub(super) fn rebase_starting_food(&mut self, now: Tick) {
         for food in self.foods.values_mut() {
             food.born = now;
@@ -509,8 +400,6 @@ const SOURCES: [[f32; 2]; 14] = [
 pub(super) const NURSERY_FRUIT_COUNT: usize = 216;
 const NURSERY_SITES: u16 = 320;
 
-// Fixed grove just west of the pavilion. A golden-angle spiral leaves room to
-// walk between fruit. The site stays put even when someone carries fruit away.
 fn nursery_site_xz(site: u16) -> [f32; 2] {
     let radius = 2.22 * f32::from(site).sqrt();
     let angle = 2.399_963_1 * f32::from(site);
@@ -603,7 +492,7 @@ impl HeadlessWorld {
             && body.recovery_until.raw() <= tick.raw().saturating_add(400)
     }
     pub(super) fn retire_island_organism(&mut self, organism_id: OrganismId) {
-        let pending_paternal_inheritance =
+        let pending_paternal =
             self.organism_registry.iter().any(|other| other.pregnancy().is_some_and(|p| p.father == organism_id));
         if let Some(life) = &mut self.island_life {
             life.bodies.remove(&organism_id.raw());
@@ -613,7 +502,7 @@ impl HeadlessWorld {
                         animal.victim = None;
                     }
                 }
-                if !pending_paternal_inheritance {
+                if !pending_paternal {
                     dressing.clay_forms.remove(&organism_id.raw());
                 }
             }
@@ -629,22 +518,15 @@ impl HeadlessWorld {
         }
     }
     pub(super) fn prune_retired_island_orphans(&mut self) {
-        let Some(life) = &mut self.island_life else {
-            return;
-        };
-        let tick = self.tick;
-        let next_organism_id = self.next_organism_id;
-        let registry = &self.organism_registry;
-        let objects = &self.objects;
-        // Prune only proven pre-existing retired-organism body vitals; leave
-        // invalid IDs, external actors, and out-of-range vitals to fail validation.
+        let Some(life) = &mut self.island_life else { return };
+        let (tick, next_organism_id, registry, objects) =
+            (self.tick, self.next_organism_id, &self.organism_registry, &self.objects);
         life.bodies.retain(|&id, body| {
-            let is_proven_retired_orphan = id > 0
+            !(id > 0
                 && id < next_organism_id
                 && registry.get(OrganismId(id)).is_none()
                 && !objects.values().any(|o| o.kind == WorldObjectKind::Agent && o.organism_id == Some(OrganismId(id)))
-                && Self::island_vitals_valid(body, tick);
-            !is_proven_retired_orphan
+                && Self::island_vitals_valid(body, tick))
         });
         if let Some(dressing) = &mut life.dressing {
             for animal in &mut dressing.wildlife {
@@ -654,16 +536,14 @@ impl HeadlessWorld {
             }
         }
     }
-    pub(super) fn validate_island_life(&self) -> Result<(), ScaffoldContractError> {
-        let Some(life) = &self.island_life else {
-            return Ok(());
-        };
+    pub(super) fn validate_island_life(&self) -> ContractResult<()> {
+        let Some(life) = &self.island_life else { return Ok(()) };
         let valid_food = life.foods.iter().all(|(&id, food)| {
             food.valid_at(self.tick)
-                && self.objects.get(&id).is_some_and(|object| {
-                    object.kind == WorldObjectKind::Food
-                        && (food.stage != FoodStage::Composted || object.consumed)
-                        && (food.bites_left > 0 || object.consumed)
+                && self.objects.get(&id).is_some_and(|o| {
+                    o.kind == WorldObjectKind::Food
+                        && (food.stage != FoodStage::Composted || o.consumed)
+                        && (food.bites_left > 0 || o.consumed)
                 })
         });
         let valid_bodies = life.bodies.iter().all(|(&id, body)| {
@@ -672,39 +552,35 @@ impl HeadlessWorld {
         if self.island_climate.is_some() && valid_food && valid_bodies && self.validate_island_dressing() {
             Ok(())
         } else {
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         }
     }
-    pub(super) fn start_island_life(&mut self) -> Result<(), ScaffoldContractError> {
-        let terrain = self.terrain.clone().ok_or(ScaffoldContractError::InvalidId)?;
+    pub(super) fn start_island_life(&mut self) -> ContractResult<()> {
+        let terrain = self.terrain.clone().ok_or(ContractError::InvalidId)?;
         self.island_life = Some(IslandLife::default());
         let starting_food: Vec<_> = self
             .objects
             .values()
-            .filter(|object| object.kind == WorldObjectKind::Food && !object.consumed && object.carried_by.is_none())
-            .map(|object| object.id)
+            .filter(|o| o.kind == WorldObjectKind::Food && !o.consumed && o.carried_by.is_none())
+            .map(|o| o.id)
             .collect();
         for id in starting_food {
             self.set_food_variety(id, FoodVariety::LanternPear)?;
         }
         self.start_island_dressing()?;
-        // The den shell leaves a clear opening toward its south-facing entrance.
-        let [x, z] = sanctuary::MOTHER_TREE_XZ;
+        let [mx, mz] = sanctuary::MOTHER_TREE_XZ;
         for (index, [dx, dz]) in [[-2.4, -0.45], [2.4, -0.45], [-1.2, -2.45], [1.2, -2.45]].into_iter().enumerate() {
-            let [x, z] = [x + dx, z + dz];
-            let id = self.editor_spawn_object(WorldEditorSpawnSpec {
-                label: format!("island-landmark-den-{index}"),
-                kind: WorldObjectKind::Obstacle,
-                organism_id: None,
-                position: Vec3f::new(x, terrain.surface().height(x, z).unwrap_or(0.), z),
-                nutrition: 0.,
-                hazard_pain: 0.,
-                radius: 1.0,
-                token_id: None,
-            })?;
+            let [x, z] = [mx + dx, mz + dz];
+            let pos = Vec3f::new(x, terrain.surface().height(x, z).unwrap_or(0.), z);
+            let id = self.editor_spawn_object(WorldEditorSpawnSpec::simple(
+                format!("island-landmark-den-{index}"),
+                WorldObjectKind::Obstacle,
+                pos,
+                1.0,
+            ))?;
             self.neutralize_island_landmark_sensory(id)?;
         }
-        for (index, _) in SOURCES.iter().enumerate() {
+        for index in 0..SOURCES.len() {
             self.grow_food_at_source(index as u8)?;
         }
         let mut planted = 0;
@@ -722,12 +598,12 @@ impl HeadlessWorld {
                 break;
             }
         }
-        let bodies = self
+        let bodies: Vec<_> = self
             .organism_registry
             .iter()
-            .filter(|record| record.lifecycle().is_alive())
-            .filter_map(|record| Some((record.organism_id(), self.entity(record.world_entity_id())?.position)))
-            .collect::<Vec<_>>();
+            .filter(|r| r.lifecycle().is_alive())
+            .filter_map(|r| Some((r.organism_id(), self.entity(r.world_entity_id())?.position)))
+            .collect();
         for (organism_id, position) in bodies {
             self.init_island_organism_vitals(organism_id, position);
         }
@@ -760,37 +636,37 @@ impl HeadlessWorld {
             }
         }
     }
-    fn grow_food_at_source(&mut self, source: u8) -> Result<WorldEntityId, ScaffoldContractError> {
+    fn grow_food_at_source(&mut self, source: u8) -> ContractResult<WorldEntityId> {
         let [x, z] = SOURCES[source as usize];
-        let terrain = self.terrain.as_ref().ok_or(ScaffoldContractError::InvalidId)?;
+        let terrain = self.terrain.as_ref().ok_or(ContractError::InvalidId)?;
         let position = [[0., 0.], [1.7, 0.6], [-1.4, 1.1], [0., 2.8], [-2.1, -1.8], [3.5, 0.]]
             .into_iter()
             .find_map(|[dx, dz]| {
                 let [x, z] = [x + dx, z + dz];
-                let position = Vec3f::new(x, terrain.surface().height(x, z)?, z);
+                let pos = Vec3f::new(x, terrain.surface().height(x, z)?, z);
                 (terrain.walkable(x, z)
-                    && self.objects.values().all(|object| {
-                        object.kind != WorldObjectKind::Obstacle
-                            || !sanctuary::within(position, [object.position.x, object.position.z], object.radius + 0.4)
+                    && self.objects.values().all(|o| {
+                        o.kind != WorldObjectKind::Obstacle
+                            || !sanctuary::within(pos, [o.position.x, o.position.z], o.radius + 0.4)
                     }))
-                .then_some(position)
+                .then_some(pos)
             })
             .unwrap_or(Vec3f::new(x, terrain.surface().height(x, z).unwrap_or(0.), z));
         let id = self.spawn_food_variety(position, FoodVariety::ISLAND[source as usize])?;
         self.island_life.as_mut().unwrap().foods.get_mut(&id.raw()).unwrap().source = Some(source);
         Ok(id)
     }
-    fn grow_nursery_fruit(&mut self, site: u16, variety: FoodVariety) -> Result<(), ScaffoldContractError> {
+    fn grow_nursery_fruit(&mut self, site: u16, variety: FoodVariety) -> ContractResult<()> {
         let [x, z] = nursery_site_xz(site);
-        let y = self.terrain.as_ref().and_then(|t| t.surface().height(x, z)).ok_or(ScaffoldContractError::InvalidId)?;
+        let y = self.terrain.as_ref().and_then(|t| t.surface().height(x, z)).ok_or(ContractError::InvalidId)?;
         let radius = if variety == FoodVariety::LanternPear { 0.5 } else { 0.2 };
         let fruit = self.grow_fruit(format!("nursery-{site}-food"), Vec3f::new(x, y, z), radius, variety)?;
         fruit.nursery_site = Some(site);
         Ok(())
     }
-    pub(super) fn grow_dressed_food(&mut self, index: u16) -> Result<(), ScaffoldContractError> {
+    pub(super) fn grow_dressed_food(&mut self, index: u16) -> ContractResult<()> {
         let row = &crate::island_dressing::island_dressing()[usize::from(index)];
-        let (food, position) = row.food_drop().ok_or(ScaffoldContractError::InvalidId)?;
+        let (food, position) = row.food_drop().ok_or(ContractError::InvalidId)?;
         let fruit = self.grow_fruit(format!("{}-food", row.id), position, 0.20, food)?;
         fruit.placement_source = Some(index);
         Ok(())
@@ -801,24 +677,16 @@ impl HeadlessWorld {
         position: Vec3f,
         radius: f32,
         food: FoodVariety,
-    ) -> Result<&mut IslandFood, ScaffoldContractError> {
+    ) -> ContractResult<&mut IslandFood> {
         let id = self.editor_spawn_object(WorldEditorSpawnSpec {
-            label,
-            kind: WorldObjectKind::Food,
-            organism_id: None,
-            position,
-            radius,
             nutrition: food.nutrition(),
-            hazard_pain: 0.,
-            token_id: None,
+            ..WorldEditorSpawnSpec::simple(label, WorldObjectKind::Food, position, radius)
         })?;
         self.set_food_variety(id, food)?;
-        self.island_life.as_mut().and_then(|life| life.foods.get_mut(&id.raw())).ok_or(ScaffoldContractError::InvalidId)
+        self.island_life.as_mut().and_then(|life| life.foods.get_mut(&id.raw())).ok_or(ContractError::InvalidId)
     }
-    pub(super) fn advance_island_food(&mut self) -> Result<(), ScaffoldContractError> {
-        let Some(life) = &self.island_life else {
-            return Ok(());
-        };
+    pub(super) fn advance_island_food(&mut self) -> ContractResult<()> {
+        let Some(life) = &self.island_life else { return Ok(()) };
         let current = self.tick;
         let transitions: Vec<_> = life
             .foods
@@ -861,7 +729,7 @@ impl HeadlessWorld {
                 let object = self.objects.get_mut(&id.raw()).unwrap();
                 match stage {
                     FoodStage::Aging => {
-                        object.grounded_physical.color = object.grounded_physical.color.map(|value| value * 0.82);
+                        object.grounded_physical.color = object.grounded_physical.color.map(|v| v * 0.82)
                     }
                     FoodStage::Spoiled => {
                         let spoiled = FoodVariety::SpoiledFood;
@@ -890,11 +758,11 @@ impl HeadlessWorld {
                     if let Some(source) = food.source {
                         self.grow_food_at_source(source)?;
                     } else if let Some(placement) = food.placement_source {
-                        if !self
+                        let cleared = self
                             .island_dressing_state()
                             .and_then(|s| s.village.as_ref())
-                            .is_some_and(|v| v.cleared.contains(&(placement as usize)))
-                        {
+                            .is_some_and(|v| v.cleared.contains(&(placement as usize)));
+                        if !cleared {
                             self.grow_dressed_food(placement)?;
                         }
                     } else if let Some(site) = food.nursery_site {
@@ -909,12 +777,9 @@ impl HeadlessWorld {
         Ok(())
     }
     pub(super) fn island_bite_preview(&self, target: WorldEntityId) -> Option<(f32, bool)> {
-        let life = self.island_life.as_ref()?;
-        let food = life.foods.get(&target.raw())?;
-        let recipe = food.visible_variety().recipe();
-        let fraction = 1.0 / f32::from(recipe.bites);
-        let bites_left = food.bites_left.saturating_sub(1);
-        Some((fraction, bites_left == 0))
+        let food = self.island_life.as_ref()?.foods.get(&target.raw())?;
+        let fraction = 1.0 / f32::from(food.visible_variety().recipe().bites);
+        Some((fraction, food.bites_left.saturating_sub(1) == 0))
     }
     pub(super) fn island_bite(&mut self, organism: OrganismId, target: WorldEntityId) -> Option<(f32, bool)> {
         let life = self.island_life.as_mut()?;
@@ -940,10 +805,6 @@ impl HeadlessWorld {
             play: 0.,
         }
     }
-    #[cfg(test)]
-    pub(super) fn island_thermal_site(&self, position: Vec3f) -> Option<IslandThermalSite> {
-        self.island_thermal_site_cached(position, None)
-    }
     pub(super) fn island_floor_contact(&self, position: Vec3f) -> Option<f32> {
         self.terrain
             .as_ref()?
@@ -964,17 +825,13 @@ impl HeadlessWorld {
         position: Vec3f,
         thermal_index: Option<&IslandThermalIndex>,
     ) -> Option<IslandThermalSite> {
-        let (Some(climate), Some(terrain)) = (self.island_climate, &self.terrain) else {
-            return None;
-        };
+        let (Some(climate), Some(terrain)) = (self.island_climate, &self.terrain) else { return None };
         use crate::island_dressing::IslandCareKind;
-        let x = position.x;
-        let z = position.z;
+        let (x, z) = (position.x, position.z);
         let floor = self.island_floor_contact(position);
         let grounded = floor.is_some();
         let shelter = floor.and_then(|_| self.village_cover(position));
-        let outside = shelter.is_none();
-        let rainy = climate.weather == IslandWeather::Rain;
+        let (outside, rainy) = (shelter.is_none(), climate.weather == IslandWeather::Rain);
         let zone = self.island_microclimate_at(x, z);
         let phase_warmth = match climate.phase() {
             DayPhase::Dawn => -0.04,
@@ -982,14 +839,12 @@ impl HeadlessWorld {
             DayPhase::Dusk => -0.015,
             DayPhase::Night => -0.145,
         };
-        let zone_warmth = zone.map_or(0., |zone| zone.warmth_offset_c * 0.025);
+        let zone_warmth = zone.map_or(0., |z| z.warmth_offset_c * 0.025);
         let wind = if outside && matches!(climate.weather, IslandWeather::Breeze | IslandWeather::Rain) {
-            zone.map_or(0.42, |zone| zone.wind_exposure) * 0.12
+            zone.map_or(0.42, |z| z.wind_exposure) * 0.12
         } else {
             0.
         };
-        // A roof intercepts precipitation, not flooding. A dry deck
-        // separates the occupant from water regardless of its arch height.
         let water = floor.and_then(|height| match crate::island_climate::water_column(terrain, x, z) {
             Some((kind, level)) => (level > height).then_some(kind),
             None => (outside
@@ -1003,9 +858,9 @@ impl HeadlessWorld {
         let near_hearth = self.village_warmth(position, PAVILION_HEARTH_WARMTH_RADIUS);
         let near_ember = match thermal_index {
             Some(index) => index.emberstones.iter().any(|&pos| distance(position, pos) < EMBERSTONE_WARMTH_RADIUS),
-            None => self.objects.values().any(|object| {
-                object.label.starts_with("island-landmark-volcanic_emberstone-")
-                    && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
+            None => self.objects.values().any(|o| {
+                o.label.starts_with("island-landmark-volcanic_emberstone-")
+                    && distance(position, o.position) < EMBERSTONE_WARMTH_RADIUS
             }),
         } || self.near_ground_source(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
         let cozy_nest = grounded && self.island_care_at(position, IslandCareKind::Nest, 0.95).is_some();
@@ -1015,10 +870,10 @@ impl HeadlessWorld {
             && outside
             && match thermal_index {
                 Some(index) => index.shade_obstacles.iter().any(|&xz| sanctuary::within(position, xz, 3.1)),
-                None => self.objects.values().any(|object| {
-                    object.kind == WorldObjectKind::Obstacle
-                        && object.radius <= 0.44
-                        && sanctuary::within(position, [object.position.x, object.position.z], 3.1)
+                None => self.objects.values().any(|o| {
+                    o.kind == WorldObjectKind::Obstacle
+                        && o.radius <= 0.44
+                        && sanctuary::within(position, [o.position.x, o.position.z], 3.1)
                 }),
             };
         Some(IslandThermalSite {
@@ -1064,34 +919,32 @@ impl HeadlessWorld {
         let mut body =
             life.bodies.get(&organism.raw()).copied().unwrap_or_else(|| self.initial_island_vitals(position));
         body.last_position = position;
-        // Boar/hive warning bumps and direct hazard contact represent the same
-        // wildlife hazard; take the maximum rather than double-charging on contact.
         event.damage = event.damage.max(self.wildlife_contact(organism)).min(1.);
         body.shelter = site.shelter;
         let brambles = site.grounded
             && match thermal_index {
                 Some(index) => index.brambles.iter().any(|&(xz, reach)| sanctuary::within(position, xz, reach)),
-                None => self.objects.values().any(|object| {
-                    object.label.starts_with("island-landmark-bramble_thicket-")
-                        && sanctuary::within(position, [object.position.x, object.position.z], object.radius + 0.6)
+                None => self.objects.values().any(|o| {
+                    o.label.starts_with("island-landmark-bramble_thicket-")
+                        && sanctuary::within(position, [o.position.x, o.position.z], o.radius + 0.6)
                 }),
             };
         if brambles && !body.bramble_touch {
             event.damage = (event.damage + 0.028).min(1.);
         }
         body.bramble_touch = brambles;
-        body.wetness = (body.wetness
-            + if site.water.is_some() || (site.rainy && site.outside) {
-                0.003
-            } else if site.near_hearth {
-                -0.005
-            } else {
-                -0.0012
-            })
-        .clamp(0., 1.);
+        let dw = if site.water.is_some() || (site.rainy && site.outside) {
+            0.003
+        } else if site.near_hearth {
+            -0.005
+        } else {
+            -0.0012
+        };
+        body.wetness = (body.wetness + dw).clamp(0., 1.);
         let air = site.ambient_air(position.y, body.wetness, body.warmth_bonus);
-        body.warmth += ((air.clamp(0., 1.18) - 0.98).max(0.) * -1.35 + air.min(0.98) - body.warmth) * 0.018;
-        body.warmth = body.warmth.clamp(0., 1.);
+        body.warmth = (body.warmth
+            + ((air.clamp(0., 1.18) - 0.98).max(0.) * -1.35 + air.min(0.98) - body.warmth) * 0.018)
+            .clamp(0., 1.);
         body.warmth_bonus *= 0.996;
         body.play = (body.play * 0.996 + event.play_stimulation * 0.12).clamp(0., 1.);
         let mood =
@@ -1102,21 +955,15 @@ impl HeadlessWorld {
         let cold = (ISLAND_COMFORT_AIR_MIN - air).max(0.);
         let heat = (air - ISLAND_COMFORT_AIR_MAX).max(0.);
         event.temperature_stress = (event.temperature_stress + 0.017 * (cold + heat)).min(1.);
-        // Comfortable Island microclimates and radiant warmth sources relieve prior
-        // awake temperature stress so seeking shelter/hearths restores calm cleanly.
-        let thermal_passive_relief = if cold == 0.0 && heat == 0.0 {
-            if site.near_hearth || site.hot_spring || site.near_ember || site.cozy_nest {
-                0.008
-            } else {
-                0.003
-            }
-        } else {
+        let comfortable = cold == 0.0 && heat == 0.0;
+        let thermal_passive_relief = if !comfortable {
             0.0
+        } else if site.near_hearth || site.hot_spring || site.near_ember || site.cozy_nest {
+            0.008
+        } else {
+            0.003
         };
-        // Soothing warmth/shelter assists reserve-paid organ repair only while
-        // stationary, quiet, thermally comfortable, and undamaged. It never
-        // manufactures sleep_recovery, sleep metabolism, or free energy.
-        let passive_organ_repair = if stationary_and_quiet && event.damage == 0.0 && cold == 0.0 && heat == 0.0 {
+        let passive_organ_repair = if stationary_and_quiet && event.damage == 0.0 && comfortable {
             if site.hot_spring {
                 0.015
             } else if site.cozy_nest {

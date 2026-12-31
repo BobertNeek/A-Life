@@ -135,18 +135,9 @@ pub fn quat_from_euler_xyz(euler: [f32; 3]) -> [f32; 4] {
     quat_normalize(q)
 }
 
-/// Construct a right-handed quaternion `[x, y, z, w]` from orthonormal basis column vectors
-/// `(right, up, forward)` where `cross(right, up) == forward`.
+/// Construct a right-handed quaternion `[x, y, z, w]` from orthonormal basis column vectors.
 pub fn quat_from_basis(right: [f32; 3], up: [f32; 3], forward: [f32; 3]) -> [f32; 4] {
-    let m00 = right[0];
-    let m01 = up[0];
-    let m02 = forward[0];
-    let m10 = right[1];
-    let m11 = up[1];
-    let m12 = forward[1];
-    let m20 = right[2];
-    let m21 = up[2];
-    let m22 = forward[2];
+    let ([m00, m10, m20], [m01, m11, m21], [m02, m12, m22]) = (right, up, forward);
     let trace = m00 + m11 + m22;
     let q = if trace > 0.0 {
         let s = (trace + 1.0).max(0.0).sqrt() * 2.0;
@@ -164,30 +155,33 @@ pub fn quat_from_basis(right: [f32; 3], up: [f32; 3], forward: [f32; 3]) -> [f32
     quat_normalize(q)
 }
 
-/// Up-stabilized right-handed attachment orientation quaternion `[x, y, z, w]`
-/// mapping local `+Z` onto `normal` and local `+Y` onto projected creature `+Y`
-/// (with deterministic creature-forward `-Z` fallback near vertical normals).
-///
-/// Crucially, this never flips roll near `-Z` (front face) and preserves exact
-/// bilateral mirror symmetry across `X = 0` when paired with X-mirrored local meshes.
-pub fn attachment_frame_quat(normal: [f32; 3]) -> [f32; 4] {
-    let forward = normalize_or(normal, [0.0, 0.0, -1.0]);
-    let ref_up = if forward[1].abs() < 0.96 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, -1.0] };
+fn frame_quat(
+    normal: [f32; 3],
+    default_fwd: [f32; 3],
+    axis: usize,
+    primary_up: [f32; 3],
+    fallback_up: [f32; 3],
+) -> [f32; 4] {
+    let forward = normalize_or(normal, default_fwd);
+    let ref_up = if forward[axis].abs() < 0.96 { primary_up } else { fallback_up };
     let right = normalize_or(cross(ref_up, forward), [1.0, 0.0, 0.0]);
-    let up = normalize_or(cross(forward, right), [0.0, 1.0, 0.0]);
+    let up = normalize_or(cross(forward, right), primary_up);
     quat_from_basis(right, up, forward)
 }
 
-/// Pole-free dorsal/ventral attachment orientation quaternion `[x, y, z, w]`
-/// mapping local `+Z` onto `normal` and local `+Y` onto projected creature FRONT (`-Z`),
-/// avoiding any 180° flip across the `|normal.y| = 0.96` north/south pole seams while
-/// preserving exact bilateral mirror symmetry across `X = 0`.
+/// Up-stabilized right-handed attachment orientation quaternion mapping local `+Z` onto `normal`.
+pub fn attachment_frame_quat(normal: [f32; 3]) -> [f32; 4] {
+    frame_quat(normal, [0.0, 0.0, -1.0], 1, [0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
+}
+
+/// Pole-free dorsal/ventral attachment quaternion mapping local `+Z` onto `normal` and `+Y` onto `-Z`.
 pub fn dorsal_frame_quat(normal: [f32; 3]) -> [f32; 4] {
-    let forward = normalize_or(normal, [0.0, 1.0, 0.0]);
-    let ref_up = if forward[2].abs() < 0.96 { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
-    let right = normalize_or(cross(ref_up, forward), [1.0, 0.0, 0.0]);
-    let up = normalize_or(cross(forward, right), [0.0, 0.0, -1.0]);
-    quat_from_basis(right, up, forward)
+    frame_quat(normal, [0.0, 1.0, 0.0], 2, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+}
+
+#[inline]
+pub(crate) fn quat_conj([x, y, z, w]: [f32; 4]) -> [f32; 4] {
+    [-x, -y, -z, w]
 }
 
 /// Shortest-arc quaternion rotating unit vector `from` to unit vector `to`.
@@ -233,19 +227,6 @@ pub fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let s = q[3];
     let t = scale(cross(u, v), 2.0);
     add(add(v, scale(t, s)), cross(u, t))
-}
-
-#[inline]
-pub fn rgb_u8_to_linear_f32(rgb: [u8; 3]) -> [f32; 3] {
-    let conv = |c: u8| {
-        let s = f32::from(c) / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    [conv(rgb[0]), conv(rgb[1]), conv(rgb[2])]
 }
 
 #[inline]

@@ -6,7 +6,8 @@ use alife_gpu_backend::GpuClosedLoopBackend;
 
 #[test]
 fn phase31_reloaded_completed_sleeper_can_save_edits_before_play() {
-    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms } = canonical_runtime(31_109, 1);
+    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms, .. } =
+        canonical_runtime(31_109, 1);
     let id = organisms[0];
     enter_recovery_sleep(&mut runtime, &organisms);
     assert_eq!(drive_to_durable_completed(&mut runtime, &organisms), organisms);

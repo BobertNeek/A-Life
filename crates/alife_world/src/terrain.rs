@@ -2,7 +2,7 @@
 //! describe the body, not the map or the neural policy.
 use crate::terrain_surface::CELL;
 use crate::{TerrainBinding, TerrainSurface};
-use alife_core::{ScaffoldContractError, Vec3f};
+use alife_core::{ContractError::InvalidId, Vec3f};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
@@ -32,13 +32,12 @@ impl Default for LocomotionLimits {
     }
 }
 impl LocomotionLimits {
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if [self.body_radius, self.max_slope, self.max_wading_depth].into_iter().any(|v| !v.is_finite() || v < 0.0)
-            || self.body_radius > 64.0
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    pub fn validate(self) -> alife_core::ContractResult<()> {
+        alife_core::reject_if(
+            [self.body_radius, self.max_slope, self.max_wading_depth].into_iter().any(|v| !v.is_finite() || v < 0.0)
+                || self.body_radius > 64.0,
+            InvalidId,
+        )
     }
 }
 
@@ -70,29 +69,29 @@ impl TerrainSurface {
                 .map(|bounds| bounds.map(f32::to_bits))
                 .eq(data.obstacles.iter().map(|bounds| bounds.map(f32::to_bits)))
     }
-    pub fn from_data(data: TerrainData) -> Result<Self, ScaffoldContractError> {
-        let invalid = || ScaffoldContractError::InvalidId;
+    pub fn from_data(data: TerrainData) -> alife_core::ContractResult<Self> {
+        let invalid = || InvalidId;
         let count = data.width.checked_mul(data.depth).ok_or_else(invalid)?;
-        if data.width < 2
-            || data.depth < 2
-            || count != data.heights.len()
-            || !data.spacing.is_finite()
-            || data.spacing <= 0.0
-            || !data.origin_x.is_finite()
-            || !data.origin_z.is_finite()
-            || data.origin_x + data.spacing <= data.origin_x
-            || data.origin_z + data.spacing <= data.origin_z
-            || !(data.origin_x + (data.width - 1) as f32 * data.spacing).is_finite()
-            || !(data.origin_z + (data.depth - 1) as f32 * data.spacing).is_finite()
-            || data.heights.iter().any(|h| !h.is_finite())
-            || data.water_level.is_some_and(|v| !v.is_finite())
-            || data
-                .obstacles
-                .iter()
-                .any(|b| b.iter().any(|v| !v.is_finite()) || b[0] >= b[2] || b[1] >= b[3] || b[4] >= b[5])
-        {
-            return Err(invalid());
-        }
+        bail_if!(
+            data.width < 2
+                || data.depth < 2
+                || count != data.heights.len()
+                || !data.spacing.is_finite()
+                || data.spacing <= 0.0
+                || !data.origin_x.is_finite()
+                || !data.origin_z.is_finite()
+                || data.origin_x + data.spacing <= data.origin_x
+                || data.origin_z + data.spacing <= data.origin_z
+                || !(data.origin_x + (data.width - 1) as f32 * data.spacing).is_finite()
+                || !(data.origin_z + (data.depth - 1) as f32 * data.spacing).is_finite()
+                || data.heights.iter().any(|h| !h.is_finite())
+                || data.water_level.is_some_and(|v| !v.is_finite())
+                || data
+                    .obstacles
+                    .iter()
+                    .any(|b| b.iter().any(|v| !v.is_finite()) || b[0] >= b[2] || b[1] >= b[3] || b[4] >= b[5]),
+            invalid()
+        );
         let mut hasher = crate::persistence::Fnv1aWriter::new();
         serde_json::to_writer(&mut hasher, &data).map_err(|_| invalid())?;
         let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
@@ -143,7 +142,7 @@ impl TerrainSurface {
 }
 
 impl WorldTerrain {
-    pub fn new(data: TerrainData, limits: LocomotionLimits) -> Result<Self, ScaffoldContractError> {
+    pub fn new(data: TerrainData, limits: LocomotionLimits) -> alife_core::ContractResult<Self> {
         limits.validate()?;
         let surface = Arc::new(TerrainSurface::from_data(data)?);
         Ok(Self { binding: TerrainBinding { version: 2, digest: surface.digest }, surface, limits })
@@ -151,12 +150,12 @@ impl WorldTerrain {
     pub fn restore(
         binding: Option<TerrainBinding>,
         state: Option<&TerrainState>,
-    ) -> Result<Option<Self>, ScaffoldContractError> {
+    ) -> alife_core::ContractResult<Option<Self>> {
         let Some(binding) = binding else {
-            return if state.is_none() { Ok(None) } else { Err(ScaffoldContractError::InvalidId) };
+            return if state.is_none() { Ok(None) } else { Err(InvalidId) };
         };
         binding.validate()?;
-        let state = state.ok_or(ScaffoldContractError::InvalidId)?;
+        let state = state.ok_or(InvalidId)?;
         // Continue may be the first action in the process. Initialize the shared
         // bake once for that island. The digest only selects a candidate for the
         // full comparison below. Edited terrain still validates its own data.
@@ -174,9 +173,7 @@ impl WorldTerrain {
             return Ok(Some(Self { surface: Arc::clone(&island.surface), binding, limits: state.locomotion }));
         }
         let result = Self::new(state.data.clone(), state.locomotion)?;
-        if result.binding != binding {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(result.binding != binding, InvalidId);
         Ok(Some(result))
     }
     pub fn binding(&self) -> TerrainBinding {
@@ -311,5 +308,4 @@ mod tests {
         assert_eq!(s.heights.as_ptr(), dry.heights.as_ptr());
         assert_eq!(dry.heights.as_ptr(), wet.heights.as_ptr());
     }
-
 }

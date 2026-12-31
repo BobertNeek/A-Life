@@ -1,5 +1,4 @@
 //! The current part family stays under the pointer as the contents change.
-//! The flyout and its hit area use the same cells, even in a custom skin.
 use super::*;
 use ferracotta_core::{PartCategory as C, PartRole};
 use library::PAGE_SIZE;
@@ -31,8 +30,7 @@ pub(super) fn tray(
             }
         } else if matches!(kind, C::Body | C::Arms | C::Other) {
             let label = library::label(kind);
-            let has_stock = t.shelf.sample_parts().any(|(_, item)| library::label(item.category()) == label);
-            if !has_stock && cat != label {
+            if cat != label && !t.shelf.sample_parts().any(|(_, item)| library::label(item.category()) == label) {
                 continue;
             }
         }
@@ -51,14 +49,14 @@ pub(super) fn tray(
             action: Act::SelectPartCategory(library::ALL.into()),
             selected: cat == library::ALL,
         });
-    }
-    if game.is_none() && registry.catalog.iter().any(|d| library::custom(&d.category)) {
-        options.push(Choice {
-            glyph: "cube",
-            tip: "Game parts • Browse custom categories".into(),
-            action: Act::SelectPartCategory("Custom".into()),
-            selected: cat == "Custom",
-        });
+        if registry.catalog.iter().any(|d| library::custom(&d.category)) {
+            options.push(Choice {
+                glyph: "cube",
+                tip: "Game parts • Browse custom categories".into(),
+                action: Act::SelectPartCategory("Custom".into()),
+                selected: cat == "Custom",
+            });
+        }
     }
 
     let (icon, name) = options
@@ -73,21 +71,21 @@ pub(super) fn tray(
             Act::SelectPartCategory(if mine { library::ALL } else { library::CATEGORY }.into()),
             if mine { "Show all parts" } else { "My Parts • Only imports and saved shapes" },
         );
-        l.circle(
-            88.,
-            y + 11.,
-            "keep",
-            file(FileAction::SavePart(current.map(|a| a.id))),
-            if current.is_some() {
-                "Keep the selected part with its edits • Ctrl P"
-            } else {
-                "Save the sculpted body as a reusable part • Ctrl P"
-            },
-        );
+        let save_tip = if current.is_some() {
+            "Keep the selected part with its edits • Ctrl P"
+        } else {
+            "Save the sculpted body as a reusable part • Ctrl P"
+        };
+        l.circle(88., y + 11., "keep", file(FileAction::SavePart(current.map(|a| a.id))), save_tip);
     }
-    let tip = format!("{name} • Hover or click to choose a category");
-    // One hit target: the chevron is drawn inside the pill by the renderer.
-    l.add(166., y + 4., 126., 72., Shape::Category, Art::Glyph(icon), tool(Cmd::Categories), tip, true);
+    l.add(
+        [166., y + 4., 126., 72.],
+        Shape::Category,
+        Art::Glyph(icon),
+        tool(Cmd::Categories),
+        format!("{name} • Hover or click to choose a category"),
+        true,
+    );
 
     let mut tiles = Vec::new();
     let last;
@@ -114,7 +112,7 @@ pub(super) fn tray(
                     tiles.push((d.id.as_str(), Art::Part(d.id.clone()), format!("{} • {hint}", d.display_name)));
                 }
                 library::Stock::Example(id, item) => {
-                    tiles.push((id.as_str(), Art::Part(id.clone()), format!("{} • Drag or click to place", item.name)));
+                    tiles.push((id.as_str(), Art::Part(id.clone()), format!("{} • Drag or click to place", item.name)))
                 }
             }
         }
@@ -136,8 +134,7 @@ pub(super) fn tray(
     let pitch = 252. / cols as f32;
     let rows = if last > 0 { PAGE_SIZE / cols } else { tiles.len().div_ceil(cols).max(1) };
     let row_pitch = pitch.min(416. / rows as f32);
-    let height = if tiles.is_empty() { 174. } else { row_pitch * rows as f32 + 16. };
-    l.panel(16., y + 88., 276., height);
+    l.panel([16., y + 88., 276., if tiles.is_empty() { 174. } else { row_pitch * rows as f32 + 16. }]);
     if last > 0 {
         for (i, (glyph, dest, tip)) in [
             ("back", page.checked_sub(1).unwrap_or(last), "Previous parts"),
@@ -146,17 +143,13 @@ pub(super) fn tray(
         .into_iter()
         .enumerate()
         {
-            let hint = format!("{tip} • Page {} of {} • Scroll over the tray", page + 1, last + 1);
-            l.circle(91. + i as f32 * 68., y + 452., glyph, tool(Cmd::Browse(dest)), &hint);
+            let tip = format!("{tip} • Page {} of {} • Scroll over the tray", page + 1, last + 1);
+            l.circle(91. + i as f32 * 68., y + 452., glyph, tool(Cmd::Browse(dest)), &tip);
         }
     }
     if last == 0 && game.is_none() && tiles.is_empty() {
-        l.add(
-            82.,
-            y + 101.,
-            144.,
-            144.,
-            Shape::Tile,
+        l.tile(
+            [82., y + 101., 144., 144.],
             Art::Glyph("import"),
             file(FileAction::Blend),
             "Import a Blender part or a creature • Ctrl I",
@@ -164,32 +157,26 @@ pub(super) fn tray(
         );
     }
     for (i, (id, art, tip)) in tiles.into_iter().take(PAGE_SIZE).enumerate() {
-        l.add(
-            32. + pitch * (i % cols) as f32,
-            y + 100. + row_pitch * (i / cols) as f32,
-            pitch - 8.,
-            row_pitch - 8.,
-            Shape::Tile,
+        let lit = state.placing_part_id.as_deref() == Some(id) || current.is_some_and(|a| a.part_id == id);
+        l.tile(
+            [32. + pitch * (i % cols) as f32, y + 100. + row_pitch * (i / cols) as f32, pitch - 8., row_pitch - 8.],
             art,
             Act::SelectPart(id.to_owned()),
             tip,
-            state.placing_part_id.as_deref() == Some(id) || current.is_some_and(|a| a.part_id == id),
+            lit,
         );
     }
-
     if t.category_open {
         let columns = if options.len() > 12 { 4 } else { options.len().clamp(1, 3) };
         let width = if columns == 4 { 64. } else { 74. };
-        let height = (options.len().div_ceil(columns) as f32) * width + 18.;
-        l.panel(302., y, width * columns as f32 + 18., height);
-        l.items.last_mut().unwrap().shape = Shape::Bubble;
+        l.push(
+            [302., y, width * columns as f32 + 18., options.len().div_ceil(columns) as f32 * width + 18.],
+            Shape::Bubble,
+            None,
+        );
         for (i, o) in options.into_iter().enumerate() {
-            l.add(
-                314. + width * (i % columns) as f32,
-                y + 12. + width * (i / columns) as f32,
-                width - 6.,
-                width - 6.,
-                Shape::Tile,
+            l.tile(
+                [314. + width * (i % columns) as f32, y + 12. + width * (i / columns) as f32, width - 6., width - 6.],
                 Art::Glyph(o.glyph),
                 o.action,
                 o.tip,
@@ -198,4 +185,3 @@ pub(super) fn tray(
         }
     }
 }
-

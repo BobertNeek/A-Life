@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use alife_game_app::{
     default_environment_manifest_path, default_production_asset_manifest_path, run_production_voxel_frontend_dry_run,
-    validate_production_assets, ProductionFrontendProfileId, ProductionVoxelLaunchConfig, PRODUCTION_VOXEL_COMMAND,
+    validate_production_assets, FrontendProfileId, VoxelLaunchConfig, PRODUCTION_VOXEL_COMMAND,
 };
 
 const VALIDATE_PRODUCTION_ASSETS_COMMAND: &str = "validate-production-assets";
@@ -45,7 +45,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let play = rest.first().is_some_and(|arg| arg == "--play");
     let launch = parse_launch(if play { &rest[1..] } else { rest })?;
     let summary = if play {
-        #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+        #[cfg(feature = "bevy-app")]
         {
             let Some(summary) =
                 alife_game_app::bevy_shell::run_production_voxel_player_window(&launch).map_err(|e| e.to_string())?
@@ -54,7 +54,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             };
             summary
         }
-        #[cfg(not(all(feature = "bevy-app", feature = "gpu-runtime")))]
+        #[cfg(not(feature = "bevy-app"))]
         return Err("Interactive Play requires the GPU frontend".into());
     } else if launch.dry_run {
         run_production_voxel_frontend_dry_run(&launch).map_err(|error| error.to_string())?
@@ -109,10 +109,10 @@ fn packaged_asset_receipt() -> Result<String, String> {
     Ok(format!("Packaged runtime shaders={} editable_skin={}", bundle.discovered_shader_assets, skin.name))
 }
 
-fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> {
+fn parse_launch(args: &[String]) -> Result<VoxelLaunchConfig, String> {
     let mut manifest = default_environment_manifest_path();
     let mut scenario = None::<String>;
-    let mut profile = ProductionFrontendProfileId::default();
+    let mut profile = FrontendProfileId::default();
     let mut explicit_profile = false;
     let mut population = None;
     let mut resolution = None;
@@ -141,8 +141,8 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
                 index += 2;
             }
             "--profile" => {
-                profile = ProductionFrontendProfileId::parse(value(args, index, "--profile")?)
-                    .map_err(|error| error.to_string())?;
+                profile =
+                    FrontendProfileId::parse(value(args, index, "--profile")?).map_err(|error| error.to_string())?;
                 explicit_profile = true;
                 index += 2;
             }
@@ -241,8 +241,8 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
             unknown => return Err(format!("unknown production option: {unknown}")),
         }
     }
-    let mut launch = ProductionVoxelLaunchConfig::from_manifest(&manifest, scenario.as_deref(), profile)
-        .map_err(|error| error.to_string())?;
+    let mut launch =
+        VoxelLaunchConfig::from_manifest(&manifest, scenario.as_deref(), profile).map_err(|error| error.to_string())?;
     launch.use_saved_profile_preference = !explicit_profile;
     if founder.is_some() && !new_game {
         return Err("--founder requires --new-game".to_string());
@@ -293,12 +293,12 @@ fn parse_resolution(value: &str) -> Result<(u32, u32), String> {
 }
 
 #[cfg(feature = "bevy-app")]
-fn run_graphical(launch: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
+fn run_graphical(launch: &VoxelLaunchConfig) -> Result<alife_game_app::VoxelLaunchSummary, String> {
     alife_game_app::bevy_shell::run_production_voxel_frontend_window(launch).map_err(|error| error.to_string())
 }
 
 #[cfg(not(feature = "bevy-app"))]
-fn run_graphical(_: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::ProductionVoxelLaunchSummary, String> {
+fn run_graphical(_: &VoxelLaunchConfig) -> Result<alife_game_app::VoxelLaunchSummary, String> {
     Err("production window requires the bevy-app feature".to_string())
 }
 
@@ -307,4 +307,3 @@ fn help() -> String {
         "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--resume-seed N | --new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|n2048:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
     )
 }
-

@@ -1,6 +1,8 @@
 //! Deterministic orchestration for immutable GPU phenotype construction.
 
-use crate::{ActivationFunction, AlphaStoragePolicy, BrainGenome, ScaffoldContractError};
+use crate::{
+    ActivationFunction, AlphaStoragePolicy, BrainGenome, ContractError, ContractError::PhenotypeCompile, ContractResult,
+};
 
 use super::{
     BrainCapacityClass, BrainPhenotype, CompiledBudgets, GlobalPhenotypeBudgetReceipt, NeuronDynamics,
@@ -10,7 +12,7 @@ use super::{
 pub(super) fn compile(
     inputs: &PhenotypeCompilerInputs,
     capacity: &BrainCapacityClass,
-) -> Result<BrainPhenotype, ScaffoldContractError> {
+) -> ContractResult<BrainPhenotype> {
     compile_inner(inputs, capacity, None, None)
 }
 
@@ -18,7 +20,7 @@ pub(super) fn compile_with_foundation_asset(
     inputs: &PhenotypeCompilerInputs,
     capacity: &BrainCapacityClass,
     foundation: &crate::FoundationWeightAsset,
-) -> Result<BrainPhenotype, ScaffoldContractError> {
+) -> ContractResult<BrainPhenotype> {
     compile_inner(inputs, capacity, Some(foundation), None)
 }
 
@@ -27,10 +29,8 @@ pub(super) fn compile_with_foundation_asset_and_overlay_seed(
     capacity: &BrainCapacityClass,
     foundation: &crate::FoundationWeightAsset,
     overlay_seed: u64,
-) -> Result<BrainPhenotype, ScaffoldContractError> {
-    if overlay_seed == 0 {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+) -> ContractResult<BrainPhenotype> {
+    bail_if!(overlay_seed == 0, PhenotypeCompile);
     compile_inner(inputs, capacity, Some(foundation), Some(overlay_seed))
 }
 
@@ -39,7 +39,7 @@ fn compile_inner(
     capacity: &BrainCapacityClass,
     foundation: Option<&crate::FoundationWeightAsset>,
     overlay_seed: Option<u64>,
-) -> Result<BrainPhenotype, ScaffoldContractError> {
+) -> ContractResult<BrainPhenotype> {
     inputs.validate_against(capacity)?;
     let genome = inputs.genome();
     let development = inputs.development();
@@ -125,13 +125,11 @@ fn compile_inner(
     };
     let legacy = inputs.legacy_foundation_compatibility_abi();
     let migrated = inputs.migrated_n2048_foundation_v1();
-    if foundation.is_none() && (legacy.is_some() || migrated.is_some()) {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+    bail_if!(foundation.is_none() && (legacy.is_some() || migrated.is_some()), PhenotypeCompile);
     // Legacy coordinates are only valid with their original foundation.
     if let (Some(asset), Some(descriptor)) = (foundation, legacy) {
         if descriptor.source_weight_asset() != asset.asset_ref() || asset.weights().len() != synapses.len() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
+            return Err(PhenotypeCompile);
         }
         compose_weights(inputs, asset, overlay_seed, &projections, &mut synapses)?;
     }
@@ -177,7 +175,7 @@ pub(super) fn compose_weights(
     overlay_seed: Option<u64>,
     projections: &[super::CompiledProjection],
     synapses: &mut [super::CompiledSynapse],
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     let legacy = inputs.legacy_foundation_compatibility_abi().is_some();
     let exact = !legacy && inputs.n2048_candidate_asset().is_some();
     let builtin = legacy || inputs.migrated_n2048_foundation_v1().is_some();
@@ -197,9 +195,7 @@ pub(super) fn compose_weights(
         if builtin && !exact {
             composed = builtin_birth_distance_weight(synapse, composed);
         }
-        if exact && composed.to_bits() != weight.to_bits() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(exact && composed.to_bits() != weight.to_bits(), PhenotypeCompile);
         synapse.set_genetic_weight(composed);
     }
     Ok(())
@@ -212,7 +208,7 @@ pub(super) fn append_cognitive_channel(
     synapses: &mut Vec<super::CompiledSynapse>,
     cadence: crate::UpdateCadence,
     priority: crate::BiologicalPriority,
-) -> Result<super::RouteBudgetReceipt, ScaffoldContractError> {
+) -> ContractResult<super::RouteBudgetReceipt> {
     let route_index = u16::try_from(projections.len()).map_err(|_| compile_error())?;
     let start = u32::try_from(synapses.len()).map_err(|_| compile_error())?;
     let episodic = layout
@@ -259,47 +255,29 @@ pub(super) fn append_cognitive_channel(
         count,
         0,
     ));
-    Ok(super::RouteBudgetReceipt {
-        route_index,
-        active_tiles: 0,
-        recurrent_synapses: 0,
-        action_decoder_synapses: 0,
-        memory_decoder_synapses: count,
-        immutable_payload_words: count,
-        tile_ceiling: 0,
-        synapse_ceiling: count,
-        payload_word_ceiling: count,
-    })
+    Ok(super::RouteBudgetReceipt::exact(route_index, 0, 0, 0, count))
 }
 
-fn validate_supported_inputs(genome: &BrainGenome, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
-    if genome.brain_class_id != capacity.id()
-        || genome.alpha_mask.storage_policy != AlphaStoragePolicy::HierarchicalSparse
-        || genome.alpha_mask.dense_reference_opt_in
-    {
-        return Err(compile_error());
-    }
+fn validate_supported_inputs(genome: &BrainGenome, capacity: &BrainCapacityClass) -> ContractResult<()> {
+    bail_if!(
+        genome.brain_class_id != capacity.id()
+            || genome.alpha_mask.storage_policy != AlphaStoragePolicy::HierarchicalSparse
+            || genome.alpha_mask.dense_reference_opt_in,
+        compile_error()
+    );
     Ok(())
 }
 
-const fn compile_error() -> ScaffoldContractError {
-    ScaffoldContractError::PhenotypeCompile
+const fn compile_error() -> ContractError {
+    PhenotypeCompile
 }
 
 fn genome_weight_delta(seed: u64, global_index: u32) -> f32 {
-    let bits = splitmix64(seed ^ (u64::from(global_index) << 21) ^ 0x9D39_2EA1_A903_347B);
+    let bits = crate::canonical_digest::splitmix64(seed ^ (u64::from(global_index) << 21) ^ 0x9D39_2EA1_A903_347B);
     if bits & 0x0F != 0 {
         return 0.0;
     }
-    let centered = ((bits >> 40) as f32 / ((1_u32 << 24) - 1) as f32) - 0.5;
-    centered * 0.01
-}
-
-fn splitmix64(mut value: u64) -> u64 {
-    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^ (value >> 31)
+    (((bits >> 40) as f32 / ((1_u32 << 24) - 1) as f32) - 0.5) * 0.01
 }
 
 fn builtin_birth_distance_weight(synapse: &super::CompiledSynapse, weight: f32) -> f32 {

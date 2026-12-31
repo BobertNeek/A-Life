@@ -16,17 +16,17 @@ impl HeadlessWorld {
         seed: u64,
         speed_per_tick: f32,
         sight_radius: f32,
-    ) -> Result<(), ScaffoldContractError> {
-        let o = self.entity(object_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if o.kind != WorldObjectKind::Food
-            || o.organism_id.is_some()
-            || o.teacher_channel.is_some()
-            || o.consumed
-            || self.ecology.autonomous_critters.iter().any(|c| c.object_id == object_id)
-            || self.ecology.autonomous_critters.len() >= self.ecology.config.max_resource_records
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> alife_core::ContractResult<()> {
+        let o = self.entity(object_id).ok_or(ContractError::InvalidId)?;
+        bail_if!(
+            o.kind != WorldObjectKind::Food
+                || o.organism_id.is_some()
+                || o.teacher_channel.is_some()
+                || o.consumed
+                || self.ecology.autonomous_critters.iter().any(|c| c.object_id == object_id)
+                || self.ecology.autonomous_critters.len() >= self.ecology.config.max_resource_records,
+            ContractError::InvalidId
+        );
         let mut c = AutonomousCritterState {
             object_id,
             rng_state: seed,
@@ -140,7 +140,7 @@ impl HeadlessWorld {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, egg)| egg)
     }
-    pub(super) fn advance_autonomous_critters(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn advance_autonomous_critters(&mut self) -> alife_core::ContractResult<()> {
         // Decisions see one shared pre-movement snapshot; stable vector order is persisted.
         let mut states = self.ecology.autonomous_critters.clone();
         let mut moves = Vec::new();

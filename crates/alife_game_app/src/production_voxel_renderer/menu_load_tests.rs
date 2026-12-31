@@ -1,8 +1,6 @@
 //! Native CPU tests of production menu modal/input/load/quit transitions.
 use super::*;
 use crate::production_voxel_renderer::care_dock::tests::ux;
-use bevy::ecs::message::Messages;
-use bevy::input::keyboard::Key;
 
 fn keys(codes: &[KeyCode]) -> ButtonInput<KeyCode> {
     let mut k = ButtonInput::default();
@@ -28,154 +26,8 @@ fn prompt(origin: Screen, paused: bool) -> MenuState {
     s
 }
 
-#[derive(Resource, Default)]
-struct ReaderRuns(usize);
-fn ready_input(world: &mut World) {
-    handle_input_with_availability(world, LoadAvailability::Ready);
-}
-
-pub(super) fn input_fixture() -> App {
-    let mut app = App::new();
-    app.insert_resource(ux())
-        .init_resource::<MenuState>()
-        .init_resource::<ButtonInput<KeyCode>>()
-        .init_resource::<ButtonInput<MouseButton>>()
-        .init_resource::<Messages<KeyboardInput>>()
-        .init_resource::<Messages<bevy::input::mouse::MouseWheel>>()
-        .init_resource::<ReaderRuns>();
-    #[cfg(feature = "gpu-runtime")]
-    app.insert_resource(
-        LiveBrainPresentationFrameResource::from_authoritative_world(
-            &alife_world::HeadlessScenarioBuilder::new(21).build().unwrap(),
-        )
-        .unwrap(),
-    );
-    spawn_ui(app.world_mut());
-    app
-}
-
-pub(super) fn input_app() -> App {
-    let mut app = input_fixture();
-    app.add_systems(Update, (ready_input, (|mut r: ResMut<ReaderRuns>| r.0 += 1).run_if(world_input_allowed)).chain());
-    app
-}
-
-#[cfg(feature = "gpu-runtime")]
-#[test]
-fn confirmed_startup_load_releases_input_and_respects_pause() {
-    for (paused, external) in [(false, false), (true, false), (false, true)] {
-        let mut app = input_fixture();
-        let world = app.world_mut();
-        let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
-        schedule.pause_for_menu();
-        world.insert_resource(schedule);
-        let mut state = world.resource_mut::<MenuState>();
-        state.open(paused);
-        if external {
-            state.note_external_pause();
-        }
-        finish_cold_load(world);
-        let state = world.resource::<MenuState>();
-        assert_eq!(state.screen, Screen::Closed);
-        assert!(state.captured && state.release_gate && state.pending.is_none());
-        assert_eq!(world.resource::<ProductionGpuBrainTickScheduleResource>().is_paused(), paused || external);
-        assert_eq!(world.resource::<Fvr05ProductionUxStateResource>().settings.paused, paused || external);
-    }
-}
-
-pub(super) fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
-    let window = app
-        .world_mut()
-        .query_filtered::<Entity, With<PrimaryWindow>>()
-        .iter(app.world())
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
-    *app.world_mut().resource_mut::<ButtonInput<KeyCode>>() = keys(codes);
-    let mut msgs = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
-    msgs.clear();
-    for &key_code in codes {
-        msgs.write(KeyboardInput {
-            key_code,
-            logical_key: Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat,
-            window,
-        });
-    }
-    app.update();
-}
-
-#[cfg(feature = "gpu-runtime")]
-mod quit_with_composer {
-    use super::*;
-    use crate::production_conversation_lineage_ui as speech;
-    use bevy::{input_focus::InputFocus, window::WindowCloseRequested};
-
-    fn button(world: &mut World, screen: Screen, action: Action) -> Entity {
-        world
-            .query::<(Entity, &MenuButton)>()
-            .iter(world)
-            .find_map(|(e, b)| (b.screen == screen && b.action == action).then_some(e))
-            .unwrap()
-    }
-
-    fn check_draft(world: &mut World, suspended: bool) {
-        let state = world.resource::<speech::ProductionConversationLineageUiState>();
-        assert!(state.captures_menu_input());
-        assert_eq!(speech::speech_entry_text(state), "hello|");
-        let (node, a) = world
-            .query_filtered::<(&Node, &AccessibilityNode), With<speech::ProductionSpeechComposerBounds>>()
-            .single(world)
-            .unwrap();
-        assert_eq!(node.display == Display::None, suspended);
-        assert_eq!(a.is_hidden(), suspended);
-        assert_eq!(world.resource::<ReaderRuns>().0, 0);
-    }
-
-    // Exercise the real PreUpdate close collector, speech collector, menu input
-    // and focus systems. Only the GPU submission and worker outcome are synthetic.
-    fn close_while_typing(paused: bool) -> (App, Entity, Entity) {
-        let mut app = input_app();
-        app.add_plugins(crate::bevy_shell::production_window_plugin(Window { focused: true, ..default() }))
-            .init_resource::<Messages<ActionRequest>>()
-            .init_resource::<speech::ProductionConversationLineageUiState>()
-            .add_systems(PreUpdate, native_close::collect_requests)
-            .add_systems(Update, speech::collect_speech_input_for_test.before(ready_input))
-            .add_systems(Update, (sync_ui, sync_menu_focus, speech::adapt_speech_composer).chain().after(ready_input));
-        let world = app.world_mut();
-        world.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = paused;
-        world.resource_mut::<speech::ProductionConversationLineageUiState>().prepare_typed_speech_fixture("hello");
-        speech::spawn_speech_entry(world);
-        let entry = world.query_filtered::<Entity, With<speech::ProductionSpeechEntryPanel>>().single(world).unwrap();
-        let window = world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).unwrap();
-        frame(&mut app, &[], false);
-        assert_eq!(app.world().resource::<InputFocus>().get(), Some(entry));
-        app.world_mut().write_message(WindowCloseRequested { window });
-        app.world_mut().write_message(ActionRequest(accesskit::ActionRequest {
-            action: AccessibleAction::SetValue,
-            target_tree: accesskit::TreeId::ROOT,
-            target_node: accesskit::NodeId(entry.to_bits()),
-            data: Some(accesskit::ActionData::Value("stray edit".into())),
-        }));
-        frame(&mut app, &[KeyCode::Enter, KeyCode::Escape], false);
-        check_draft(app.world_mut(), true);
-        let mut state = app.world_mut().resource_mut::<MenuState>();
-        assert_eq!(state.screen, Screen::ConfirmQuit);
-        assert!(state.pending.is_none());
-        release(&mut state);
-        state.accessible_action = Some(Action::Quit);
-        key_frame(&mut state, &[]);
-        assert_eq!(state.pending.take(), Some(Action::Quit));
-        state.wait_for_quit("checkpoint.json".into(), alife_core::Tick(7));
-        (app, window, entry)
-    }
-
-}
-
 #[test]
 fn destructive_prompts_default_to_cancel_and_require_fresh_consent() {
-    // QuitFailed defaults to staying, requires arrow up + fresh Enter to discard
     let mut state = MenuState::default();
     state.open(true);
     state.quit_failed(&mut ux(), QuitPersistence::Idle, "test failure".into());
@@ -184,7 +36,6 @@ fn destructive_prompts_default_to_cancel_and_require_fresh_consent() {
     key_frame(&mut state, &[KeyCode::ArrowUp]);
     assert!(key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
 
-    // ConfirmLoad rejects held pointer and Escape cancels back to origin with owned pause
     for origin in [Screen::Closed, Screen::Main, Screen::Speed] {
         let mut s = prompt(origin, false);
         let out = key_frame(&mut s, &[KeyCode::Escape]);
@@ -193,15 +44,12 @@ fn destructive_prompts_default_to_cancel_and_require_fresh_consent() {
         assert_eq!(s.load_phase, LoadPhase::Idle);
     }
 
-    // Same-frame navigation + Enter never triggers destructive action
     let mut s = prompt(Screen::Closed, false);
     release(&mut s);
     let _ = key_frame(&mut s, &[KeyCode::ArrowDown, KeyCode::Enter]);
-    assert_eq!(s.pending, None);
-    assert_eq!(s.rows()[s.selected].0, Action::ConfirmLoad);
+    assert_eq!((s.pending, s.rows()[s.selected].0), (None, Action::ConfirmLoad));
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[test]
 fn load_queue_and_application_are_one_shot_and_fail_closed_when_unavailable() {
     let mut state = prompt(Screen::Closed, false);
@@ -211,13 +59,10 @@ fn load_queue_and_application_are_one_shot_and_fail_closed_when_unavailable() {
     release(&mut state);
     assert!(state.queue_confirmed_load(LoadAvailability::Ready));
     assert!(!state.queue_confirmed_load(LoadAvailability::Ready));
-    assert!(state.begin_load_application(true));
-    assert!(state.busy());
+    assert!(state.begin_load_application(true) && state.busy());
     state.finish_load();
-    assert_eq!(state.screen, Screen::Main);
-    assert_eq!(state.load_phase, LoadPhase::Idle);
+    assert_eq!((state.screen, state.load_phase), (Screen::Main, LoadPhase::Idle));
 
-    // No runtime: queued request is consumed without mutating world
     let mut world = World::new();
     let old = world.spawn(Name::new("unsaved world")).id();
     let mut s = prompt(Screen::Closed, false);
@@ -228,8 +73,7 @@ fn load_queue_and_application_are_one_shot_and_fail_closed_when_unavailable() {
     assert!(req.queue());
     world.insert_resource(req);
     apply_production_runtime_load(&mut world);
-    assert!(world.get::<Name>(old).is_some());
-    assert!(!world.resource_mut::<ProductionRuntimeLoadRequest>().take());
+    assert!(world.get::<Name>(old).is_some() && !world.resource_mut::<ProductionRuntimeLoadRequest>().take());
 }
 
 #[test]

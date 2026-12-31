@@ -99,4 +99,3 @@ impl<F> TextEntry<F> {
         self.replace = false;
     }
 }
-

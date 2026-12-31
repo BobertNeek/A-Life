@@ -2,7 +2,6 @@
 use super::*;
 use crate::player_settings::ControllerSettings;
 use bevy::picking::{hover::HoverMap, pointer::PointerId};
-#[cfg(feature = "gpu-runtime")]
 use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use bevy::ui::UiGlobalTransform;
 
@@ -14,10 +13,6 @@ pub(in crate::production_voxel_renderer) enum Filter {
     Places,
 }
 
-#[cfg_attr(
-    not(any(feature = "gpu-runtime", test)),
-    expect(dead_code, reason = "Only the live world populates map pins.")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::production_voxel_renderer) enum Pin {
     Creature(WorldEntityId),
@@ -36,7 +31,6 @@ pub(super) struct Atlas {
     pins: Vec<Marker>,
     area: Option<MapArea>,
     portrait: Handle<Image>,
-    #[cfg(feature = "gpu-runtime")]
     chart_task: Option<Task<Image>>,
     island_chart: Option<Handle<Image>>,
     pub(super) cursor_uv: Option<Vec2>,
@@ -51,7 +45,6 @@ impl Default for Atlas {
             pins: Vec::new(),
             area: None,
             portrait: Handle::default(),
-            #[cfg(feature = "gpu-runtime")]
             chart_task: None,
             island_chart: None,
             cursor_uv: None,
@@ -61,27 +54,16 @@ impl Default for Atlas {
 }
 impl Atlas {
     pub(super) fn focus_row(&mut self) {
-        self.cursor_uv = None;
-        self.wait_for_stick_release = true;
+        (self.cursor_uv, self.wait_for_stick_release) = (None, true);
     }
 }
 
-#[derive(Component)]
-struct Chart;
-#[derive(Component)]
-struct ChartSurface;
-#[derive(Component)]
-struct Crosshair;
+macro_rules! markers { ($($n:ident),+ $(,)?) => { $(#[derive(Component)] struct $n;)+ }; }
+markers!(Chart, ChartSurface, Crosshair, PinReadout, CaptionSlot, RiverLabel);
 #[derive(Component)]
 struct MarkerNode {
     urgent: bool,
 }
-#[derive(Component)]
-struct PinReadout;
-#[derive(Component)]
-struct CaptionSlot;
-#[derive(Component)]
-struct RiverLabel;
 #[derive(Component)]
 struct FilterLamp(Filter);
 
@@ -101,10 +83,6 @@ impl Glide {
     pub(in crate::production_voxel_renderer) fn cancel(&mut self) {
         self.0 = None;
     }
-    #[cfg(test)]
-    pub(in crate::production_voxel_renderer) fn test_trip(destination: Vec3) -> Self {
-        Self(Some(Travel { destination, from_to: None, elapsed: 0.0 }))
-    }
 }
 struct Travel {
     destination: Vec3,
@@ -115,32 +93,30 @@ struct Travel {
 const BAR_HEIGHT: f32 = 36.0;
 const BAR_ROW_GAP: f32 = 4.0;
 const LABEL_SIZE: f32 = 13.0;
-// A 27 px portrait centered on the chart edge must clear the controls and caption.
 pub(super) const GAP: f32 = 14.0;
+
+fn circle_node(size: f32) -> Node {
+    Node { width: px(size), height: px(size), border_radius: BorderRadius::all(percent(50)), ..default() }
+}
 
 /// Fit the square independently of the space needed by the controls. Return the panel width.
 pub(super) fn fit(world: &mut World, safe: Vec2, text_scale: f32) -> f32 {
-    let frame = 2.0 * (14.0 + 2.0); // panel_node padding and border
+    let frame = 2.0 * (14.0 + 2.0);
     let available = (safe - Vec2::splat(frame + 12.0)).max(Vec2::ONE);
     let bar_width = available.x.min(600.0);
-    // Allow a second row below the combined width of five labels, lamps, borders and gaps.
     let bar_height = if bar_width < 350.0 * text_scale { 2.0 * BAR_HEIGHT + BAR_ROW_GAP } else { BAR_HEIGHT };
-    // Budget both 32-character names at full em width, plus the monospaced
-    // pointer/focus prefixes, separator and two urgency suffixes. Keep it stable on hover.
     let font = LABEL_SIZE * text_scale;
-    let ems = 2.0 * alife_world::MAX_AGENT_NAME_CHARS as f32 + 26.0;
-    let lines = (ems * font / bar_width).ceil().clamp(2.0, 5.0);
+    let lines = ((2.0 * alife_world::MAX_AGENT_NAME_CHARS as f32 + 26.0) * font / bar_width).ceil().clamp(2.0, 5.0);
     let caption = lines * (font * 1.2).ceil() + 4.0;
     let side = (available.y - bar_height - 2.0 * GAP - caption).clamp(1.0, 870.0 - frame).min(available.x);
     for mut node in world.query_filtered::<&mut Node, With<Chart>>().iter_mut(world) {
-        if node.width != Val::Px(side) || node.height != Val::Px(side) {
-            node.width = Val::Px(side);
-            node.height = Val::Px(side);
+        if (node.width, node.height) != (px(side), px(side)) {
+            (node.width, node.height) = (px(side), px(side));
         }
     }
     for mut node in world.query_filtered::<&mut Node, With<CaptionSlot>>().iter_mut(world) {
-        if node.height != Val::Px(caption) {
-            node.height = Val::Px(caption);
+        if node.height != px(caption) {
+            node.height = px(caption);
         }
     }
     let area = MapArea { side: (side - 3.0).max(1.0), width: bar_width.max(side), font };
@@ -156,24 +132,22 @@ pub(super) fn fit(world: &mut World, safe: Vec2, text_scale: f32) -> f32 {
 pub(super) fn mount(panel: &mut ChildSpawner) {
     panel
         .spawn(Node {
-            width: Val::Percent(100.0),
+            width: percent(100),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
             flex_wrap: FlexWrap::Wrap,
-            row_gap: Val::Px(BAR_ROW_GAP),
-            column_gap: Val::Px(5.0),
+            row_gap: px(BAR_ROW_GAP),
+            column_gap: px(5),
             ..default()
         })
         .with_children(|bar| {
             for (index, &(action, label)) in MAP.iter().enumerate() {
-                // Size to the unwrapped label and lamp before distributing spare width.
-                let layout = Node { width: Val::Auto, flex_grow: 1.0, ..paper::button(0.0, BAR_HEIGHT) };
                 bar.spawn((
                     MenuButton { screen: Screen::Map, action, index },
                     UiPointer::None,
                     FocusPolicy::Block,
                     accessible(Role::Button, label),
-                    layout,
+                    Node { width: Val::Auto, flex_grow: 1.0, ..paper::button(0.0, BAR_HEIGHT) },
                     BackgroundColor(paper::WELL),
                     BorderColor::all(paper::STONE),
                 ))
@@ -182,13 +156,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         b.spawn((
                             FilterLamp(f),
                             BackgroundColor(paper::SAGE),
-                            Node {
-                                width: Val::Px(6.0),
-                                height: Val::Px(6.0),
-                                border_radius: BorderRadius::all(Val::Percent(50.0)),
-                                margin: UiRect::right(Val::Px(4.0)),
-                                ..default()
-                            },
+                            Node { margin: UiRect::right(px(4)), ..circle_node(6.0) },
                             paper::decoration(),
                         ));
                     }
@@ -211,18 +179,16 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
             paper::label(Role::Group, "Island terrain"),
         ))
         .with_children(|chart| {
-            // Bevy derives ImageNode labels from direct text children whenever the
-            // texture changes. Keep the named group and its controls independent.
             chart.spawn((
                 ChartSurface,
                 ImageNode::default(),
                 Node {
                     position_type: PositionType::Absolute,
-                    left: Val::Px(0.),
-                    top: Val::Px(0.),
-                    width: Val::Percent(100.),
-                    height: Val::Percent(100.),
-                    border_radius: BorderRadius::all(Val::Px(6.5)),
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    border_radius: BorderRadius::all(px(6.5)),
                     ..default()
                 },
                 paper::decoration(),
@@ -233,10 +199,10 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                     Visibility::Hidden,
                     Node {
                         position_type: PositionType::Absolute,
-                        left: Val::Percent(42.5),
-                        top: Val::Percent(62.5),
-                        padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
-                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        left: percent(42.5),
+                        top: percent(62.5),
+                        padding: UiRect::axes(px(5), px(2)),
+                        border_radius: BorderRadius::all(px(4)),
                         ..default()
                     },
                     BackgroundColor(paper::PAPER),
@@ -252,14 +218,11 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 ZIndex(3),
                 Node {
                     position_type: PositionType::Absolute,
-                    left: Val::Percent(50.0),
-                    top: Val::Percent(50.0),
-                    width: Val::Px(14.0),
-                    height: Val::Px(14.0),
-                    margin: UiRect { left: Val::Px(-7.0), top: Val::Px(-7.0), ..default() },
-                    border: UiRect::all(Val::Px(2.0)),
-                    border_radius: BorderRadius::all(Val::Percent(50.0)),
-                    ..default()
+                    left: percent(50),
+                    top: percent(50),
+                    margin: UiRect { left: px(-7), top: px(-7), ..default() },
+                    border: UiRect::all(px(2)),
+                    ..circle_node(14.0)
                 },
                 BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
                 BorderColor::all(paper::CORAL),
@@ -270,7 +233,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
         .spawn((
             CaptionSlot,
             Node {
-                width: Val::Percent(100.0),
+                width: percent(100),
                 flex_shrink: 0.0,
                 overflow: Overflow::clip(),
                 align_items: AlignItems::Center,
@@ -283,24 +246,24 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
             line.spawn((
                 PinReadout,
                 paper::text("", LABEL_SIZE),
-                Node { width: Val::Percent(100.0), min_width: Val::Px(0.0), ..default() },
+                Node { width: percent(100), min_width: px(0), ..default() },
                 TextLayout::new(Justify::Center, bevy::text::LineBreak::WordOrCharacter),
             ));
         });
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
-fn project(surface: &alife_world::TerrainSurface, pt: Vec2) -> Vec2 {
-    let size = Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing;
-    (pt - Vec2::new(surface.origin_x, surface.origin_z)) / size
+fn surface_bounds(s: &alife_world::TerrainSurface) -> (Vec2, Vec2) {
+    (Vec2::new(s.origin_x, s.origin_z), Vec2::new((s.width - 1) as f32, (s.depth - 1) as f32) * s.spacing)
 }
-#[cfg(any(feature = "gpu-runtime", test))]
-fn unproject(surface: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
-    Vec2::new(surface.origin_x, surface.origin_z)
-        + uv * Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing
+fn project(s: &alife_world::TerrainSurface, pt: Vec2) -> Vec2 {
+    let (o, sz) = surface_bounds(s);
+    (pt - o) / sz
+}
+fn unproject(s: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
+    let (o, sz) = surface_bounds(s);
+    o + uv * sz
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn prepare_island_chart(world: &mut World) {
     let Some(atlas) = world.get_resource::<Atlas>() else { return };
     if atlas.island_chart.is_some() {
@@ -316,32 +279,28 @@ fn prepare_island_chart(world: &mut World) {
     if let Some(img) = world.resource_mut::<Atlas>().chart_task.as_mut().and_then(|t| block_on(poll_once(t))) {
         let handle = world.resource_mut::<Assets<Image>>().add(img);
         let mut atlas = world.resource_mut::<Atlas>();
-        atlas.chart_task = None;
-        atlas.island_chart = Some(handle);
+        (atlas.chart_task, atlas.island_chart) = (None, Some(handle));
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn chart_image(inland: &[f32]) -> Image {
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     use image::{imageops::FilterType, GenericImageView};
     use island::water_surface::SIZE;
     let terrain = alife_world::island_v2_terrain();
-    let pigment = image::load_from_memory(include_bytes!("../../../assets/landscape/island-v2/geology/pigment.png"))
-        .expect("approved island pigment")
-        .resize_exact(SIZE, SIZE, FilterType::Triangle);
-    let relief = image::load_from_memory(include_bytes!("../../../assets/landscape/island-v2/geology/relief.png"))
-        .expect("approved island relief")
-        .resize_exact(SIZE, SIZE, FilterType::Triangle);
-    let surface = terrain.surface();
-    let sea = terrain.water_level().unwrap_or(0.0);
+    let load =
+        |bytes: &[u8], msg| image::load_from_memory(bytes).expect(msg).resize_exact(SIZE, SIZE, FilterType::Triangle);
+    let pigment =
+        load(include_bytes!("../../../assets/landscape/island-v2/geology/pigment.png"), "approved island pigment");
+    let relief =
+        load(include_bytes!("../../../assets/landscape/island-v2/geology/relief.png"), "approved island relief");
+    let (surface, sea) = (terrain.surface(), terrain.water_level().unwrap_or(0.0));
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for row in 0..SIZE {
         for col in 0..SIZE {
             let at = unproject(surface, (Vec2::new(col as f32, row as f32) + Vec2::splat(0.5)) / SIZE as f32);
             let h = surface.bed_height(at.x, at.y).unwrap_or(0.0);
-            let [r, g, b, _] = pigment.get_pixel(col, row).0;
-            let [nx, nz, _, _] = relief.get_pixel(col, row).0;
+            let ([r, g, b, _], [nx, nz, _, _]) = (pigment.get_pixel(col, row).0, relief.get_pixel(col, row).0);
             let shade = ((nx as f32 - nz as f32) * 0.011).clamp(-0.30, 0.30);
             let wh = inland[(row * SIZE + col) as usize];
             let color = if wh > h && wh > sea {
@@ -367,38 +326,42 @@ fn chart_image(inland: &[f32]) -> Image {
     )
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
 fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker> {
     use alife_world::island_dressing::IslandCareKind;
     let Some(terrain) = world.terrain() else { return Vec::new() };
-    let surface = terrain.surface();
-    let tick = world.tick().raw();
+    let (surface, tick) = (terrain.surface(), world.tick().raw());
     let mut out = Vec::new();
+    let mut push = |pin, label: String, accessible: String, pos: Vec2, urgent, ripe| {
+        let uv = project(surface, pos);
+        if uv.cmpge(Vec2::ZERO).all() && uv.cmple(Vec2::ONE).all() {
+            out.push(Marker { pin, label, accessible, uv, urgent, ripe });
+        }
+    };
     if filters[Filter::Places as usize] {
         for z in &world.ecology().zones {
             if let Some(c) = &z.microclimate {
-                out.push(Marker {
-                    pin: Pin::Place(z.id),
-                    label: c.map_label.clone(),
-                    accessible: z.label.clone(),
-                    uv: project(surface, Vec2::new(z.center.x, z.center.z)),
-                    urgent: false,
-                    ripe: false,
-                });
+                push(
+                    Pin::Place(z.id),
+                    c.map_label.clone(),
+                    z.label.clone(),
+                    Vec2::new(z.center.x, z.center.z),
+                    false,
+                    false,
+                );
             }
         }
     }
     if filters[Filter::Gardens as usize] {
         for bed in &world.ecology().orchard_beds {
             let ripe = bed.stage(world.tick()) == alife_world::orchard::OrchardStage::Ripe;
-            out.push(Marker {
-                pin: Pin::Garden(bed.tile),
-                label: String::new(),
-                accessible: if ripe { "Ripe garden bed" } else { "Garden bed" }.into(),
-                uv: project(surface, Vec2::new(bed.tile.x as f32 + 0.5, bed.tile.z as f32 + 0.5)),
-                urgent: false,
+            push(
+                Pin::Garden(bed.tile),
+                String::new(),
+                if ripe { "Ripe garden bed" } else { "Garden bed" }.into(),
+                Vec2::new(bed.tile.x as f32 + 0.5, bed.tile.z as f32 + 0.5),
+                false,
                 ripe,
-            });
+            );
         }
     }
     if filters[Filter::Shelters as usize] {
@@ -413,14 +376,14 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
                     IslandCareKind::Memorial => (Pin::Memorial(id), "Memorial blossom stone"),
                     _ => continue,
                 };
-                out.push(Marker {
+                push(
                     pin,
-                    label: String::new(),
-                    accessible: acc.into(),
-                    uv: project(surface, Vec2::new(obj.position.x, obj.position.z)),
-                    urgent: false,
-                    ripe: matches!(care.kind, IslandCareKind::Lantern | IslandCareKind::Incubator),
-                });
+                    String::new(),
+                    acc.into(),
+                    Vec2::new(obj.position.x, obj.position.z),
+                    false,
+                    matches!(care.kind, IslandCareKind::Lantern | IslandCareKind::Incubator),
+                );
             }
         }
     }
@@ -430,14 +393,14 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
                 let id = WorldEntityId(raw_id);
                 let Some(obj) = world.entity(id).filter(|o| !o.consumed) else { continue };
                 let hatching = egg.hatch_at.raw().saturating_sub(tick) < 180;
-                out.push(Marker {
-                    pin: Pin::Egg(id),
-                    label: String::new(),
-                    accessible: if hatching { "Clay ball, awakening" } else { "Clay ball" }.into(),
-                    uv: project(surface, Vec2::new(obj.position.x, obj.position.z)),
-                    urgent: hatching,
-                    ripe: true,
-                });
+                push(
+                    Pin::Egg(id),
+                    String::new(),
+                    if hatching { "Clay ball, awakening" } else { "Clay ball" }.into(),
+                    Vec2::new(obj.position.x, obj.position.z),
+                    hatching,
+                    true,
+                );
             }
         }
         for row in world.presentation_snapshot().organisms {
@@ -446,29 +409,25 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
             }
             let urgent = status_hud::urgent_need(&row).is_some();
             let accessible = if urgent { format!("{}, urgent", row.object.label) } else { row.object.label };
-            out.push(Marker {
-                pin: Pin::Creature(row.world_entity_id),
+            push(
+                Pin::Creature(row.world_entity_id),
+                String::new(),
                 accessible,
-                label: String::new(),
-                uv: project(surface, Vec2::new(row.object.position.x, row.object.position.z)),
+                Vec2::new(row.object.position.x, row.object.position.z),
                 urgent,
-                ripe: false,
-            });
+                false,
+            );
         }
     }
-    out.retain(|m| m.uv.cmpge(Vec2::ZERO).all() && m.uv.cmple(Vec2::ONE).all());
     out
 }
 
-// Logical pixels, relative to the centre of the chart. Its side can be much
-// smaller than the panel, leaving room for names on either side of the map.
 #[derive(Clone, Copy, PartialEq)]
 struct MapArea {
     side: f32,
     width: f32,
     font: f32,
 }
-
 fn pin_size(pin: Pin) -> f32 {
     match pin {
         Pin::Creature(_) => 27.0,
@@ -489,68 +448,58 @@ impl MapArea {
         let mut boxes: Vec<_> = pins
             .iter()
             .map(|m| {
-                let size = if matches!(m.pin, Pin::Place(_)) { 6.0 } else { pin_size(m.pin) };
-                Rect::from_center_size(self.project(m.uv), Vec2::splat(size))
+                Rect::from_center_size(
+                    self.project(m.uv),
+                    Vec2::splat(if matches!(m.pin, Pin::Place(_)) { 6.0 } else { pin_size(m.pin) }),
+                )
             })
             .collect();
         let clear = |rect: Rect, taken: &[Rect]| {
             let padded = Rect::from_center_size(rect.center(), rect.size() + Vec2::splat(6.0));
             area.contains(rect.min) && area.contains(rect.max) && taken.iter().all(|r| padded.intersect(*r).is_empty())
         };
-
-        // Reserve an actual clickable target for every place before expanding
-        // any labels. A resident can be exactly on the nursery's coordinates.
         for (i, m) in places() {
             let anchor = std::mem::replace(&mut boxes[i], Rect::EMPTY);
             let at = anchor.center();
             let target = move |p| Rect::from_center_size(p, Vec2::splat(pin_size(m.pin)));
             let mut rect = target(at);
             if !clear(rect, &boxes) {
-                // Only displaced targets need a search. Stable row order breaks ties.
                 let cells = (area.size() / 8.0).as_ivec2();
-                let distance = |r: &Rect| r.center().distance_squared(at);
                 rect = (0..cells.y)
                     .flat_map(|y| {
                         (0..cells.x)
                             .map(move |x| target(area.min + Vec2::new(x as f32, y as f32) * 8.0 + Vec2::splat(8.0)))
                     })
                     .filter(|r| clear(*r, &boxes))
-                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                    .min_by(|a, b| a.center().distance_squared(at).total_cmp(&b.center().distance_squared(at)))
                     .unwrap_or(rect);
                 boxes.push(anchor);
             }
             boxes[i] = rect;
         }
-
         for (i, m) in places() {
             let at = self.project(m.uv);
-            // Default mono font advances by about 0.60 em. Include the border,
-            // both six-pixel insets and a rounding allowance.
             let w = (m.label.chars().count() as f32 * self.font * 0.61).ceil() + 16.0;
-            let size = Vec2::new(w, 22.0);
-            let outward = if at.x < 0.0 { -1.0 } else { 1.0 };
-            let compact = boxes[i];
+            let (size, outward, compact) = (Vec2::new(w, 22.0), if at.x < 0.0 { -1.0 } else { 1.0 }, boxes[i]);
             boxes[i] = Rect::from_center_size(at, Vec2::splat(6.0));
             let label = [8.0, 20.0, 32.0]
                 .into_iter()
                 .flat_map(|gap| {
-                    let x = outward * (w * 0.5 + gap);
-                    let y = 11.0 + gap;
+                    let (x, y) = (outward * (w * 0.5 + gap), 11.0 + gap);
                     [(x, 0.), (-x, 0.), (0., -y), (0., y), (x, -11.), (x, 11.), (-x, -11.), (-x, 11.)]
                         .map(|(dx, dy)| Rect::from_center_size(at + Vec2::new(dx, dy), size))
                 })
                 .find(|r| clear(*r, &boxes));
             if let Some(label) = label {
-                boxes.push(boxes[i]); // keep the anchor clear of later labels
+                boxes.push(boxes[i]);
                 boxes[i] = label;
             } else {
                 boxes[i] = compact;
             }
         }
-        // Silver Run is also named in the lake button's full readout.
         let start = self.project(Vec2::new(0.425, 0.625));
-        let river = Rect::from_corners(start, start + Vec2::new(self.font * 6.1 + 12.0, self.font * 1.2 + 6.0));
-        let show_river = clear(river, &boxes);
+        let show_river =
+            clear(Rect::from_corners(start, start + Vec2::new(self.font * 6.1 + 12.0, self.font * 1.2 + 6.0)), &boxes);
         boxes.truncate(pins.len());
         (boxes, show_river)
     }
@@ -561,7 +510,7 @@ fn arrange_places(world: &mut World) {
     let Some(area) = atlas.area else { return };
     let (boxes, river) = area.arrange(&atlas.pins);
     for mut node in world.query_filtered::<&mut Node, With<RiverLabel>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if river { Display::Flex } else { Display::None });
+        set_display_shown(&mut node, river);
     }
     let places: Vec<_> = world
         .query_filtered::<(Entity, &MenuButton), With<MarkerNode>>()
@@ -571,64 +520,48 @@ fn arrange_places(world: &mut World) {
         .collect();
     for (entity, i) in places {
         let rect = boxes[i];
-        let compact = rect.height().round() < 22.0;
-        let offset = rect.min + Vec2::splat(area.side * 0.5);
+        let (compact, offset) = (rect.height().round() < 22.0, rect.min + Vec2::splat(area.side * 0.5));
         let mut node = world.get_mut::<Node>(entity).unwrap();
-        node.left = Val::Px(offset.x);
-        node.top = Val::Px(offset.y);
-        node.width = Val::Px(rect.width());
-        node.height = Val::Px(rect.height().round());
-        node.border_radius = BorderRadius::all(Val::Px(if compact { 8.0 } else { 5.0 }));
+        (node.left, node.top, node.width, node.height, node.border_radius) = (
+            px(offset.x),
+            px(offset.y),
+            px(rect.width()),
+            px(rect.height().round()),
+            BorderRadius::all(px(if compact { 8.0 } else { 5.0 })),
+        );
         let parts = world.get::<Children>(entity).unwrap();
         let (text, dot) = (parts[0], parts[1]);
-        set_display_if_changed(
-            &mut world.get_mut::<Node>(text).unwrap(),
-            if compact { Display::None } else { Display::Flex },
-        );
+        set_display_shown(&mut world.get_mut::<Node>(text).unwrap(), !compact);
         let anchor = if compact { rect.center() } else { area.project(world.resource::<Atlas>().pins[i].uv) };
-        let offset = anchor - rect.min - Vec2::splat(4.0); // one-pixel border + dot radius
-        let mut node = world.get_mut::<Node>(dot).unwrap();
-        node.left = Val::Px(offset.x);
-        node.top = Val::Px(offset.y);
+        let dot_pos = anchor - rect.min - Vec2::splat(4.0);
+        let mut dot_node = world.get_mut::<Node>(dot).unwrap();
+        (dot_node.left, dot_node.top) = (px(dot_pos.x), px(dot_pos.y));
     }
 }
 
 fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, portrait: &Handle<Image>) {
-    let (place, creature, egg, memorial) = (
-        matches!(m.pin, Pin::Place(_)),
-        matches!(m.pin, Pin::Creature(_)),
-        matches!(m.pin, Pin::Egg(_)),
-        matches!(m.pin, Pin::Memorial(_)),
-    );
-    let fill = if place {
-        paper::PAPER
-    } else if egg {
-        Color::srgb_u8(248, 224, 166)
-    } else if memorial {
-        Color::srgb_u8(216, 206, 224)
-    } else if m.ripe {
-        paper::AMBER
-    } else {
-        paper::SAGE
+    let (place, creature, egg) =
+        (matches!(m.pin, Pin::Place(_)), matches!(m.pin, Pin::Creature(_)), matches!(m.pin, Pin::Egg(_)));
+    let fill = match m.pin {
+        Pin::Place(_) => paper::PAPER,
+        Pin::Egg(_) => Color::srgb_u8(248, 224, 166),
+        Pin::Memorial(_) => Color::srgb_u8(216, 206, 224),
+        _ if m.ripe => paper::AMBER,
+        _ => paper::SAGE,
     };
-    let (x, y) = (m.uv.x * 100.0, m.uv.y * 100.0);
     let dim = pin_size(m.pin);
     let mut layout = if place {
         Node { align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..paper::border(1.0, 5.0) }
     } else {
         let mut n = paper::button(dim, dim);
         if creature || egg {
-            n.border_radius = BorderRadius::all(Val::Percent(50.0));
+            n.border_radius = BorderRadius::all(percent(50));
         }
+        (n.margin.top, n.margin.left) = (px(-dim / 2.0), px(-dim / 2.0));
         n
     };
-    layout.position_type = PositionType::Absolute;
-    layout.left = Val::Percent(x);
-    layout.top = Val::Percent(y);
-    if !place {
-        layout.margin.top = Val::Px(-dim / 2.0);
-        layout.margin.left = Val::Px(-dim / 2.0);
-    }
+    (layout.position_type, layout.left, layout.top) =
+        (PositionType::Absolute, percent(m.uv.x * 100.0), percent(m.uv.y * 100.0));
     world
         .spawn((
             MarkerNode { urgent: m.urgent },
@@ -644,26 +577,11 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
         ))
         .with_children(|pin| {
             if creature {
-                pin.spawn((
-                    ImageNode::new(portrait.clone()),
-                    Node {
-                        width: Val::Px(20.0),
-                        height: Val::Px(20.0),
-                        border_radius: BorderRadius::all(Val::Percent(50.0)),
-                        ..default()
-                    },
-                    paper::decoration(),
-                ));
+                pin.spawn((ImageNode::new(portrait.clone()), circle_node(20.0), paper::decoration()));
             } else if place {
                 pin.spawn((paper::text(&m.label, LABEL_SIZE), TextLayout::no_wrap()));
                 pin.spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: Val::Px(6.0),
-                        height: Val::Px(6.0),
-                        border_radius: BorderRadius::all(Val::Percent(50.0)),
-                        ..default()
-                    },
+                    Node { position_type: PositionType::Absolute, ..circle_node(6.0) },
                     BackgroundColor(paper::INK),
                     paper::decoration(),
                 ));
@@ -672,7 +590,6 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
 }
 
 fn refresh_pin_rows(state: &mut MenuState, pins: &[Marker]) {
-    // The row number can be reused by a different creature on the very next snapshot.
     if let Some(index) = state.selected.checked_sub(MAP.len()) {
         state.selected = state
             .map_pins
@@ -686,8 +603,7 @@ fn refresh_pin_rows(state: &mut MenuState, pins: &[Marker]) {
 type PinRow<'a> =
     (Entity, &'a MenuButton, &'a UiPointer, &'a AccessibilityNode, &'a Node, &'a Visibility, &'a InheritedVisibility);
 
-fn visible_pin(state: &MenuState, row: PinRow<'_>) -> Option<Pin> {
-    let (_, button, _, acc, node, visibility, inherited) = row;
+fn visible_pin(state: &MenuState, (_, button, _, acc, node, visibility, inherited): PinRow<'_>) -> Option<Pin> {
     let Action::MapPin(pin) = button.action else { return None };
     let index = button.index.checked_sub(MAP.len())?;
     (button.screen == Screen::Map
@@ -703,10 +619,8 @@ fn visible_pin(state: &MenuState, row: PinRow<'_>) -> Option<Pin> {
 fn sync_pin_readout(world: &mut World) {
     let mut buttons = world.query_filtered::<PinRow, With<MarkerNode>>();
     let state = world.resource::<MenuState>();
-    let mut pointer = None;
-    let mut focus = None;
+    let (mut pointer, mut focus) = (None, None);
     if state.screen == Screen::Map && !state.release_gate && !state.busy() && !state.conversation_capture {
-        // Picking already resolves clipping and stacking. UiPointer alone can include a second pointer.
         let hits = world.get_resource::<HoverMap>().and_then(|map| map.get(&PointerId::Mouse));
         let on_row = world.resource::<Atlas>().cursor_uv.is_none();
         for row in buttons.iter(world) {
@@ -728,54 +642,48 @@ fn sync_pin_readout(world: &mut World) {
         (None, None) => String::new(),
     };
     for mut text in world.query_filtered::<&mut Text, With<PinReadout>>().iter_mut(world) {
-        crate::production_voxel_renderer::ui_kit::set_text_if_changed(&mut text, &caption);
+        set_text_if_changed(&mut text, &caption);
     }
 }
 
 pub(super) fn sync(world: &mut World) {
-    #[cfg(feature = "gpu-runtime")]
     prepare_island_chart(world);
     if world.resource::<MenuState>().screen != Screen::Map {
         if let Some(mut a) = world.get_resource_mut::<Atlas>() {
-            a.refresh = None;
-            a.cursor_uv = None;
-            a.wait_for_stick_release = false;
+            (a.refresh, a.cursor_uv, a.wait_for_stick_release) = (None, None, false);
         }
         return;
     }
     let Some(chart) = world.query_filtered::<Entity, With<Chart>>().iter(world).next() else { return };
-    let cursor_uv = world.resource::<Atlas>().cursor_uv;
+    let (cursor_uv, filters) = {
+        let a = world.resource::<Atlas>();
+        (a.cursor_uv, a.filters)
+    };
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<Crosshair>>().iter_mut(world) {
         if let Some(uv) = cursor_uv {
-            node.left = Val::Percent(uv.x * 100.0);
-            node.top = Val::Percent(uv.y * 100.0);
+            (node.left, node.top) = (percent(uv.x * 100.0), percent(uv.y * 100.0));
             vis.set_if_neq(Visibility::Inherited);
         } else {
             vis.set_if_neq(Visibility::Hidden);
         }
     }
-    let filters = world.resource::<Atlas>().filters;
-    #[cfg(feature = "gpu-runtime")]
-    let (binding, refresh, image, markers) = if let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>()
-    {
+    let (binding, refresh, image, markers) = if let Some(rt) = world.get_non_send::<BrainRuntime>() {
         let live = rt.runtime.world();
-        let b = live.terrain_binding();
+        let (b, a) = (live.terrain_binding(), world.resource::<Atlas>());
         let r = Some((b, live.tick(), filters));
-        let img = (world.resource::<Atlas>().binding != b)
+        let img = (a.binding != b)
             .then(|| live.terrain().filter(|t| !island::is_v2(t)).map(|t| garden_survey::overview(t.surface())))
             .flatten();
-        let pins = (r != world.resource::<Atlas>().refresh).then(|| markers(live, filters));
+        let pins = (r != a.refresh).then(|| markers(live, filters));
         (b, r, img, pins)
     } else {
         (None, None, None, Some(Vec::new()))
     };
-    #[cfg(not(feature = "gpu-runtime"))]
-    let (binding, refresh, image, markers): (_, _, Option<Image>, Option<Vec<Marker>>) =
-        (None, None, None, Some(Vec::new()));
 
+    let v2_binding = Some(alife_world::island_v2_terrain().binding());
     world.resource_mut::<Atlas>().refresh = refresh;
     if world.resource::<Atlas>().binding != binding {
-        let handle = if binding == Some(alife_world::island_v2_terrain().binding()) {
+        let handle = if binding == v2_binding {
             world.resource::<Atlas>().island_chart.clone()
         } else {
             image.map(|i| world.resource_mut::<Assets<Image>>().add(i))
@@ -799,31 +707,24 @@ pub(super) fn sync(world: &mut World) {
         refresh_pin_rows(&mut world.resource_mut::<MenuState>(), &pins);
         world.resource_mut::<Atlas>().pins = pins;
         arrange_places(world);
-        // The layout pass may already have focused the old, now despawned button.
         sync_menu_focus(world);
     }
-    let show_river = binding == Some(alife_world::island_v2_terrain().binding()) && filters[Filter::Places as usize];
+    let show_river = binding == v2_binding && filters[Filter::Places as usize];
     for (mut vis, mut lbl) in
         world.query_filtered::<(&mut Visibility, &mut AccessibilityNode), With<RiverLabel>>().iter_mut(world)
     {
-        vis.set_if_neq(if show_river { Visibility::Inherited } else { Visibility::Hidden });
-        if lbl.is_hidden() == show_river {
-            if show_river {
-                lbl.clear_hidden();
-            } else {
-                lbl.set_hidden();
-            }
-        }
+        set_inherited_vis(&mut vis, show_river);
+        set_a11y_hidden(&mut lbl, !show_river);
     }
     for (lamp, mut bg) in world.query::<(&FilterLamp, &mut BackgroundColor)>().iter_mut(world) {
         bg.set_if_neq(BackgroundColor(if filters[lamp.0 as usize] { paper::SAGE } else { paper::STONE }));
     }
     for (btn, mut acc) in world.query::<(&MenuButton, &mut AccessibilityNode)>().iter_mut(world) {
         if let Action::MapFilter(f) = btn.action {
-            acc.set_toggled(if filters[f as usize] { accesskit::Toggled::True } else { accesskit::Toggled::False });
+            set_a11y_toggled(&mut acc, filters[f as usize]);
         }
-        if matches!(btn.action, Action::MapPin(_)) && acc.is_hidden() {
-            acc.clear_hidden();
+        if matches!(btn.action, Action::MapPin(_)) {
+            set_a11y_hidden(&mut acc, false);
         }
     }
     sync_pin_readout(world);
@@ -839,14 +740,14 @@ pub(super) fn sync(world: &mut World) {
             Action::MapFilter(_) => Color::srgb_u8(230, 222, 209),
             _ => paper::WELL,
         };
-        bg.set_if_neq(BackgroundColor(base));
-        border.set_if_neq(BorderColor::all(if cursor_uv.is_none() && btn.index == selected {
+        let rim = if cursor_uv.is_none() && btn.index == selected {
             paper::WALNUT
         } else if *int == UiPointer::Hovered {
             paper::SAGE
         } else {
             paper::STONE
-        }));
+        };
+        paint_surface(&mut bg, &mut border, base, rim);
     }
     let pulse = (world.resource::<Time>().elapsed_secs() * 2.5).sin() * 0.2 + 0.80;
     for (m, btn, int, mut border) in
@@ -865,10 +766,8 @@ pub(super) fn sync(world: &mut World) {
 
 fn garden_pin_visible(world: &mut World, tile: VoxelTileCoord, pressed: bool) -> bool {
     let mut buttons = world.query_filtered::<PinRow, With<MarkerNode>>();
-    let state = world.resource::<MenuState>();
-    let atlas = world.resource::<Atlas>();
+    let (state, atlas) = (world.resource::<MenuState>(), world.resource::<Atlas>());
     let hits = world.get_resource::<HoverMap>().and_then(|map| map.get(&PointerId::Mouse));
-    // A pointer or accessibility click need not be on the keyboard's focused row.
     atlas.filters[Filter::Gardens as usize]
         && buttons.iter(world).any(|row| {
             let (entity, button, interaction, ..) = row;
@@ -878,9 +777,7 @@ fn garden_pin_visible(world: &mut World, tile: VoxelTileCoord, pressed: bool) ->
         })
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn garden_soil(live: &alife_world::HeadlessWorld, tile: VoxelTileCoord) -> Option<StableVoxelObjectRef> {
-    // Like Visit Bed, reject an expired bed even when the soil is still plantable.
     (live.orchard_gesture(tile)? != alife_world::orchard::OrchardGesture::Sow).then(|| orchard::selected_soil(tile))
 }
 
@@ -921,21 +818,17 @@ pub(super) fn handle(
         return;
     }
     let dt = world.get_resource::<Time>().map_or(0.016, Time::delta_secs).min(0.05);
-    let mut steer = Vec2::ZERO;
-    if let Some(kb) = world.get_resource::<ButtonInput<KeyCode>>() {
-        steer.x += f32::from(u8::from(kb.pressed(KeyCode::KeyD))) - f32::from(u8::from(kb.pressed(KeyCode::KeyA)));
-        steer.y -= f32::from(u8::from(kb.pressed(KeyCode::KeyW))) - f32::from(u8::from(kb.pressed(KeyCode::KeyS)));
-    }
+    let mut steer = world.get_resource::<ButtonInput<KeyCode>>().map_or(Vec2::ZERO, |kb| {
+        let k = |c| f32::from(u8::from(kb.pressed(c)));
+        Vec2::new(k(KeyCode::KeyD) - k(KeyCode::KeyA), k(KeyCode::KeyS) - k(KeyCode::KeyW))
+    });
     let mut stick = Vec2::ZERO;
     let mut pads = world.query::<&Gamepad>();
     if pads.iter(world).next().is_some() {
-        let fallback;
-        let ctrl = if let Some(s) = world.get_resource::<super::settings_runtime::PlayerSettingsState>() {
-            &s.draft.controller
-        } else {
-            fallback = ControllerSettings::default();
-            &fallback
-        };
+        let fallback = ControllerSettings::default();
+        let ctrl = world
+            .get_resource::<super::settings_runtime::PlayerSettingsState>()
+            .map_or(&fallback, |s| &s.draft.controller);
         for pad in pads.iter(world) {
             let d = pointer_stick(pad.right_stick(), ctrl);
             if d.length_squared() > stick.length_squared() {
@@ -963,7 +856,6 @@ pub(super) fn handle(
             Some((seed_uv + steer.clamp_length_max(1.0) * dt * 0.55).clamp(Vec2::ZERO, Vec2::ONE));
     }
     let pin = match action {
-        // A rejected pin press must not fall through to free travel on the chart.
         Some(Action::MapPin(Pin::Garden(t))) if !garden_pin_visible(world, t, pressed) => return,
         Some(Action::MapPin(p)) => Some(p),
         _ => None,
@@ -979,14 +871,12 @@ pub(super) fn handle(
         return;
     }
 
-    #[cfg(feature = "gpu-runtime")]
     {
-        let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
+        let Some(rt) = world.get_non_send::<BrainRuntime>() else { return };
         let live = rt.runtime.world();
         let Some(terrain) = live.terrain() else { return };
         let surface = terrain.surface();
-        let mut creature = None;
-        let mut soil = None;
+        let (mut creature, mut soil) = (None, None);
         let pt = match pin {
             Some(Pin::Creature(id)) => {
                 let Some(o) = live.entity(id).filter(|o| !o.consumed && o.kind == WorldObjectKind::Agent) else {
@@ -1011,7 +901,7 @@ pub(super) fn handle(
             None => unproject(surface, crosshair_uv.unwrap()),
         };
         let alt = surface.height(pt.x, pt.y).unwrap_or(0.0).max(terrain.water_level().unwrap_or(f32::MIN));
-        world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = creature
+        world.resource_mut::<VoxelSelection>().selected = creature
             .map(|id| StableVoxelObjectRef {
                 kind: StableVoxelRefKind::Creature,
                 stable_id: Some(id),
@@ -1019,17 +909,15 @@ pub(super) fn handle(
                 chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(pt.x.floor() as i32, pt.y.floor() as i32)),
             })
             .or(soil);
-        let mut follow = world.resource_mut::<Fvr04ProductionCreatureFollowResource>();
-        follow.enabled = creature.is_some();
-        follow.target_stable_id = creature;
+        let mut follow = world.resource_mut::<CreatureFollow>();
+        (follow.enabled, follow.target_stable_id) = (creature.is_some(), creature);
         world.resource_mut::<Glide>().0 = creature.is_none().then_some(Travel {
             destination: Vec3::new(pt.x, alt, pt.y),
             from_to: None,
             elapsed: 0.0,
         });
         if creature.is_some() {
-            for mut proj in world.query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>().iter_mut(world)
-            {
+            for mut proj in world.query_filtered::<&mut Projection, With<VoxelCamera>>().iter_mut(world) {
                 if let Projection::Orthographic(cam) = &mut *proj {
                     if let ScalingMode::FixedVertical { viewport_height } = cam.scaling_mode {
                         cam.scale = camera_navigation::FIELD_HEIGHT / viewport_height;
@@ -1039,16 +927,14 @@ pub(super) fn handle(
         }
         outcome.resume = Some(world.resource_mut::<MenuState>().close(false));
     }
-    #[cfg(not(feature = "gpu-runtime"))]
-    let _ = (crosshair_uv, cursor, outcome);
 }
 
 pub(in crate::production_voxel_renderer) fn glide(
     mut glide: Option<ResMut<Glide>>,
     time: Res<Time>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    mut camera: Query<&mut Transform, With<Fvr03ProductionVoxelCamera>>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    mut camera: Query<&mut Transform, With<VoxelCamera>>,
+    ux: Option<Res<PlayState>>,
 ) {
     let (Some(glide), Some(terrain), Ok(mut cam)) = (glide.as_deref_mut(), terrain, camera.single_mut()) else {
         return;
@@ -1065,4 +951,3 @@ pub(in crate::production_voxel_renderer) fn glide(
         glide.0 = None;
     }
 }
-

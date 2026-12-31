@@ -2,7 +2,7 @@
 use super::TopologySidecar;
 use crate::{
     BrainPhenotype, CognitiveConceptActivation, CognitiveConceptView, CognitiveGapActivation, CognitiveGapView,
-    NormalizedScalar, ScaffoldContractError,
+    ContractError, NormalizedScalar,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +41,7 @@ fn bounded_best<'a, T>(
 pub fn active_topology(
     topology: &TopologySidecar,
     limits: ActiveContextLimits,
-) -> Result<(CognitiveConceptView, CognitiveGapView), ScaffoldContractError> {
+) -> crate::ContractResult<(CognitiveConceptView, CognitiveGapView)> {
     let mut concept = CognitiveConceptView::default();
     let mut gap = CognitiveGapView::default();
     let concepts = bounded_best(topology.map().concepts().iter(), limits.concepts, |l, r| {
@@ -58,7 +58,7 @@ pub fn active_topology(
                 utility: NormalizedScalar::new(c.confidence.raw())?,
             })
         })
-        .collect::<Result<_, ScaffoldContractError>>()?;
+        .collect::<Result<_, ContractError>>()?;
     concept.topology_digest = topology.diagnostics().canonical_digest;
     let sal = |g: &crate::UnresolvedGap| g.salience.raw().max(g.curiosity_voltage.raw());
     let gaps = bounded_best(
@@ -78,6 +78,6 @@ pub fn active_topology(
                 uncertainty: NormalizedScalar::new((1.0 - g.confidence.raw()).clamp(0.0, 1.0))?,
             })
         })
-        .collect::<Result<_, ScaffoldContractError>>()?;
+        .collect::<Result<_, ContractError>>()?;
     Ok((concept, gap))
 }

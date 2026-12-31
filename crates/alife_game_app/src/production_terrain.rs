@@ -3,22 +3,16 @@
 use std::collections::BTreeMap;
 
 use alife_world::VoxelTileCoord;
-use bevy::prelude::{Component, Resource};
 
-use crate::Fvr03ProductionVoxelMaterialKind;
-
-pub const FVR11_PRODUCTION_TERRAIN_VISUAL_VERSION: &str = "fvr11-lush-creature-stage-terrain-v1";
+use crate::VoxelMaterialKind;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ProductionTerrainSample {
     pub tile: VoxelTileCoord,
-    pub material: Fvr03ProductionVoxelMaterialKind,
+    pub material: VoxelMaterialKind,
     pub center_x: f32,
     pub center_z: f32,
     pub height: f32,
-    pub resource_bias: f32,
-    pub hazard_pressure: f32,
-    pub visual_bucket: u8,
 }
 
 pub(crate) type ProductionTerrainSampleMap = BTreeMap<VoxelTileCoord, ProductionTerrainSample>;
@@ -56,29 +50,9 @@ impl TerrainAtlasLayout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Fvr11TerrainSurfaceRole {
+pub enum TerrainSurfaceRole {
     Top,
     Cliff,
     Transition,
     Water,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr11ProductionTerrainLayer {
-    pub role: Fvr11TerrainSurfaceRole,
-    pub material: Fvr03ProductionVoxelMaterialKind,
-    pub source_tile_count: usize,
-    pub display_only: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Resource)]
-pub struct Fvr11ProductionTerrainSceneResource {
-    pub visual_version: &'static str,
-    pub sample_count: usize,
-    pub top_layer_count: usize,
-    pub cliff_layer_count: usize,
-    pub transition_edge_count: usize,
-    pub water_layer_count: usize,
-    pub confetti_detail_quad_count: usize,
-    pub display_only: bool,
 }

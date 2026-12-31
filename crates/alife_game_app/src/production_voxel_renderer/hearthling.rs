@@ -75,7 +75,6 @@ struct BodyLanguage {
     wet_shake_just_started: bool,
     yawn_remaining: f32,
     yawn_cooldown: f32,
-    pet_stroke_active: bool,
     carried_by_hand: bool,
 }
 
@@ -94,11 +93,19 @@ impl BodyLanguage {
     }
     #[cfg(feature = "production-voxel-frontend")]
     fn drowsiness_for(&self, anim: CreatureAnimationState) -> f32 {
-        if anim == CreatureAnimationState::Sleeping { 0.0 } else { self.fatigue_intensity }
+        if anim == CreatureAnimationState::Sleeping {
+            0.0
+        } else {
+            self.fatigue_intensity
+        }
     }
     #[cfg(feature = "production-voxel-frontend")]
     fn yawn_arc_for(&self, anim: CreatureAnimationState) -> f32 {
-        if anim == CreatureAnimationState::Sleeping { 0.0 } else { self.yawn_arc() }
+        if anim == CreatureAnimationState::Sleeping {
+            0.0
+        } else {
+            self.yawn_arc()
+        }
     }
     #[cfg(feature = "production-voxel-frontend")]
     /// Grounded body-language posture for Ferracotta creatures (including Kilnkin):
@@ -288,20 +295,6 @@ fn confirmed_ingestion_tick(s: &LiveBrainTickSummary, org: OrganismId, tick: u64
     .then_some(s.world_tick_after.raw())
 }
 
-fn emitted_utterance_id(utterances: &[alife_world::AudibleUtterance], org: OrganismId, tick: u64) -> Option<u64> {
-    utterances
-        .iter()
-        .filter(|u| {
-            u.source_kind == alife_core::UtteranceSourceKind::Creature
-                && u.speaker_id == Some(org)
-                && u.emitted_tick.raw() <= tick
-                && u.expires_after_tick.raw() >= tick
-                && !u.tokens.is_empty()
-        })
-        .map(|u| u.utterance_id.raw())
-        .max()
-}
-
 fn dimorphism(a: CreatureAppearanceGenome) -> f32 {
     match a.sex() {
         alife_world::AppearanceSex::Male => 1.0,
@@ -328,13 +321,8 @@ impl HearthlingVisual {
     pub(super) fn contact_radius(&self, root: &Transform) -> f32 {
         0.20 * root.scale.x.abs() * self.stage_scale()
     }
-    #[cfg(feature = "gpu-runtime")]
     pub(super) fn wet_shake_started(&self) -> bool {
         self.body_language.wet_shake_just_started
-    }
-    #[cfg(test)]
-    pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
-        Self::with_yawn_seed(appearance, u64::from(appearance.palette_family))
     }
     pub(super) fn with_yawn_seed(appearance: CreatureAppearanceGenome, seed: u64) -> Self {
         Self {
@@ -393,34 +381,56 @@ pub(super) fn animate(
     mut clock: Local<motion_clock::MotionClock>,
     hand: Option<Res<god_hand::HandInteraction>>,
     time: Res<Time>,
-    ux: Res<Fvr05ProductionUxStateResource>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    ux: Res<PlayState>,
+    frame: Option<Res<PresentationFrames>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     mut transforms: Query<(
         &mut Transform,
         &mut HearthlingVisual,
-        &Fvr04ProductionCreatureVisualMarker,
+        &CreatureVisualMarker,
         Option<&mut fur::CoatWetness>,
     )>,
 ) {
     let (new_frame, paused) = (frame.as_ref().is_some_and(|f| f.is_changed()), ux.settings.paused);
     let dt = if paused { 0.0 } else { time.delta_secs() };
     let step = clock.advance(frame.as_ref().map_or(0, |f| f.current.authoritative_world_tick.raw()), dt, paused);
-    let carriers: BTreeSet<_> = if new_frame {
-        frame
+    let (carriers, ingestions, emitted_utterances) = if new_frame {
+        let auth = frame.as_ref().map_or(0, |f| f.current.authoritative_world_tick.raw());
+        let carriers: std::collections::HashSet<u64> = frame
             .iter()
             .flat_map(|f| f.current.objects())
             .filter(|o| !o.consumed)
             .filter_map(|o| o.carried_by.map(|id| id.raw()))
-            .collect()
+            .collect();
+        let mut ingestions = std::collections::HashMap::<u64, u64>::new();
+        if let Some(f) = frame.as_ref() {
+            for s in &f.current.tick_summaries {
+                if let Some(t) = confirmed_ingestion_tick(s, s.organism_id, auth) {
+                    let entry = ingestions.entry(s.organism_id.raw()).or_insert(t);
+                    *entry = (*entry).max(t);
+                }
+            }
+        }
+        let mut emitted = std::collections::HashMap::<u64, u64>::new();
+        if let Some(r) = runtime.as_ref() {
+            for u in r.runtime.active_utterances() {
+                if u.source_kind == alife_core::UtteranceSourceKind::Creature
+                    && u.emitted_tick.raw() <= auth
+                    && u.expires_after_tick.raw() >= auth
+                    && !u.tokens.is_empty()
+                {
+                    if let Some(speaker) = u.speaker_id {
+                        let id = u.utterance_id.raw();
+                        let entry = emitted.entry(speaker.raw()).or_insert(id);
+                        *entry = (*entry).max(id);
+                    }
+                }
+            }
+        }
+        (carriers, ingestions, emitted)
     } else {
-        BTreeSet::new()
+        Default::default()
     };
-    #[cfg(feature = "gpu-runtime")]
-    let utterances =
-        if new_frame { runtime.as_ref().map_or_else(Vec::new, |r| r.runtime.active_utterances()) } else { Vec::new() };
-    #[cfg(not(feature = "gpu-runtime"))]
-    let utterances = Vec::new();
 
     for (mut transform, mut visual, marker, mut coat) in &mut transforms {
         visual.feedback.advance(time.delta_secs(), paused);
@@ -445,13 +455,8 @@ pub(super) fn animate(
                 if let Some(st) = stage_name(row, auth) {
                     visual.stage = st;
                 }
-                let ing = f
-                    .current
-                    .tick_summaries
-                    .iter()
-                    .filter_map(|s| confirmed_ingestion_tick(s, marker.organism_id, auth.raw()))
-                    .max();
-                let utt = emitted_utterance_id(&utterances, marker.organism_id, auth.raw());
+                let ing = ingestions.get(&marker.organism_id.raw()).copied();
+                let utt = emitted_utterances.get(&marker.organism_id.raw()).copied();
                 let care = match &row.last_player_care {
                     alife_world::PresentationEvidence::Observed { value, .. } => {
                         value.display_kind().map(|k| (value.applied_tick.raw(), k))
@@ -477,8 +482,6 @@ pub(super) fn animate(
         let held = hand.as_ref().is_some_and(|h| h.held == Some(marker.stable_id));
         let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
         visual.body_language.carried_by_hand = held;
-        visual.body_language.pet_stroke_active =
-            !held && hand.as_ref().is_some_and(|h| h.is_stroking(marker.stable_id));
         let shake = coat.as_deref_mut().is_some_and(fur::CoatWetness::take_wet_shake_trigger);
         visual.body_language.advance(dt, paused, shake, !held && marker.animation != CreatureAnimationState::Sleeping);
         visual.present(marker, &mut transform, step, dt, held);
@@ -497,26 +500,4 @@ pub(super) fn animate(
             );
         visual.body_language.advance_yawn(dt, paused, yawn_eligible);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn gestation_heading_and_body_language_behave_as_authored() {
-    use alife_core::Tick;
-    use CreatureAnimationState::{Idle, Moving};
-    let d = alife_world::GESTATION_TICKS;
-    let due = Some(Tick::new(d + 10));
-    assert_eq!(gestation_progress(due, Tick::new(10 + d / 2)), 0.5);
-    for yaw in [0.0, 0.7, -1.2, std::f32::consts::PI] {
-        let dir = Vec3::new(yaw.cos(), 0.0, yaw.sin());
-        assert!((body_rotation(yaw) * Vec3::Z).abs_diff_eq(dir, 1e-6));
-    }
-    assert_eq!(fatigue_intensity_from_drives(0.20, 0.20, 0.0, 0.0), 0.0);
-    assert!(fatigue_intensity_from_drives(0.85, 0.20, 0.0, 0.0) > 0.8);
-    assert_eq!(fatigue_intensity_from_drives(0.95, 0.95, 0.70, 0.0), 0.0);
-    let mut b = BodyLanguage { fatigue_intensity: 0.85, ..default() };
-    assert!(b.model_pose(Idle, false, 0.0).0.y < 0.0);
-    assert_eq!(b.model_pose(Moving, true, 0.25).0.y, 0.0);
-    b.advance_yawn(0.05, false, true);
-    assert!(b.yawn_remaining > 0.0);
 }

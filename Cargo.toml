@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_live_runtime", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
 resolver = "2"
 
 [workspace.package]
@@ -14,7 +14,6 @@ alife_core = { path = "crates/alife_core" }
 bevy_ferracotta = { path = "crates/bevy_ferracotta", default-features = false }
 bevy = { version = "=0.20.1", default-features = false }
 rfd = "0.18"
-bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }
 flate2 = "1.1"
@@ -45,6 +44,9 @@ opt-level = 1
 [profile.dev.package.alife_runtime]
 opt-level = 1
 
+[profile.dev.package.alife_live_runtime]
+debug = 0
+
 [profile.dev.package.alife_game_app]
 debug = 0
 
@@ -58,9 +60,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.blake3]
-opt-level = 2
-
-[profile.dev.package.bincode]
 opt-level = 2
 
 [profile.dev.package.image]
@@ -91,65 +90,69 @@ opt-level = 2
 [profile.dev.package.ferracotta_core]
 opt-level = 2
 
-# Cold third-party UI, font-shaping, windowing, audio, dialog, and file-codec
-# crates never run in the 3D/sim hot loop. Compiling them at opt-level=1 cuts
-# clean release LLVM time dramatically with zero FPS impact, while every hot
-# workspace, ECS, render, PBR, wgpu, naga, and math crate stays at opt-level=3.
-[profile.release.package.parley]
+# Reuse unchanged renderer units between release builds of the app.
+[profile.release.package.alife_game_app]
+incremental = true
+codegen-units = 32
+
+# Keep the workspace, frame loop and GPU runtime at full optimization.
+# Spend less compile time on cold third-party dependencies.
+[profile.release.package."*"]
 opt-level = 1
-[profile.release.package.cosmic-text]
-opt-level = 1
-[profile.release.package.taffy]
-opt-level = 1
-[profile.release.package.swash]
-opt-level = 1
-[profile.release.package.fontique]
-opt-level = 1
-[profile.release.package.harfruzz]
-opt-level = 1
-[profile.release.package.rfd]
-opt-level = 1
-[profile.release.package.rodio]
-opt-level = 1
-[profile.release.package.symphonia-core]
-opt-level = 1
-[profile.release.package.symphonia-format-ogg]
-opt-level = 1
-[profile.release.package.symphonia-codec-vorbis]
-opt-level = 1
-[profile.release.package.gilrs]
-opt-level = 1
-[profile.release.package.gilrs-core]
-opt-level = 1
-[profile.release.package.winit]
-opt-level = 1
-[profile.release.package.x11rb]
-opt-level = 1
-[profile.release.package.x11rb-protocol]
-opt-level = 1
-[profile.release.package.accesskit]
-opt-level = 1
-[profile.release.package.accesskit_winit]
-opt-level = 1
-[profile.release.package.serde_json]
-opt-level = 1
-[profile.release.package.regex-automata]
-opt-level = 1
-[profile.release.package.regex-syntax]
-opt-level = 1
-[profile.release.package.bevy_ui]
-opt-level = 1
-[profile.release.package.bevy_text]
-opt-level = 1
-[profile.release.package.bevy_winit]
-opt-level = 1
-[profile.release.package.bevy_gltf]
-opt-level = 1
-[profile.release.package.bevy_audio]
-opt-level = 1
-[profile.release.package.bevy_gizmos]
-opt-level = 1
-[profile.release.package.bevy_picking]
-opt-level = 1
-[profile.release.package.bevy_input_focus]
-opt-level = 1
+
+[profile.release.package.bevy_ecs]
+opt-level = 3
+[profile.release.package.bevy_render]
+opt-level = 3
+[profile.release.package.bevy_pbr]
+opt-level = 3
+[profile.release.package.bevy_core_pipeline]
+opt-level = 3
+[profile.release.package.bevy_mesh]
+opt-level = 3
+[profile.release.package.bevy_camera]
+opt-level = 3
+[profile.release.package.bevy_light]
+opt-level = 3
+[profile.release.package.bevy_transform]
+opt-level = 3
+[profile.release.package.bevy_math]
+opt-level = 3
+[profile.release.package.bevy_post_process]
+opt-level = 3
+[profile.release.package.bevy_anti_alias]
+opt-level = 3
+[profile.release.package.bevy_extract]
+opt-level = 3
+[profile.release.package.bevy_shader]
+opt-level = 3
+[profile.release.package.bevy_material]
+opt-level = 3
+[profile.release.package.bevy_tasks]
+opt-level = 3
+[profile.release.package.wgpu]
+opt-level = 3
+[profile.release.package.wgpu-core]
+opt-level = 3
+[profile.release.package.wgpu-hal]
+opt-level = 3
+[profile.release.package.wgpu-types]
+opt-level = 3
+[profile.release.package.glam]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.smallvec]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.bytemuck]
+opt-level = 3
+[profile.release.package.fixedbitset]
+opt-level = 3
+[profile.release.package.slotmap]
+opt-level = 3
+[profile.release.package.rayon]
+opt-level = 3
+[profile.release.package.crossbeam-deque]
+opt-level = 3

@@ -10,7 +10,7 @@ impl fmt::Display for NativeError {
 }
 impl Error for NativeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.1.as_deref().map(|error| error as &dyn Error)
+        self.1.as_deref().map(|e| e as &dyn Error)
     }
 }
 fn native_error() -> NativeError {
@@ -35,6 +35,7 @@ fn context(backend: wgpu::Backend) -> AdapterContext {
         limit_bucket: None,
     })
 }
+
 #[test]
 fn diagnostic_sink_closed_pipe_does_not_change_exit_status() {
     use std::{
@@ -52,7 +53,7 @@ fn diagnostic_sink_closed_pipe_does_not_change_exit_status() {
             for _ in 0..count {
                 assert_eq!(
                     request_device_result::<()>(Err(native_error()), || context(wgpu::Backend::Dx12), "other", emit),
-                    Err(ScaffoldContractError::NeuralBackendUnavailable)
+                    Err(ContractError::NeuralBackendUnavailable)
                 );
             }
             println!("REQUEST_RETURNED");
@@ -72,44 +73,43 @@ fn diagnostic_sink_closed_pipe_does_not_change_exit_status() {
         println!("NORMAL_RESULT");
         std::io::stdout().flush().unwrap();
         if mode == "capture" {
-            // Keep the child alive until the parent has read a real worker
-            // record. Shutdown intentionally does not wait for diagnostics.
+            // Keep the child alive until the parent has read a real worker record.
             std::io::stdin().read_exact(&mut ready).unwrap();
         }
         return;
     }
     for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Metal] {
         let mut records = Vec::new();
-        let result = request_device_result::<()>(
-            Err(native_error()),
-            || context(backend),
-            "alife-required-closed-loop-device",
-            |record| records.push(record),
+        assert_eq!(
+            request_device_result::<()>(
+                Err(native_error()),
+                || context(backend),
+                "alife-required-closed-loop-device",
+                |r| records.push(r)
+            ),
+            Err(ContractError::NeuralBackendUnavailable)
         );
-        assert_eq!(result, Err(ScaffoldContractError::NeuralBackendUnavailable));
         assert_eq!(
             records[0].line(),
             format!("gpu_device_failure backend={backend:?} vendor=0x10de device=0x1234 stage=request_device role=required_closed_loop kind=other")
         );
     }
 
-    let lost = AtomicBool::new(false);
+    let (lost, destroyed) = (AtomicBool::new(false), AtomicBool::new(false));
     let mut records = Vec::new();
-    device_lost(&lost, context(wgpu::Backend::Dx12), wgpu::DeviceLostReason::Unknown, |record| {
+    device_lost(&lost, context(wgpu::Backend::Dx12), wgpu::DeviceLostReason::Unknown, |r| {
         assert!(lost.load(Ordering::Acquire));
-        records.push(record);
+        records.push(r);
     });
     assert_eq!(
         records[0].line(),
         "gpu_device_failure backend=Dx12 vendor=0x10de device=0x1234 stage=device_lost reason=Unknown"
     );
-    let destroyed = AtomicBool::new(false);
     device_lost(&destroyed, context(wgpu::Backend::Vulkan), wgpu::DeviceLostReason::Destroyed, |_| {
         panic!("normal destruction stays quiet")
     });
-    assert!(destroyed.load(Ordering::Acquire));
+    assert!(destroyed.load(Ordering::Acquire) && std::mem::size_of::<DiagnosticRecord>() <= 128);
 
-    assert!(std::mem::size_of::<DiagnosticRecord>() <= 128);
     let bounded = DiagnosticRecord {
         context: AdapterContext { backend: wgpu::Backend::BrowserWebGpu, vendor: u32::MAX, device: u32::MAX },
         event: Event::Request {

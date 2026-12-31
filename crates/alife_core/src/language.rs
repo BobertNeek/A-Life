@@ -7,59 +7,32 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::blake3_digest::{domain_hasher, Blake3Write};
 use crate::{
-    ActionId, ActionKind, Blake3Digest, CandidateObservationRef, Confidence, ExperiencePatch, ExperienceSequenceId,
-    GroundedObjectSlotV1, LanguageContextSnapshot, OrganismId, PerceptionFrameDigest, ScaffoldContractError,
-    TrackedObjectId, Validate, Vec3f, WorldEntityId,
+    ActionId, ActionKind, Blake3Digest, CandidateObservationRef, Confidence, ContractError, ContractResult,
+    ExperiencePatch, ExperienceSequenceId, GroundedObjectSlotV1, LanguageContextSnapshot, OrganismId,
+    PerceptionFrameDigest, TrackedObjectId, Validate, Vec3f, WorldEntityId,
 };
 
 const CODEBOOK_DOMAIN: &[u8] = b"alife.language-codebook.v1";
 
 /// Surface convention only: a token's meaning must still be learned from the world.
-pub const BASIC_VOCABULARY_V1: &[(&str, u16)] = &[
-    ("food", 1),
-    ("toy", 2),
-    ("creature", 3),
-    ("obstacle", 4),
-    ("look", 5),
-    ("approach", 6),
-    ("retreat", 7),
-    ("eat", 8),
-    ("get", 9),
-    ("rest", 10),
-    ("hungry", 11),
-    ("tired", 12),
-    ("play", 13),
-    ("ball", 14),
-    ("root", 15),
-    ("fruit", 16),
-    ("seed", 17),
-    ("activity", 18),
-];
+pub const BASIC_VOCABULARY_V1: &[(&str, u16)] = crate::CREATURE_ENGLISH_VOCABULARY_V2.split_at(18).0;
 
-/// Groundable first lessons, including bodily needs exposed through ordinary biology.
-pub const FOUNDATION_LESSON_VOCABULARY: &[u16] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
-
-pub fn basic_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
-    BASIC_VOCABULARY_V1
+fn vocabulary_bindings(table: &[(&str, u16)]) -> Vec<SurfaceTokenBinding> {
+    table
         .iter()
-        .map(|(word, id)| {
-            SurfaceTokenBinding::try_new(*word, LanguageTokenId::new(*id).expect("bounded vocabulary code"))
-                .expect("bounded vocabulary word")
+        .map(|&(word, id)| {
+            SurfaceTokenBinding::try_new(word, LanguageTokenId::new(id).expect("bounded code")).expect("bounded word")
         })
         .collect()
 }
 
-/// Full 191-word canonical Creature English vocabulary bindings (`1..=18` locked V1
-/// plus Semantic Gray-Code lemmas across `LanguageCodebookV1` bands; `129..=192`
-/// left open for `LearnedAliasDialect` dynamic novel words).
+pub fn basic_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
+    vocabulary_bindings(BASIC_VOCABULARY_V1)
+}
+
+/// Full 191-word canonical Creature English vocabulary bindings.
 pub fn creature_english_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
-    crate::CREATURE_ENGLISH_VOCABULARY_V2
-        .iter()
-        .map(|(word, id)| {
-            SurfaceTokenBinding::try_new(*word, LanguageTokenId::new(*id).expect("bounded creature english code"))
-                .expect("bounded creature english word")
-        })
-        .collect()
+    vocabulary_bindings(crate::CREATURE_ENGLISH_VOCABULARY_V2)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -69,11 +42,17 @@ pub struct LanguageCodebookId(pub u32);
 pub struct LanguageTokenId(u16);
 
 impl LanguageTokenId {
-    pub fn new(raw: u16) -> Result<Self, ScaffoldContractError> {
-        (raw < LanguageCodebookV1::CODE_COUNT).then_some(Self(raw)).ok_or(ScaffoldContractError::PhenotypeCompile)
+    pub fn new(raw: u16) -> ContractResult<Self> {
+        (raw < LanguageCodebookV1::CODE_COUNT).then_some(Self(raw)).ok_or(ContractError::PhenotypeCompile)
     }
     pub const fn raw(self) -> u16 {
         self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for LanguageTokenId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(u16::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
@@ -81,8 +60,8 @@ impl LanguageTokenId {
 pub struct UtteranceId(u64);
 
 impl UtteranceId {
-    pub fn new(raw: u64) -> Result<Self, ScaffoldContractError> {
-        (raw != 0).then_some(Self(raw)).ok_or(ScaffoldContractError::InvalidId)
+    pub fn new(raw: u64) -> ContractResult<Self> {
+        (raw != 0).then_some(Self(raw)).ok_or(ContractError::InvalidId)
     }
     pub const fn raw(self) -> u64 {
         self.0
@@ -90,10 +69,7 @@ impl UtteranceId {
 }
 
 impl<'de> Deserialize<'de> for UtteranceId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(u64::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
@@ -121,24 +97,22 @@ impl PlayerUtterance {
         addressee: Option<OrganismId>,
         source_position: Vec3f,
         tokens: Vec<LanguageTokenId>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self { utterance_id, source_kind: UtteranceSourceKind::Player, addressee, source_position, tokens };
-        value.validate_contract()?;
-        Ok(value)
+    ) -> ContractResult<Self> {
+        Self { utterance_id, source_kind: UtteranceSourceKind::Player, addressee, source_position, tokens }.validated()
     }
 }
 
 impl Validate for PlayerUtterance {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.source_kind != UtteranceSourceKind::Player
-            || self.tokens.is_empty()
-            || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
-            || self.tokens.iter().any(|token| token.raw() == 0)
-        {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        if let Some(addressee) = self.addressee {
-            addressee.validate()?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.source_kind != UtteranceSourceKind::Player
+                || self.tokens.is_empty()
+                || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
+                || self.tokens.iter().any(|t| t.raw() == 0),
+            ContractError::InvalidPerceptionFrame
+        );
+        if let Some(a) = self.addressee {
+            a.validate()?;
         }
         self.source_position.validate()?;
         Ok(())
@@ -155,23 +129,20 @@ pub struct SurfaceTokenBinding {
 }
 
 impl SurfaceTokenBinding {
-    pub fn try_new(surface: impl Into<String>, token: LanguageTokenId) -> Result<Self, ScaffoldContractError> {
-        let value = Self { surface: surface.into().trim().to_lowercase(), token };
-        value.validate_contract()?;
-        Ok(value)
+    pub fn try_new(surface: impl Into<String>, token: LanguageTokenId) -> ContractResult<Self> {
+        Self { surface: surface.into().trim().to_lowercase(), token }.validated()
     }
 }
 
 impl Validate for SurfaceTokenBinding {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.surface.is_empty()
-            || self.surface.chars().count() > 64
-            || self.surface.chars().any(char::is_whitespace)
-            || self.token.raw() == 0
-        {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.surface.is_empty()
+                || self.surface.chars().count() > 64
+                || self.surface.chars().any(char::is_whitespace)
+                || self.token.raw() == 0,
+            ContractError::InvalidPerceptionFrame,
+        )
     }
 }
 
@@ -196,10 +167,8 @@ impl SpeechTranslationRequest {
         addressee: Option<OrganismId>,
         input: SpeechTranslationInput,
         known_bindings: Vec<SurfaceTokenBinding>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self { utterance_id, addressee, input, known_bindings };
-        value.validate_contract()?;
-        Ok(value)
+    ) -> ContractResult<Self> {
+        Self { utterance_id, addressee, input, known_bindings }.validated()
     }
     pub fn raw_tokens(&self) -> Vec<LanguageTokenId> {
         match &self.input {
@@ -210,35 +179,29 @@ impl SpeechTranslationRequest {
 }
 
 impl Validate for SpeechTranslationRequest {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if let Some(addressee) = self.addressee {
-            addressee.validate()?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        let err = ContractError::InvalidPerceptionFrame;
+        if let Some(a) = self.addressee {
+            a.validate()?;
         }
-        if self.known_bindings.len() > SPEECH_TRANSLATION_MAX_BINDINGS {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
+        bail_if!(self.known_bindings.len() > SPEECH_TRANSLATION_MAX_BINDINGS, err);
+        for b in &self.known_bindings {
+            b.validate_contract()?;
         }
-        for binding in &self.known_bindings {
-            binding.validate_contract()?;
-        }
-        let unique_surfaces =
-            self.known_bindings.iter().map(|binding| binding.surface.as_str()).collect::<BTreeSet<_>>();
-        if unique_surfaces.len() != self.known_bindings.len() {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
+        let unique: BTreeSet<&str> = self.known_bindings.iter().map(|b| b.surface.as_str()).collect();
+        bail_if!(unique.len() != self.known_bindings.len(), err);
         match &self.input {
             SpeechTranslationInput::PlayerText { text } => {
-                let length = text.chars().count();
-                if length == 0 || length > SPEECH_TRANSLATION_MAX_SURFACE_CHARS {
-                    return Err(ScaffoldContractError::InvalidPerceptionFrame);
-                }
+                let len = text.chars().count();
+                bail_if!(len == 0 || len > SPEECH_TRANSLATION_MAX_SURFACE_CHARS, err);
             }
             SpeechTranslationInput::CreatureTokens { tokens } => {
-                if tokens.is_empty()
-                    || tokens.len() > usize::from(LanguageCodebookV1::MAX_GENERATED_TOKENS)
-                    || tokens.iter().any(|token| token.raw() == 0)
-                {
-                    return Err(ScaffoldContractError::InvalidPerceptionFrame);
-                }
+                bail_if!(
+                    tokens.is_empty()
+                        || tokens.len() > usize::from(LanguageCodebookV1::MAX_GENERATED_TOKENS)
+                        || tokens.iter().any(|t| t.raw() == 0),
+                    err
+                );
             }
         }
         Ok(())
@@ -266,26 +229,26 @@ pub struct SpeechTranslationReceipt {
 }
 
 impl Validate for SpeechTranslationReceipt {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if let Some(addressee) = self.addressee {
-            addressee.validate()?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        if let Some(a) = self.addressee {
+            a.validate()?;
         }
-        if self.literal_tokens.is_empty()
-            || self.literal_tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
-            || self.literal_tokens.iter().any(|token| token.raw() == 0)
-            || self.novel_tokens.len() > self.literal_tokens.len()
-            || self.novel_tokens.iter().any(|novel| {
-                novel.surface.trim().is_empty()
-                    || novel.surface.chars().count() > 64
-                    || !self.literal_tokens.contains(&novel.token)
-            })
-            || self.literal_text.trim().is_empty()
-            || self.rendered_text.trim().is_empty()
-            || self.model_identity.trim().is_empty()
-            || self.model_identity.chars().count() > 128
-        {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
+        bail_if!(
+            self.literal_tokens.is_empty()
+                || self.literal_tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
+                || self.literal_tokens.iter().any(|t| t.raw() == 0)
+                || self.novel_tokens.len() > self.literal_tokens.len()
+                || self.novel_tokens.iter().any(|n| {
+                    n.surface.trim().is_empty()
+                        || n.surface.chars().count() > 64
+                        || !self.literal_tokens.contains(&n.token)
+                })
+                || self.literal_text.trim().is_empty()
+                || self.rendered_text.trim().is_empty()
+                || self.model_identity.trim().is_empty()
+                || self.model_identity.chars().count() > 128,
+            ContractError::InvalidPerceptionFrame
+        );
         Confidence::new(self.confidence.raw())?;
         Ok(())
     }
@@ -296,6 +259,29 @@ pub struct SpeechMotorPayload {
     pub speech_act: SpeechActKind,
     pub tokens: Vec<LanguageTokenId>,
     pub confidence: Confidence,
+}
+
+impl SpeechMotorPayload {
+    pub fn try_new(
+        speech_act: SpeechActKind,
+        tokens: Vec<LanguageTokenId>,
+        confidence: Confidence,
+    ) -> ContractResult<Self> {
+        Self { speech_act, tokens, confidence }.validated()
+    }
+}
+
+impl Validate for SpeechMotorPayload {
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.tokens.is_empty()
+                || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_GENERATED_TOKENS)
+                || self.tokens.iter().any(|t| t.raw() == 0),
+            ContractError::InvalidDecisionEvidence
+        );
+        Confidence::new(self.confidence.raw())?;
+        Ok(())
+    }
 }
 
 pub const LANGUAGE_GROUNDING_LEDGER_CAPACITY: usize = 64;
@@ -325,12 +311,10 @@ pub struct UtteranceGroundingReceiptV2 {
 }
 
 fn material_signature(slot: &GroundedObjectSlotV1) -> [u8; 3] {
-    slot.material.map(|component| (component.clamp(0.0, 1.0) * 255.0).round() as u8)
+    slot.material.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 impl UtteranceGroundingReceiptV2 {
-    // Same bounded wire fields and ledger. V2 is strictly teacher/peer evidence.
-    // V3 denotes a player's audible alias confirmed by this listener's own contact.
     const PLAYER_CONTACT_V3: u16 = 3;
 
     pub fn try_from_sealed(
@@ -338,7 +322,7 @@ impl UtteranceGroundingReceiptV2 {
         utterance_id: UtteranceId,
         sequence_position: u8,
         target_entity: WorldEntityId,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::from_sealed_observation(
             patch,
             utterance_id,
@@ -354,54 +338,47 @@ impl UtteranceGroundingReceiptV2 {
         sequence_position: u8,
         target_entity: WorldEntityId,
         schema_version: u16,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
+        let err = ContractError::InvalidDecisionEvidence;
         patch.validate_contract()?;
-        if patch.decision().selected_action.target_entity != Some(target_entity) {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        bail_if!(patch.decision().selected_action.target_entity != Some(target_entity), err);
         let neural = patch.decision().neural_evidence()?;
         let frame = patch.pre_action().perception();
-        let selected = frame
-            .candidates()
-            .get(usize::from(neural.candidate_index))
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        if selected.action_id != patch.decision().selected_action.action_id
-            || selected.target.entity != Some(target_entity)
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        let CandidateObservationRef::ObjectSlot(slot_index) = selected.observation else {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        };
+        let selected = frame.candidates().get(usize::from(neural.candidate_index)).ok_or(err)?;
+        bail_if!(
+            selected.action_id != patch.decision().selected_action.action_id
+                || selected.target.entity != Some(target_entity),
+            err
+        );
+        let CandidateObservationRef::ObjectSlot(slot_index) = selected.observation else { return Err(err) };
         let slot = frame
             .grounded_object_slots()
             .get(usize::from(slot_index))
-            .filter(|slot| slot.slot_index == slot_index)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+            .filter(|s| s.slot_index == slot_index)
+            .ok_or(err)?;
         let mut matches = frame
             .sensory()
             .language_context
             .heard_tokens
             .iter()
             .flatten()
-            .filter(|heard| heard.utterance_id == utterance_id && heard.sequence_position == sequence_position);
-        let heard = matches.next().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        if matches.next().is_some() || heard.addressee != Some(patch.header().organism_id) || heard.token_id == 0 {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+            .filter(|h| h.utterance_id == utterance_id && h.sequence_position == sequence_position);
+        let heard = matches.next().ok_or(err)?;
+        bail_if!(
+            matches.next().is_some() || heard.addressee != Some(patch.header().organism_id) || heard.token_id == 0,
+            err
+        );
         if schema_version == Self::PLAYER_CONTACT_V3 {
-            if !player_alias_contact(patch, heard, selected, slot) {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-        } else if heard.source_kind == UtteranceSourceKind::Player
-            || !patch.outcome().success
-            || patch.outcome().physical.target_entity != Some(target_entity)
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            bail_if!(!player_alias_contact(patch, heard, selected, slot), err);
+        } else {
+            bail_if!(
+                heard.source_kind == UtteranceSourceKind::Player
+                    || !patch.outcome().success
+                    || patch.outcome().physical.target_entity != Some(target_entity),
+                err
+            );
         }
-        let token = LanguageTokenId::new(
-            u16::try_from(heard.token_id).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
-        )?;
+        let token = LanguageTokenId::new(u16::try_from(heard.token_id).map_err(|_| err)?)?;
         let receipt = Self {
             schema_version,
             organism_id: patch.header().organism_id,
@@ -424,17 +401,17 @@ impl UtteranceGroundingReceiptV2 {
         receipt.validate_contract()?;
         Ok(receipt)
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_contract(&self) -> ContractResult<()> {
         self.organism_id.validate()?;
         self.sequence_id.validate()?;
         self.target_entity.validate()?;
         self.tracked_target.validate()?;
         self.selected_action_id.validate()?;
-        if let Some(speaker) = self.speaker_id {
-            speaker.validate()?;
+        if let Some(s) = self.speaker_id {
+            s.validate()?;
         }
-        if let Some(source) = self.source_entity {
-            source.validate()?;
+        if let Some(s) = self.source_entity {
+            s.validate()?;
         }
         let valid_source = match self.source_kind {
             UtteranceSourceKind::Player => {
@@ -447,22 +424,19 @@ impl UtteranceGroundingReceiptV2 {
             }
             _ => self.schema_version == UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
         };
-        if !valid_source
-            || (self.source_kind == UtteranceSourceKind::Creature && self.speaker_id.is_none())
-            || self.token.raw() == 0
-            || (self.alias_material.is_some() && !(129..=192).contains(&self.token.raw()))
-            || self.frame_digest.0 == [0; 4]
-            || self.outcome_tick < self.exposure_tick
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Ok(())
+        crate::reject_if(
+            !valid_source
+                || (self.source_kind == UtteranceSourceKind::Creature && self.speaker_id.is_none())
+                || self.token.raw() == 0
+                || (self.alias_material.is_some() && !(129..=192).contains(&self.token.raw()))
+                || self.frame_digest.0 == [0; 4]
+                || self.outcome_tick < self.exposure_tick,
+            ContractError::InvalidDecisionEvidence,
+        )
     }
 }
 
-/// Only physical co-occurrence is evidence. The Hand's world-space sound
-/// origin must coincide with one uniquely observed object, and the listener
-/// must have independently succeeded in touching or consuming that very object.
+/// Only physical co-occurrence is evidence.
 fn player_alias_contact(
     patch: &ExperiencePatch,
     alias: &crate::HeardToken,
@@ -474,28 +448,27 @@ fn player_alias_contact(
         || selected.target.position != Some(alias.source_position)
         || slot.confidence.raw() <= 0.0
         || selected.sensor_confidence.raw() <= 0.0
-        || frame.candidates().iter().any(|other| {
-            other.target.position == selected.target.position && other.target.entity != selected.target.entity
-        })
+        || frame
+            .candidates()
+            .iter()
+            .any(|o| o.target.position == selected.target.position && o.target.entity != selected.target.entity)
     {
         return false;
     }
-    // A bare name may just be a call. Require context before the alias,
-    // one addressed utterance, one novel code and no negative polarity.
     let words = &frame.sensory().language_context.heard_tokens;
     if alias.sequence_position == 0
-        || !words.iter().flatten().enumerate().all(|(index, word)| {
-            word.utterance_id == alias.utterance_id
-                && usize::from(word.sequence_position) == index
-                && word.source_kind == UtteranceSourceKind::Player
-                && word.speaker_id.is_none()
-                && word.teacher_channel.is_none()
-                && word.source_entity.is_none()
-                && word.addressee == alias.addressee
-                && word.source_position == alias.source_position
-                && word.confidence.raw() > 0.0
-                && (word.sequence_position == alias.sequence_position || !(129..=192).contains(&word.token_id))
-                && crate::CREATURE_ENGLISH_ROLE_MASKS[word.token_id as usize] & 0x10 == 0
+        || !words.iter().flatten().enumerate().all(|(i, w)| {
+            w.utterance_id == alias.utterance_id
+                && usize::from(w.sequence_position) == i
+                && w.source_kind == UtteranceSourceKind::Player
+                && w.speaker_id.is_none()
+                && w.teacher_channel.is_none()
+                && w.source_entity.is_none()
+                && w.addressee == alias.addressee
+                && w.source_position == alias.source_position
+                && w.confidence.raw() > 0.0
+                && (w.sequence_position == alias.sequence_position || !(129..=192).contains(&w.token_id))
+                && crate::CREATURE_ENGLISH_ROLE_MASKS[w.token_id as usize] & 0x10 == 0
         })
     {
         return false;
@@ -503,13 +476,11 @@ fn player_alias_contact(
     let command = &patch.decision().selected_action;
     let outcome = patch.outcome();
     let physical = if let Some(joint) = &outcome.joint {
-        let Some(channel) = crate::experience::representative_joint_channel_outcome(command, joint) else {
-            return false;
-        };
-        if !channel.execution_evidence.is_some_and(|e| e.succeeded) {
+        let Some(ch) = crate::experience::representative_joint_channel_outcome(command, joint) else { return false };
+        if !ch.execution_evidence.is_some_and(|e| e.succeeded) {
             return false;
         }
-        channel.physical
+        ch.physical
     } else {
         if !outcome.success {
             return false;
@@ -528,8 +499,7 @@ pub struct LanguageGroundingEntry {
     pub successful_outcomes: u32,
 }
 
-/// Bounded, non-authoritative associations observed only from sealed life
-/// experience. Its recalled associations are sensory evidence, not actions.
+/// Bounded, non-authoritative associations observed only from sealed life experience.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageGroundingLedger {
     last_sequence_id: u64,
@@ -541,18 +511,9 @@ pub struct LanguageGroundingLedger {
 }
 
 impl LanguageGroundingLedger {
-    pub fn entries(&self) -> &[LanguageGroundingEntry] {
-        &self.entries
-    }
-    pub const fn last_sequence_id(&self) -> u64 {
-        self.last_sequence_id
-    }
-    pub fn utterance_receipts_v2(&self) -> &[UtteranceGroundingReceiptV2] {
-        &self.utterance_receipts_v2
-    }
+    copy_getters! { last_sequence_id: u64 }
+    slice_getters! { entries: &[LanguageGroundingEntry], utterance_receipts_v2: &[UtteranceGroundingReceiptV2] }
 
-    /// Recalled material similarity for a newly heard alias. An association is
-    /// scoped to its observing life and cannot be activated by its own lesson.
     pub fn alias_material_match(
         &self,
         context: &LanguageContextSnapshot,
@@ -568,56 +529,55 @@ impl LanguageGroundingLedger {
                 if !(129..=192).contains(&word.token_id) {
                     return None;
                 }
-                let known = self.utterance_receipts_v2.iter().rev().find(|receipt| {
-                    u32::from(receipt.token.raw()) == word.token_id
-                        && receipt.utterance_id != word.utterance_id
-                        && receipt.outcome_tick < tick
-                        && receipt.alias_material.is_some()
+                let known = self.utterance_receipts_v2.iter().rev().find(|r| {
+                    u32::from(r.token.raw()) == word.token_id
+                        && r.utterance_id != word.utterance_id
+                        && r.outcome_tick < tick
+                        && r.alias_material.is_some()
                 })?;
-                let wanted = known.alias_material?;
-                let delta: u16 = wanted.iter().zip(observed).map(|(a, b)| u16::from(a.abs_diff(b))).sum();
+                let delta: u16 =
+                    known.alias_material?.iter().zip(observed).map(|(a, b)| u16::from(a.abs_diff(b))).sum();
                 Some((1.0 - f32::from(delta) / 96.0).max(0.0) * word.confidence.raw())
             })
             .fold(0.0, f32::max)
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.entries.len() > LANGUAGE_GROUNDING_LEDGER_CAPACITY
-            || self.utterance_receipts_v2.len() > LANGUAGE_GROUNDING_LEDGER_CAPACITY
-            || (!self.entries.is_empty() && self.last_grounding_v2_sequence_id == 0)
-            || (!self.utterance_receipts_v2.is_empty() && self.last_grounding_v2_sequence_id == 0)
-            || self.entries.iter().any(|entry| {
-                entry.token.raw() == 0 || entry.exposures == 0 || entry.successful_outcomes > entry.exposures
-            })
-            || self
-                .entries
-                .windows(2)
-                .any(|pair| (pair[0].token.raw(), pair[0].action.raw()) >= (pair[1].token.raw(), pair[1].action.raw()))
-            || self.utterance_receipts_v2.iter().any(|receipt| receipt.validate_contract().is_err())
-            || self.utterance_receipts_v2.windows(2).any(|pair| pair[0].sequence_id.raw() >= pair[1].sequence_id.raw())
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.entries.len() > LANGUAGE_GROUNDING_LEDGER_CAPACITY
+                || self.utterance_receipts_v2.len() > LANGUAGE_GROUNDING_LEDGER_CAPACITY
+                || ((!self.entries.is_empty() || !self.utterance_receipts_v2.is_empty())
+                    && self.last_grounding_v2_sequence_id == 0)
+                || self
+                    .entries
+                    .iter()
+                    .any(|e| e.token.raw() == 0 || e.exposures == 0 || e.successful_outcomes > e.exposures)
+                || self
+                    .entries
+                    .windows(2)
+                    .any(|p| (p[0].token.raw(), p[0].action.raw()) >= (p[1].token.raw(), p[1].action.raw()))
+                || self.utterance_receipts_v2.iter().any(|r| r.validate_contract().is_err())
+                || self.utterance_receipts_v2.windows(2).any(|p| p[0].sequence_id.raw() >= p[1].sequence_id.raw()),
+            ContractError::InvalidMemoryQuery,
+        )
     }
-    pub fn observe_grounding_v2(&mut self, receipt: UtteranceGroundingReceiptV2) -> Result<(), ScaffoldContractError> {
-        if receipt.schema_version != UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+    pub fn observe_grounding_v2(&mut self, receipt: UtteranceGroundingReceiptV2) -> ContractResult<()> {
+        bail_if!(
+            receipt.schema_version != UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
+            ContractError::InvalidDecisionEvidence
+        );
         self.record_grounding(receipt)
     }
-    fn record_grounding(&mut self, receipt: UtteranceGroundingReceiptV2) -> Result<(), ScaffoldContractError> {
+    fn record_grounding(&mut self, receipt: UtteranceGroundingReceiptV2) -> ContractResult<()> {
         receipt.validate_contract()?;
         let sequence = receipt.sequence_id.raw();
-        if sequence <= self.last_grounding_v2_sequence_id
-            || self.utterance_receipts_v2.len() == LANGUAGE_GROUNDING_LEDGER_CAPACITY
-        {
-            return Err(ScaffoldContractError::LearningReplayRejected);
-        }
+        bail_if!(
+            sequence <= self.last_grounding_v2_sequence_id
+                || self.utterance_receipts_v2.len() == LANGUAGE_GROUNDING_LEDGER_CAPACITY,
+            ContractError::LearningReplayRejected
+        );
         self.last_grounding_v2_sequence_id = sequence;
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.token == receipt.token && entry.action == receipt.selected_action)
+        if let Some(entry) =
+            self.entries.iter_mut().find(|e| e.token == receipt.token && e.action == receipt.selected_action)
         {
             entry.exposures = entry.exposures.saturating_add(1);
             entry.successful_outcomes = entry.successful_outcomes.saturating_add(1);
@@ -627,9 +587,9 @@ impl LanguageGroundingLedger {
                     .entries
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, entry)| (entry.exposures, entry.token.raw(), entry.action.raw()))
-                    .map(|(index, _)| index)
-                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                    .min_by_key(|(_, e)| (e.exposures, e.token.raw(), e.action.raw()))
+                    .map(|(i, _)| i)
+                    .ok_or(ContractError::InvalidMemoryQuery)?;
                 self.entries.remove(eviction);
             }
             self.entries.push(LanguageGroundingEntry {
@@ -638,24 +598,19 @@ impl LanguageGroundingLedger {
                 exposures: 1,
                 successful_outcomes: 1,
             });
-            self.entries.sort_by_key(|entry| (entry.token.raw(), entry.action.raw()));
+            self.entries.sort_by_key(|e| (e.token.raw(), e.action.raw()));
         }
         self.utterance_receipts_v2.push(receipt);
         self.validate_contract()
     }
-    pub fn observe_sealed(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
+    pub fn observe_sealed(&mut self, patch: &ExperiencePatch) -> ContractResult<()> {
         patch.validate_contract()?;
         self.observe_sealed_runtime(patch)
     }
-    pub fn observe_sealed_runtime(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
+    pub fn observe_sealed_runtime(&mut self, patch: &ExperiencePatch) -> ContractResult<()> {
         let sequence = patch.header().sequence_id.raw();
-        if sequence <= self.last_sequence_id {
-            return Err(ScaffoldContractError::LearningReplayRejected);
-        }
+        bail_if!(sequence <= self.last_sequence_id, ContractError::LearningReplayRejected);
         self.last_sequence_id = sequence;
-        // Only an addressed alias coupled to a paid, successful
-        // grounded choice enters the acquired ledger. The same receipt
-        // validation is shared with independently audited exposures.
         if let Some(target) = patch.decision().selected_action.target_entity {
             let receipt = patch
                 .pre_action()
@@ -665,10 +620,10 @@ impl LanguageGroundingLedger {
                 .heard_tokens
                 .iter()
                 .flatten()
-                .filter(|heard| (129..=192).contains(&heard.token_id))
-                .find_map(|heard| {
-                    let schema_version = if heard.source_kind == UtteranceSourceKind::Player {
-                        if self.utterance_receipts_v2.iter().any(|r| r.utterance_id == heard.utterance_id) {
+                .filter(|h| (129..=192).contains(&h.token_id))
+                .find_map(|h| {
+                    let schema_version = if h.source_kind == UtteranceSourceKind::Player {
+                        if self.utterance_receipts_v2.iter().any(|r| r.utterance_id == h.utterance_id) {
                             return None;
                         }
                         UtteranceGroundingReceiptV2::PLAYER_CONTACT_V3
@@ -677,8 +632,8 @@ impl LanguageGroundingLedger {
                     };
                     UtteranceGroundingReceiptV2::from_sealed_observation(
                         patch,
-                        heard.utterance_id,
-                        heard.sequence_position,
+                        h.utterance_id,
+                        h.sequence_position,
                         target,
                         schema_version,
                     )
@@ -696,41 +651,6 @@ impl LanguageGroundingLedger {
         #[cfg(debug_assertions)]
         self.validate_contract()?;
         Ok(())
-    }
-}
-
-impl SpeechMotorPayload {
-    pub fn try_new(
-        speech_act: SpeechActKind,
-        tokens: Vec<LanguageTokenId>,
-        confidence: Confidence,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self { speech_act, tokens, confidence };
-        value.validate_contract()?;
-        Ok(value)
-    }
-}
-
-impl Validate for SpeechMotorPayload {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.tokens.is_empty()
-            || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_GENERATED_TOKENS)
-            || self.tokens.iter().any(|token| token.raw() == 0)
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Confidence::new(self.confidence.raw())?;
-        Ok(())
-    }
-}
-
-impl<'de> Deserialize<'de> for LanguageTokenId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = u16::deserialize(deserializer)?;
-        Self::new(raw).map_err(D::Error::custom)
     }
 }
 
@@ -765,23 +685,22 @@ impl SpeechActKind {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
-        match raw {
-            0 => Ok(Self::Declare),
-            1 => Ok(Self::Request),
-            2 => Ok(Self::Respond),
-            3 => Ok(Self::QueryWhat),
-            4 => Ok(Self::QueryWhy),
-            5 => Ok(Self::ExpressState),
-            6 => Ok(Self::Acknowledge),
-            7 => Ok(Self::Refuse),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
-        }
+    pub fn try_from_raw(raw: u8) -> ContractResult<Self> {
+        const ALL: [SpeechActKind; 8] = [
+            SpeechActKind::Declare,
+            SpeechActKind::Request,
+            SpeechActKind::Respond,
+            SpeechActKind::QueryWhat,
+            SpeechActKind::QueryWhy,
+            SpeechActKind::ExpressState,
+            SpeechActKind::Acknowledge,
+            SpeechActKind::Refuse,
+        ];
+        ALL.get(usize::from(raw)).copied().ok_or(ContractError::PhenotypeCompile)
     }
 }
 
-/// Frozen recurrent speech-head lane roles. The head emits one 8-bit token per
-/// recurrent decode step and stops after at most six steps.
+/// Frozen recurrent speech-head lane roles.
 pub struct SpeechDecoderLayoutV1;
 
 impl SpeechDecoderLayoutV1 {
@@ -798,9 +717,6 @@ impl SpeechDecoderLayoutV1 {
     pub const STOP_OUTPUT: u16 = 17;
     pub const RECURRENT_CONTROL_START: u16 = 18;
     pub const RECURRENT_CONTROL_COUNT: u16 = 14;
-    pub const fn speech_act_output(act: SpeechActKind) -> u16 {
-        Self::SPEECH_ACT_START + act.raw() as u16
-    }
 }
 
 validated_record! {
@@ -853,8 +769,6 @@ impl LanguageCodebookV1 {
         }
     }
 
-    /// Returns the stable content-neutral vocal symbol for a logical token.
-    /// Localized words and learned meanings are separate runtime bindings.
     pub fn pronounceable_symbol(&self, token: LanguageTokenId) -> String {
         const ONSETS: [&str; 16] = ["b", "d", "f", "g", "h", "j", "k", "l", "m", "n", "p", "r", "s", "t", "v", "z"];
         const RHYMES: [&str; 16] = [
@@ -867,17 +781,16 @@ impl LanguageCodebookV1 {
         let raw = usize::from(token.raw());
         format!("{}{}", ONSETS[raw / 16], RHYMES[raw % 16])
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != 1
-            || self.id != LanguageCodebookId(0x4C43_5631)
-            || self.code_count != Self::CODE_COUNT
-            || self.max_heard_tokens != Self::MAX_HEARD_TOKENS
-            || self.max_generated_tokens != Self::MAX_GENERATED_TOKENS
-            || self.canonical_digest != self.recompute_digest()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.schema_version != 1
+                || self.id != LanguageCodebookId(0x4C43_5631)
+                || self.code_count != Self::CODE_COUNT
+                || self.max_heard_tokens != Self::MAX_HEARD_TOKENS
+                || self.max_generated_tokens != Self::MAX_GENERATED_TOKENS
+                || self.canonical_digest != self.recompute_digest(),
+            ContractError::PhenotypeCompile,
+        )
     }
     fn recompute_digest(&self) -> Blake3Digest {
         let mut h = domain_hasher(CODEBOOK_DOMAIN);
@@ -886,7 +799,7 @@ impl LanguageCodebookV1 {
         h.write_u16(self.code_count);
         h.write_u8(self.max_heard_tokens);
         h.write_u8(self.max_generated_tokens);
-        for value in [
+        for v in [
             SpeechDecoderLayoutV1::SCHEMA_VERSION,
             SpeechDecoderLayoutV1::INPUT_WIDTH,
             SpeechDecoderLayoutV1::OUTPUT_WIDTH,
@@ -899,7 +812,7 @@ impl LanguageCodebookV1 {
             SpeechDecoderLayoutV1::RECURRENT_CONTROL_START,
             SpeechDecoderLayoutV1::RECURRENT_CONTROL_COUNT,
         ] {
-            h.write_u16(value);
+            h.write_u16(v);
         }
         h.write_u32(SpeechDecoderLayoutV1::MOTOR_SOURCE_OFFSET);
         h.write_u32(SpeechDecoderLayoutV1::MOTOR_TARGET_OFFSET);

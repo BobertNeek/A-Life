@@ -2,24 +2,24 @@
 mod field_camera;
 mod garden_survey;
 pub(super) mod island_map;
-#[cfg(feature = "gpu-runtime")]
 pub(super) mod native_close;
 pub(super) mod sanctuary;
 pub(super) mod settings_ui;
 use super::{
     parchment as paper,
     status_hud::{Control, HudInput},
-    ui_kit::set_display_if_changed,
+    ui_kit::{
+        self, paint_surface, set_a11y_desc, set_a11y_disabled, set_a11y_hidden, set_a11y_label, set_a11y_toggled,
+        set_display_shown, set_image_if_changed, set_inherited_vis, set_shown, set_text_if_changed, UiPointer,
+    },
     *,
 };
-use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
 use bevy::a11y::{AccessibilityNode, ActionRequest};
 use bevy::ecs::message::MessageCursor;
 use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use bevy::prelude::*;
 use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
-#[cfg(feature = "gpu-runtime")]
 pub(crate) use sanctuary::{breed_eligible, promote_breed, VerifiedEntry};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,6 +126,7 @@ const MAIN: [(Action, &str); 11] = [
     (Action::Garden, "Garden"),
     (Action::Quit, "Quit…"),
 ];
+
 #[derive(Component)]
 enum GardenLabel {
     Inline(Action),
@@ -168,7 +169,6 @@ const CONFIRM_LOAD: [(Action, &str); 2] = [(Action::CancelLoad, "Cancel"), (Acti
 const CONFIRM_QUIT: [(Action, &str); 3] =
     [(Action::Back, "Cancel"), (Action::Quit, "Save and quit"), (Action::DiscardAndQuit, "Quit without saving")];
 const QUIT_SAVING: [(Action, &str); 1] = [(Action::Back, "Stay in game")];
-const QUIT_PROGRESS: &str = "Saving your island…\nQualia will close when the save is complete.";
 const QUIT_FAILED: [(Action, &str); 3] = [
     (Action::Back, "Stay in game"),
     (Action::Quit, "Retry save and quit"),
@@ -178,6 +178,7 @@ const QUIT_STOPPED: [(Action, &str); 2] =
     [(Action::Back, "Keep window open"), (Action::DiscardAndQuit, "Quit without saving")];
 const STOPPED: [(Action, &str); 2] = [(Action::Quit, "Quit…"), (Action::Worlds, "Saved worlds")];
 const RECOVERY: [(Action, &str); 1] = [(Action::Back, "Back")];
+const QUIT_PROGRESS: &str = "Saving your island…\nQualia will close when the save is complete.";
 const STOPPED_WARNING: &str = "This session has stopped and can’t save.\nQuitting loses changes since the last save.";
 const STOPPED_NOTICE: &str = "This session has stopped.\nCheck your saved worlds before quitting.";
 const RECOVERY_NOTICE: &str = "Checking saved worlds…";
@@ -189,7 +190,6 @@ enum LoadPhase {
     #[default]
     Idle,
     Confirming,
-    #[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only a live runtime queues loads."))]
     Queued,
     Applying,
 }
@@ -197,7 +197,6 @@ enum LoadPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadAvailability {
     Ready,
-    #[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only a live runtime publishes checkpoints."))]
     Busy,
     Unavailable,
 }
@@ -214,34 +213,27 @@ impl LoadAvailability {
 #[derive(Debug, Default)]
 struct InputOutcome {
     opening: bool,
-    #[cfg(feature = "gpu-runtime")]
     first_play: bool,
     discard_and_quit: bool,
     resume: Option<bool>,
     load_error: Option<&'static str>,
 }
 
-#[cfg(feature = "gpu-runtime")]
 enum QuitRequest {
     DrainOpening,
     VerifyOpening(bevy::tasks::Task<sanctuary::OpeningSave>),
     Checkpoint { destination: PathBuf, tick: alife_core::Tick },
 }
 
-#[cfg(any(feature = "gpu-runtime", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuitPersistence {
-    #[cfg(feature = "gpu-runtime")]
     Active,
     Idle,
     Stopped,
 }
 
-#[cfg(feature = "gpu-runtime")]
 impl QuitPersistence {
     fn observe(runtime: Option<&crate::GpuLiveBrainRuntime>) -> Self {
-        // Update only runs after the live worker returns the runtime. A missing
-        // owner here cannot accept another request, even if a prior save completed.
         let Some(rt) = runtime else { return Self::Stopped };
         if rt.persistence_failed_for_shutdown() || rt.session_authority().ensure_neural_actions_available().is_err() {
             Self::Stopped
@@ -253,9 +245,8 @@ impl QuitPersistence {
     }
 }
 
-/// Only the opening menu can leave an untouched launcher save alone. A
-/// paused rename, care action or world edit can leave the tick unchanged.
-#[cfg(feature = "gpu-runtime")]
+/// Only the opening menu can leave an untouched launcher save alone. A paused rename,
+/// care action or world edit can leave the tick unchanged.
 struct OpeningWorld {
     destination: String,
     recheck_save: bool,
@@ -264,20 +255,18 @@ struct OpeningWorld {
     with_launch_limit: Option<alife_world::HeadlessWorldSignatureDigest>,
 }
 
-#[cfg(feature = "gpu-runtime")]
 impl OpeningWorld {
     fn capture(world: &World) -> Option<Self> {
-        let owner = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?;
+        let owner = world.get_non_send::<BrainRuntime>()?;
         let live = owner.runtime.world();
-        let initial = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
+        let initial = &world.get_resource::<PresentationFrames>()?.current;
         if !matches!(owner.runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Idle)
             || initial.authoritative_world_tick != live.tick()
             || !initial.objects().eq(live.object_snapshot_map().values())
         {
             return None;
         }
-        // First input follows the automatic artwork seeding. The applied
-        // hatch limit is projected later that frame, without player input.
+        // First input follows automatic artwork seeding; hatch limit projects later that frame.
         let with_launch_limit =
             world.get_resource::<super::settings_runtime::PlayerSettingsState>().and_then(|settings| {
                 let limit = settings.applied.gameplay.island_hatch_limit;
@@ -289,27 +278,26 @@ impl OpeningWorld {
                 projected.canonical_signature_digest().ok()
             });
         Some(Self {
-            destination: world.get_resource::<Fvr05ProductionUxStateResource>()?.settings.runtime_save_path.clone(),
+            destination: world.get_resource::<PlayState>()?.settings.runtime_save_path.clone(),
             recheck_save: false,
-            mode: world.get_resource::<ProductionGpuBrainTickScheduleResource>()?.run_mode(),
+            mode: world.get_resource::<BrainTickSchedule>()?.run_mode(),
             signature: live.canonical_signature_digest().ok()?,
             with_launch_limit,
         })
     }
 
     fn unchanged(&self, world: &World) -> bool {
-        let Some(owner) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return false };
+        let Some(owner) = world.get_non_send::<BrainRuntime>() else { return false };
         let runtime = &owner.runtime;
-        let ux = world.resource::<Fvr05ProductionUxStateResource>();
-        self.destination == ux.settings.runtime_save_path
+        self.destination == world.resource::<PlayState>().settings.runtime_save_path
             && matches!(runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Idle)
             && world
-                .get_resource::<ProductionGpuBrainTickScheduleResource>()
+                .get_resource::<BrainTickSchedule>()
                 .is_some_and(|s| s.is_paused() && !s.performance_failed() && s.run_mode() == self.mode)
             && runtime
                 .world()
                 .canonical_signature_digest()
-                .is_ok_and(|current| current == self.signature || Some(current) == self.with_launch_limit)
+                .is_ok_and(|cur| cur == self.signature || Some(cur) == self.with_launch_limit)
     }
 }
 
@@ -317,7 +305,6 @@ impl OpeningWorld {
 pub(super) struct SelectedSave {
     pub(super) path: PathBuf,
     prompt: String,
-    #[cfg(feature = "gpu-runtime")]
     pub(super) digest: crate::GpuSaveManifestDigest,
 }
 
@@ -331,9 +318,6 @@ pub(crate) struct MenuState {
     conversation_capture: bool,
     release_gate: bool,
     initialized: bool,
-    // Presentation is independent of whether the opening save is eligible
-    // for the untouched-world quit path.
-    #[cfg(feature = "gpu-runtime")]
     nursery_intro: bool,
     selected: usize,
     map_pins: Vec<island_map::Pin>,
@@ -354,14 +338,10 @@ pub(crate) struct MenuState {
     garden_action: Option<Action>,
     sanctuary_rows: Vec<(Action, &'static str)>,
     sanctuary_busy: bool,
-    // Retain the offered pointer across Worlds, Back and cancelled loads.
     offered_save: Option<(PathBuf, bool)>,
     pub(super) slot_to_load: Option<SelectedSave>,
-    #[cfg(feature = "gpu-runtime")]
     opening_world: Option<OpeningWorld>,
-    #[cfg(feature = "gpu-runtime")]
     quit: Option<QuitRequest>,
-    #[cfg(feature = "gpu-runtime")]
     native_close_requested: bool,
 }
 
@@ -376,10 +356,8 @@ impl MenuState {
         self.resume_on_close = false;
         self.external_pause = true;
     }
-    #[cfg(feature = "gpu-runtime")]
     pub(super) fn note_loaded_pause(&mut self, saved_paused: bool) {
         self.offered_save = None;
-        // Creating a new island also passes through the load screen.
         self.nursery_intro = self.load_phase == LoadPhase::Applying && self.load_origin == Screen::NewWorld;
         self.opening_world = None;
         if self.screen != Screen::Closed && !self.external_pause {
@@ -398,7 +376,6 @@ impl MenuState {
     }
     fn close(&mut self, play: bool) -> bool {
         self.quitting_with_draft = false;
-        #[cfg(feature = "gpu-runtime")]
         {
             self.nursery_intro = false;
             self.opening_world = None;
@@ -408,54 +385,48 @@ impl MenuState {
         self.pending = None;
         self.load_phase = LoadPhase::Idle;
         self.pointer_confirm_armed = false;
+        self.release_gate = true;
+        self.captured = true;
         if play {
             self.external_pause = false;
         }
-        self.release_gate = true;
-        self.captured = true;
         resume
     }
+    fn enter(&mut self, screen: Screen) {
+        (self.screen, self.selected) = (screen, 0);
+    }
     fn back(&mut self) {
-        self.screen = Screen::Main;
-        self.selected = 0;
+        self.enter(Screen::Main);
+    }
+    fn reset_gate(&mut self, selected: usize) {
+        (self.selected, self.pointer_confirm_armed, self.release_gate) = (selected, false, true);
     }
     fn confirm_delete(&mut self) {
         self.delete_origin = self.screen;
         self.screen = Screen::ConfirmDelete;
-        self.selected = 1;
-        self.pointer_confirm_armed = false;
-        self.release_gate = true;
+        self.reset_gate(1);
     }
     fn finish_delete(&mut self) {
         self.screen = self.delete_origin;
-        self.selected = 0;
-        self.pointer_confirm_armed = false;
-        self.release_gate = true;
+        self.reset_gate(0);
     }
-    #[cfg(feature = "gpu-runtime")]
     fn wait_for_quit(&mut self, destination: PathBuf, tick: alife_core::Tick) {
         self.quit = Some(QuitRequest::Checkpoint { destination, tick });
         self.show_quit_screen(Screen::QuitSaving);
     }
     fn show_quit_screen(&mut self, screen: Screen) {
         self.screen = screen;
-        self.selected = 0;
         self.pending = None;
         self.captured = true;
         self.conversation_capture = false;
-        self.pointer_confirm_armed = false;
-        self.release_gate = true;
+        self.reset_gate(0);
     }
-    #[cfg(any(feature = "gpu-runtime", test))]
-    fn quit_failed(&mut self, ux: &mut Fvr05ProductionUxStateResource, persistence: QuitPersistence, message: String) {
+    fn quit_failed(&mut self, ux: &mut PlayState, persistence: QuitPersistence, message: String) {
         eprintln!("Save on quit failed: {message}");
-        #[cfg(feature = "gpu-runtime")]
         {
             self.quit = None;
             ux.manual_save_rejected = true;
         }
-        // The ordinary save banner is hidden behind the quit dialog.
-        // Keep the reason tied to the same request even if a prior save finishes.
         self.quit_failure_heading = if super::save_feedback::out_of_space(&message) {
             Some("Free disk space, then try again.\nQuitting now loses unsaved changes.")
         } else if super::save_feedback::file_busy(&message) {
@@ -508,20 +479,16 @@ impl MenuState {
         }
         self.screen = Screen::ConfirmLoad;
         self.load_phase = LoadPhase::Confirming;
-        self.selected = 0;
         self.pending = None;
-        self.release_gate = true;
-        self.pointer_confirm_armed = false;
         self.captured = true;
+        self.reset_gate(0);
         true
     }
     fn cancel_load(&mut self) -> Option<bool> {
         self.slot_to_load = None;
         self.pending = None;
         self.load_phase = LoadPhase::Idle;
-        self.pointer_confirm_armed = false;
-        self.release_gate = true;
-        self.selected = 0;
+        self.reset_gate(0);
         if self.load_origin == Screen::Closed {
             Some(self.close(false))
         } else {
@@ -529,22 +496,18 @@ impl MenuState {
             None
         }
     }
-    #[cfg(feature = "gpu-runtime")]
     fn queue_confirmed_load(&mut self, availability: LoadAvailability) -> bool {
         if self.screen != Screen::ConfirmLoad || self.load_phase != LoadPhase::Confirming || self.release_gate {
             return false;
         }
         if availability != LoadAvailability::Ready {
-            self.selected = 0;
-            self.pointer_confirm_armed = false;
-            self.release_gate = true;
+            self.reset_gate(0);
             return false;
         }
         self.load_phase = LoadPhase::Queued;
         self.pending = None;
         true
     }
-    #[cfg(feature = "gpu-runtime")]
     pub(super) fn begin_load_application(&mut self, available: bool) -> bool {
         if self.screen != Screen::ConfirmLoad || self.load_phase != LoadPhase::Queued {
             return false;
@@ -556,20 +519,17 @@ impl MenuState {
         self.load_phase = LoadPhase::Applying;
         true
     }
-    #[cfg(feature = "gpu-runtime")]
     pub(super) fn finish_load(&mut self) {
         self.slot_to_load = None;
         self.load_phase = LoadPhase::Idle;
         self.pending = None;
-        self.pointer_confirm_armed = false;
-        self.release_gate = true;
+        self.reset_gate(0);
         self.back();
     }
     fn menu_input_blocked(&self) -> bool {
         self.screen != Screen::QuitSaving && self.busy()
     }
     fn busy(&self) -> bool {
-        #[cfg(feature = "gpu-runtime")]
         if self.quit.is_some() {
             return true;
         }
@@ -659,8 +619,7 @@ impl MenuState {
         let mut outcome = InputOutcome::default();
         self.plate_action = None;
         self.garden_action = None;
-        let accessible_action = self.accessible_action.take();
-        let accessible_focus = self.accessible_focus.take();
+        let (accessible_action, accessible_focus) = (self.accessible_action.take(), self.accessible_focus.take());
         let gated = self.release_gate;
         if gated && !left_down && keyboard.get_pressed().next().is_none() {
             self.release_gate = false;
@@ -674,10 +633,7 @@ impl MenuState {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
         }
-        #[cfg(feature = "gpu-runtime")]
         if self.native_close_requested && !self.busy() {
-            // The OS can ask to close while focus is elsewhere or a modal owns the keyboard.
-            // Closing is only a request. Only an explicit Save and quit queues a write.
             self.native_close_requested = false;
             if self.screen.stopped() {
                 self.show_quit_screen(Screen::QuitStopped);
@@ -687,10 +643,6 @@ impl MenuState {
             self.back();
             self.slot_to_load = None;
             self.load_phase = LoadPhase::Idle;
-            self.pointer_confirm_armed = false;
-            self.release_gate = true;
-            self.captured = true;
-            self.conversation_capture = false;
             self.show_quit_screen(Screen::ConfirmQuit);
             outcome.opening = true;
             return outcome;
@@ -829,8 +781,6 @@ impl MenuState {
                     self.conversation_capture = conversation_open;
                 }
                 (Screen::QuitSaving | Screen::QuitFailed, Some(Action::Back)) => {
-                    // Cancel only the exit. An authorized write can still be in flight.
-                    #[cfg(feature = "gpu-runtime")]
                     {
                         self.quit = None;
                     }
@@ -846,17 +796,15 @@ impl MenuState {
                 (Screen::QuitStopped, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
                 (Screen::Stopped, Some(Action::Quit)) => self.show_quit_screen(Screen::QuitStopped),
                 (Screen::Stopped, Some(Action::Worlds)) => {
-                    // A terminal owner may inspect durable alternatives, but
-                    // must never enter editable Worlds or resume simulation.
                     self.show_quit_screen(if availability == LoadAvailability::Ready && !conversation_open {
                         Screen::Worlds
                     } else {
                         Screen::Recovery
-                    });
+                    })
                 }
                 (Screen::Recovery, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
                 (Screen::ConfirmQuit | Screen::QuitFailed | Screen::QuitStopped, Some(Action::DiscardAndQuit)) => {
-                    outcome.discard_and_quit = true;
+                    outcome.discard_and_quit = true
                 }
                 _ => {}
             }
@@ -881,15 +829,12 @@ impl MenuState {
                 if availability == LoadAvailability::Ready {
                     self.pending = Some(Action::ConfirmLoad);
                 } else {
-                    self.selected = 0;
-                    self.pointer_confirm_armed = false;
-                    self.release_gate = true;
+                    self.reset_gate(0);
                     outcome.load_error = availability.error();
                 }
             }
             Some(Action::CancelLoad) => outcome.resume = self.cancel_load(),
             Some(Action::Play) => {
-                #[cfg(feature = "gpu-runtime")]
                 {
                     outcome.first_play = self.nursery_intro;
                 }
@@ -900,8 +845,7 @@ impl MenuState {
                     self.open(paused);
                     outcome.opening = true;
                 }
-                self.screen = Screen::Garden;
-                self.selected = 0;
+                self.enter(Screen::Garden);
                 self.garden_action = Some(Action::Garden);
             }
             Some(
@@ -911,8 +855,7 @@ impl MenuState {
             Some(Action::Map) => {
                 self.open(paused);
                 outcome.opening = true;
-                self.screen = Screen::Map;
-                self.selected = 0;
+                self.enter(Screen::Map);
             }
             Some(a @ (Action::MapFilter(_) | Action::MapPin(_) | Action::MapCursor)) => self.map_action = Some(a),
             Some(Action::Photos) => {
@@ -920,8 +863,7 @@ impl MenuState {
                     self.open(paused);
                     outcome.opening = true;
                 }
-                self.screen = Screen::Photos;
-                self.selected = 0;
+                self.enter(Screen::Photos);
                 self.plate_action = Some(Action::Photos);
             }
             Some(a @ (Action::Expose | Action::Older | Action::Newer)) => {
@@ -930,23 +872,13 @@ impl MenuState {
                     self.captured = true;
                 }
             }
-            Some(Action::Speed) => {
-                self.screen = Screen::Speed;
-                self.selected = 0;
-            }
+            Some(Action::Speed) => self.enter(Screen::Speed),
             Some(Action::Settings) => {
-                self.screen = Screen::Settings;
-                self.selected = 0;
+                self.enter(Screen::Settings);
                 self.release_gate = true;
             }
-            Some(Action::Worlds) => {
-                self.screen = Screen::Worlds;
-                self.selected = 0;
-            }
-            Some(Action::NewWorld) => {
-                self.screen = Screen::NewWorld;
-                self.selected = 0;
-            }
+            Some(Action::Worlds) => self.enter(Screen::Worlds),
+            Some(Action::NewWorld) => self.enter(Screen::NewWorld),
             Some(Action::Back) if self.screen == Screen::Map => outcome.resume = Some(self.close(false)),
             Some(Action::Back) if self.screen == Screen::ConfirmDelete => self.finish_delete(),
             Some(Action::Back) => self.back(),
@@ -963,14 +895,12 @@ pub(super) fn is_captured(state: &MenuState) -> bool {
 pub(crate) fn is_open(state: &MenuState) -> bool {
     state.screen != Screen::Closed || state.busy()
 }
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn quit_captures_input(state: &MenuState) -> bool {
     state.screen.owns_quit_input() || state.native_close_requested || state.pending == Some(Action::Quit)
 }
 pub(super) fn settings_open(state: &MenuState) -> bool {
     state.screen == Screen::Settings
 }
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn captures_input(state: Option<Res<MenuState>>) -> bool {
     state.is_some_and(|s| captures_input_state(&s))
 }
@@ -1001,6 +931,8 @@ struct LoadWarning;
 struct SaveHeading(Screen);
 #[derive(Component)]
 struct MainHint(Action);
+#[derive(Component)]
+struct OpeningTip;
 
 fn main_hint(action: Action) -> Option<&'static str> {
     match action {
@@ -1014,20 +946,14 @@ fn main_hint(action: Action) -> Option<&'static str> {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
-#[derive(Component)]
-struct OpeningTip;
-
-#[cfg(feature = "gpu-runtime")]
 fn opening_tip(world: &World, heading: &str) -> Option<&'static str> {
-    // The save warning has priority and uses the same space below the title.
     if heading.contains('\n')
         || !world.resource::<MenuState>().nursery_intro
-        || world.resource::<Fvr05ProductionUxStateResource>().debug_mode
+        || world.resource::<PlayState>().debug_mode
     {
         return None;
     }
-    let frame = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
+    let frame = &world.get_resource::<PresentationFrames>()?.current;
     if frame.authoritative_world_tick.raw() != 0
         || !frame.organisms().any(|r| status_hud::valid_row(r.world_entity_id, r.organism_id, r))
     {
@@ -1044,47 +970,36 @@ fn opening_tip(world: &World, heading: &str) -> Option<&'static str> {
     })
 }
 
-// The visible warning and the dialog announced to screen readers must describe
-// the same selection. Refresh only when entering a screen or a scan completes.
 fn set_save_heading(world: &mut World, screen: Screen, heading: &str) {
-    #[cfg(feature = "gpu-runtime")]
-    let tip = if screen == Screen::Main {
-        let tip = opening_tip(world, heading);
-        for (mut node, mut text) in world.query_filtered::<(&mut Node, &mut Text), With<OpeningTip>>().iter_mut(world) {
-            set_display_if_changed(&mut node, if tip.is_some() { Display::Flex } else { Display::None });
-            let next = tip.unwrap_or_default();
-            if text.0 != next {
-                text.0 = next.to_owned();
+    let tip = (screen == Screen::Main)
+        .then(|| {
+            let tip = opening_tip(world, heading);
+            for (mut node, mut text) in
+                world.query_filtered::<(&mut Node, &mut Text), With<OpeningTip>>().iter_mut(world)
+            {
+                set_display_shown(&mut node, tip.is_some());
+                set_text_if_changed(&mut text, tip.unwrap_or_default());
             }
-        }
-        tip
-    } else {
-        None
-    };
+            tip
+        })
+        .flatten();
     for (marker, mut text) in world.query::<(&SaveHeading, &mut Text)>().iter_mut(world) {
-        if marker.0 == screen && text.0 != heading {
-            text.0 = heading.to_owned();
+        if marker.0 == screen {
+            set_text_if_changed(&mut text, heading);
         }
     }
     for (panel, mut node) in world.query::<(&MenuPanel, &mut AccessibilityNode)>().iter_mut(world) {
         if panel.0 != screen {
             continue;
         }
-        if node.label() != Some(heading) {
-            node.set_label(heading);
-        }
-        #[cfg(feature = "gpu-runtime")]
-        if screen == Screen::Main && node.description() != tip {
-            if let Some(tip) = tip {
-                node.set_description(tip);
-            } else {
-                node.clear_description();
-            }
+        set_a11y_label(&mut node, heading);
+        if screen == Screen::Main {
+            set_a11y_desc(&mut node, tip);
         }
     }
 }
 
-pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
+pub(super) fn install(app: &mut App, summary: &VoxelLaunchSummary) {
     let mut state = MenuState::default();
     if !summary.record_performance && !super::renderer_benchmark::enabled() {
         state.open(summary.ui_settings.paused);
@@ -1098,7 +1013,6 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
             _ => {}
         }
     }
-    #[cfg(feature = "gpu-runtime")]
     {
         state.nursery_intro = state.screen == Screen::Main;
     }
@@ -1108,47 +1022,34 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         .init_resource::<island_map::Glide>();
     spawn_ui(app.world_mut());
     field_camera::install(app);
-    #[cfg(feature = "gpu-runtime")]
     if !summary.dry_run {
         app.add_systems(PreUpdate, native_close::collect_requests);
     }
-    app.add_systems(Update, handle_input.in_set(ProductionVoxelPresentationSet::Input)).add_systems(
+    app.add_systems(Update, handle_input.in_set(PresentationSet::Input)).add_systems(
         Update,
-        (sync_ui, (adapt_layout, island_map::sync).after(sync_ui)).in_set(ProductionVoxelPresentationSet::RootReaders),
+        (sync_ui, (adapt_layout, island_map::sync).after(sync_ui)).in_set(PresentationSet::RootReaders),
     );
-    #[cfg(feature = "gpu-runtime")]
     app.add_systems(
         Update,
         poll_quit
-            .in_set(ProductionVoxelPresentationSet::Input)
-            .after(handle_fvr05_production_ux_input)
+            .in_set(PresentationSet::Input)
+            .after(handle_production_ux_input)
             .after(apply_production_runtime_load)
-            .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            .before(PresentationSet::LiveGpuTick),
     );
 }
 
 fn panel_node() -> Node {
     Node {
-        width: Val::Px(256.0),
-        padding: UiRect::all(Val::Px(14.0)),
-        border: UiRect::all(Val::Px(2.0)),
-        border_radius: BorderRadius::all(Val::Px(12.0)),
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(10.0),
-        ..default()
+        width: px(256),
+        padding: UiRect::all(px(14)),
+        border: UiRect::all(px(2)),
+        border_radius: BorderRadius::all(px(12)),
+        ..ui_kit::column(10.)
     }
 }
 fn button_node() -> Node {
-    Node {
-        width: Val::Px(216.0),
-        height: Val::Px(46.0),
-        flex_shrink: 0.0,
-        border: UiRect::all(Val::Px(1.5)),
-        border_radius: BorderRadius::all(Val::Px(8.0)),
-        align_items: AlignItems::Center,
-        justify_content: JustifyContent::Center,
-        ..default()
-    }
+    paper::button(216., 46.)
 }
 fn accessible(role: Role, label: &str) -> AccessibilityNode {
     let mut node = accesskit::Node::new(role);
@@ -1249,16 +1150,7 @@ fn spawn_ui(world: &mut World) {
                 Name::new("Menu modal"),
                 MenuRoot(screen),
                 Visibility::Hidden,
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                BackgroundColor(Color::srgba_u8(46, 35, 26, 82)),
-                GlobalZIndex(100),
+                ui_kit::overlay(Color::srgba_u8(46, 35, 26, 82), 100),
             ))
             .with_children(|root| {
                 root.spawn((
@@ -1278,50 +1170,41 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Main => {
                             paper::heading(panel, (), (SaveHeading(screen), paper::text("Sanctuary", 23.0)));
-                            #[cfg(feature = "gpu-runtime")]
                             panel.spawn((
                                 OpeningTip,
                                 paper::text("", 13.0),
-                                Node { display: Display::None, width: Val::Percent(100.0), ..default() },
+                                Node { display: Display::None, width: percent(100), ..default() },
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
                         Screen::Photos => field_camera::paper(panel, &glyphs.shutter),
-                        Screen::Recovery | Screen::QuitFailed => {
+                        Screen::ConfirmLoad
+                        | Screen::Recovery
+                        | Screen::QuitFailed
+                        | Screen::ConfirmQuit
+                        | Screen::QuitSaving
+                        | Screen::QuitStopped
+                        | Screen::Stopped => {
+                            if screen == Screen::ConfirmLoad {
+                                panel.spawn((
+                                    Name::new("Load warning: current world replacement and unsaved changes"),
+                                    LoadWarning,
+                                    ImageNode::new(glyphs.warning.clone()).with_color(paper::CORAL),
+                                    accessible(Role::Image, "Unsaved changes will be lost."),
+                                    Node {
+                                        height: px(36),
+                                        width: px(36),
+                                        align_self: AlignSelf::Center,
+                                        flex_shrink: 0.,
+                                        ..default()
+                                    },
+                                ));
+                            }
                             panel.spawn((
                                 SaveHeading(screen),
                                 paper::text(title, 16.0),
-                                Node { width: Val::Percent(100.0), ..default() },
-                                TextLayout::justify(Justify::Center),
-                            ));
-                        }
-                        Screen::ConfirmQuit | Screen::QuitSaving | Screen::QuitStopped | Screen::Stopped => {
-                            panel.spawn((
-                                SaveHeading(screen),
-                                paper::text(title, 16.0),
-                                Node { width: Val::Percent(100.0), ..default() },
-                                TextLayout::justify(Justify::Center),
-                            ));
-                        }
-                        Screen::ConfirmLoad => {
-                            panel.spawn((
-                                Name::new("Load warning: current world replacement and unsaved changes"),
-                                LoadWarning,
-                                ImageNode::new(glyphs.warning.clone()).with_color(paper::CORAL),
-                                accessible(Role::Image, "Unsaved changes will be lost."),
-                                Node {
-                                    height: Val::Px(36.0),
-                                    width: Val::Px(36.0),
-                                    align_self: AlignSelf::Center,
-                                    flex_shrink: 0.0,
-                                    ..default()
-                                },
-                            ));
-                            panel.spawn((
-                                SaveHeading(screen),
-                                paper::text(LOAD_WARNING, 16.0),
-                                Node { width: Val::Percent(100.0), ..default() },
+                                Node { width: percent(100), ..default() },
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
@@ -1357,10 +1240,10 @@ fn spawn_ui(world: &mut World) {
                                         SelectionLamp(action),
                                         Node {
                                             position_type: PositionType::Absolute,
-                                            right: Val::Px(12.0),
-                                            width: Val::Px(8.0),
-                                            height: Val::Px(8.0),
-                                            border_radius: BorderRadius::all(Val::Percent(50.0)),
+                                            right: px(12),
+                                            width: px(8),
+                                            height: px(8),
+                                            border_radius: BorderRadius::all(percent(50)),
                                             ..default()
                                         },
                                         BackgroundColor(paper::SAGE),
@@ -1377,7 +1260,7 @@ fn spawn_ui(world: &mut World) {
                                 } else {
                                     let mut ic = b.spawn((
                                         ImageNode::new(glyphs.action(action).clone()).with_color(paper::INK),
-                                        Node { width: Val::Px(24.0), height: Val::Px(24.0), ..default() },
+                                        Node { width: px(24), height: px(24), ..default() },
                                     ));
                                     if screen == Screen::Photos {
                                         ic.insert(field_camera::PlateControl(action));
@@ -1394,17 +1277,18 @@ fn spawn_ui(world: &mut World) {
                                 }
                             });
                     }
+                    let is_main = screen == Screen::Main;
                     panel.spawn((
                         Status,
                         ImageNode::new(glyphs.pending.clone()),
                         Visibility::Hidden,
                         Node {
-                            width: if screen == Screen::Main { Val::Percent(5.0) } else { Val::Px(22.0) },
-                            height: if screen == Screen::Main { Val::Auto } else { Val::Px(22.0) },
+                            width: if is_main { percent(5) } else { px(22) },
+                            height: if is_main { Val::Auto } else { px(22) },
                             aspect_ratio: Some(1.0),
                             position_type: PositionType::Absolute,
-                            bottom: if screen == Screen::Main { Val::Percent(4.0) } else { Val::Px(-30.0) },
-                            right: if screen == Screen::Main { Val::Percent(6.0) } else { Val::Auto },
+                            bottom: if is_main { percent(4) } else { px(-30) },
+                            right: if is_main { percent(6) } else { Val::Auto },
                             align_self: AlignSelf::Center,
                             ..default()
                         },
@@ -1427,7 +1311,6 @@ fn spawn_ui(world: &mut World) {
         };
         let tip = paper::tooltip(world, entity, lbl, false);
         if action == Action::NextReadyBed {
-            // Keep the destination and its gesture available even beside the full label.
             world.entity_mut(tip).insert(garden_survey::ReadyPreview);
         } else if garden_label(action).is_some() {
             let parent = world.get::<ChildOf>(tip).unwrap().parent();
@@ -1437,19 +1320,15 @@ fn spawn_ui(world: &mut World) {
     world.insert_resource(glyphs);
 }
 
-fn load_availability(
-    #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_variables))] world: &World,
-) -> LoadAvailability {
-    #[cfg(feature = "gpu-runtime")]
-    if let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
-        if world.get_resource::<ProductionGpuBrainTickScheduleResource>().is_some_and(|s| s.performance_failed()) {
+fn load_availability(world: &World) -> LoadAvailability {
+    if let Some(rt) = world.get_non_send::<BrainRuntime>() {
+        if world.get_resource::<BrainTickSchedule>().is_some_and(|s| s.performance_failed()) {
             return LoadAvailability::Unavailable;
         }
         return runtime_load_availability(Some(&rt.runtime));
     }
     LoadAvailability::Unavailable
 }
-#[cfg(feature = "gpu-runtime")]
 fn runtime_load_availability(rt: Option<&crate::GpuLiveBrainRuntime>) -> LoadAvailability {
     match QuitPersistence::observe(rt) {
         QuitPersistence::Idle => LoadAvailability::Ready,
@@ -1457,25 +1336,18 @@ fn runtime_load_availability(rt: Option<&crate::GpuLiveBrainRuntime>) -> LoadAva
         QuitPersistence::Stopped => LoadAvailability::Unavailable,
     }
 }
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn load_application_available(world: &World) -> bool {
     load_availability(world) == LoadAvailability::Ready
 }
 
 pub(crate) fn handle_input(world: &mut World) {
-    // Persistence can fail on the worker between input frames. Never let a
-    // simultaneous Stay or Retry resume a failed session or submit another save.
-    #[cfg(feature = "gpu-runtime")]
     if matches!(world.resource::<MenuState>().screen, Screen::QuitSaving | Screen::QuitFailed)
-        && QuitPersistence::observe(world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| &r.runtime))
+        && QuitPersistence::observe(world.get_non_send::<BrainRuntime>().map(|r| &r.runtime))
             == QuitPersistence::Stopped
     {
         report_quit_failure(world, "Runtime stopped while saving on quit".into());
     }
     let availability = load_availability(world);
-    // A restored Completed sleeper can own the writer on the very first
-    // frame. Take the baseline before that drain or any paused player edit.
-    #[cfg(feature = "gpu-runtime")]
     if !world.resource::<MenuState>().initialized
         && world.resource::<MenuState>().screen == Screen::Main
         && availability != LoadAvailability::Unavailable
@@ -1484,9 +1356,6 @@ pub(crate) fn handle_input(world: &mut World) {
         world.resource_mut::<MenuState>().opening_world = opening;
     }
     handle_input_with_availability(world, availability);
-    // Stay cancels the exit above, even on the frame the writer returns.
-    // Recheck the original baseline now, before UX can submit a new save.
-    #[cfg(feature = "gpu-runtime")]
     if matches!(world.resource::<MenuState>().quit, Some(QuitRequest::DrainOpening | QuitRequest::VerifyOpening(_))) {
         match availability {
             LoadAvailability::Busy => return,
@@ -1503,11 +1372,9 @@ pub(crate) fn handle_input(world: &mut World) {
             match block_on(poll_once(task)) {
                 None => return,
                 Some(OpeningSave::Unreadable(error)) => {
-                    // Keep the baseline for Retry. A lock alone must never cause a write.
                     report_quit_failure(world, format!("Could not verify the current Island: {error}"));
                     return;
                 }
-                // A missing or invalid save still needs the live owner's guarded repair path.
                 Some(OpeningSave::Damaged) => menu.opening_world = None,
                 Some(OpeningSave::Verified) => {
                     if let Some(opening) = &mut menu.opening_world {
@@ -1520,15 +1387,12 @@ pub(crate) fn handle_input(world: &mut World) {
         menu.back();
         menu.pending = Some(Action::Quit);
     }
-    #[cfg(feature = "gpu-runtime")]
     if matches!(world.resource::<MenuState>().pending, Some(Action::Save | Action::Quit)) {
         let mut menu = world.resource_mut::<MenuState>();
         let cold_quit = menu.pending == Some(Action::Quit)
             && matches!(menu.screen, Screen::Main | Screen::ConfirmQuit | Screen::QuitFailed)
             && !menu.busy();
         if cold_quit && availability == LoadAvailability::Busy && menu.opening_world.is_some() {
-            // Paused persistence already drives this writer. A manual request
-            // would retire its journal and give the launcher a new timestamp.
             menu.quit = Some(QuitRequest::DrainOpening);
             menu.show_quit_screen(Screen::QuitSaving);
             return;
@@ -1540,25 +1404,17 @@ pub(crate) fn handle_input(world: &mut World) {
             if opening.recheck_save {
                 let task = sanctuary::recheck_opening(world.resource());
                 let mut menu = world.resource_mut::<MenuState>();
-                // Keep the original signature through Stay, Retry or an edit during the read.
                 menu.opening_world = Some(opening);
                 menu.quit = Some(QuitRequest::VerifyOpening(task));
                 menu.show_quit_screen(Screen::QuitSaving);
                 return;
             }
-            // A launcher restore is not a player save. Republishing it here
-            // would replace the player's most recent Continue choice.
             world.resource_mut::<MenuState>().pending = None;
             world.write_message(AppExit::Success);
             return;
         }
     }
-    // After a disconnect only the menu may still be runnable. Do not leave a
-    // close request queued for a UX system that needs the missing runtime.
-    #[cfg(feature = "gpu-runtime")]
-    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none()
-        && world.resource::<MenuState>().pending == Some(Action::Quit)
-    {
+    if world.get_non_send::<BrainRuntime>().is_none() && world.resource::<MenuState>().pending == Some(Action::Quit) {
         report_quit_failure(world, "GPU runtime unavailable during quit".into());
     }
 }
@@ -1574,8 +1430,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .next()
         .map(|(id, w)| (id, w.focused));
     let focused = primary.is_none_or(|(_, f)| f);
-    let debug_mode = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|ux| ux.debug_mode);
-    // Avoid cloning ButtonInput<KeyCode> on the normal focused non-debug hot path.
+    let debug_mode = world.get_resource::<PlayState>().is_some_and(|ux| ux.debug_mode);
     let filtered_kb = if !focused {
         Some(ButtonInput::<KeyCode>::default())
     } else if debug_mode {
@@ -1590,11 +1445,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         let m = world.resource::<ButtonInput<MouseButton>>();
         (focused && m.pressed(MouseButton::Left), focused && m.just_pressed(MouseButton::Left))
     };
-    #[cfg(feature = "gpu-runtime")]
-    let conversation_open =
-        world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.captures_menu_input());
-    #[cfg(not(feature = "gpu-runtime"))]
-    let conversation_open = false;
+    let conversation_open = world.get_resource::<ConversationLineageUi>().is_some_and(|s| s.captures_menu_input());
 
     let mut clicks = if left_pressed {
         world
@@ -1656,16 +1507,11 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         state.accessible_focus = focus_index;
     });
 
-    #[cfg(feature = "gpu-runtime")]
-    let paused = world.get_resource::<ProductionGpuBrainTickScheduleResource>().map_or_else(
-        || world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.settings.paused),
-        |s| s.is_paused(),
-    );
-    #[cfg(not(feature = "gpu-runtime"))]
-    let paused = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.settings.paused);
+    let paused = world
+        .get_resource::<BrainTickSchedule>()
+        .map_or_else(|| world.get_resource::<PlayState>().is_some_and(|u| u.settings.paused), |s| s.is_paused());
 
-    // A close request can arrive after the window has already lost focus.
-    let paused = paused && !world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.focus_suspended);
+    let paused = paused && !world.get_resource::<PlayState>().is_some_and(|u| u.focus_suspended);
     let active_screen = world.resource::<MenuState>().screen;
     let cursor =
         (focused && (active_screen.confirmation() || active_screen == Screen::Map)).then(|| ui_cursor(world)).flatten();
@@ -1681,7 +1527,6 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     let shortcuts = {
         let kb = filtered_kb.as_ref().unwrap_or_else(|| world.resource::<ButtonInput<KeyCode>>());
         let ps = world.get_resource::<super::settings_runtime::PlayerSettingsState>();
-        // Desktop chords such as Ctrl+L or Alt+M must not open a world panel.
         let pressed_act =
             |a| !super::ux_input::system_chord(kb) && super::settings_runtime::is_action_just_pressed(ps, kb, a);
         use crate::player_settings::{GameAction as GA, GamepadAction as GPA};
@@ -1823,7 +1668,6 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             shortcuts,
         );
     }
-    #[cfg(feature = "gpu-runtime")]
     if before != world.resource::<MenuState>().screen
         && matches!(world.resource::<MenuState>().screen, Screen::Map | Screen::Photos)
         && world.contains_resource::<Messages<spatial_audio::Cue>>()
@@ -1831,17 +1675,12 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Paper));
     }
 
-    #[cfg(feature = "gpu-runtime")]
-    // Automatic follow is on by default. It controls the target, while
-    // the starting lens determines how large the residents appear.
     if outcome.first_play
-        && world
-            .get_resource::<LiveBrainPresentationFrameResource>()
-            .is_some_and(|frame| frame.current.authoritative_world_tick.raw() == 0)
+        && world.get_resource::<PresentationFrames>().is_some_and(|f| f.current.authoritative_world_tick.raw() == 0)
         && world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
         && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|hand| hand.held.is_some())
     {
-        for mut lens in world.query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>().iter_mut(world) {
+        for mut lens in world.query_filtered::<&mut Projection, With<VoxelCamera>>().iter_mut(world) {
             camera_navigation::frame_nursery(&mut lens);
         }
     }
@@ -1851,18 +1690,17 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         return;
     }
     if let Some(err) = load_error {
-        let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+        let mut ux = world.resource_mut::<PlayState>();
         ux.last_error = Some(err.into());
         ux.last_action = "Load unavailable".into();
     }
-    #[cfg(feature = "gpu-runtime")]
     if world.resource::<MenuState>().load_phase != LoadPhase::Queued {
         if let Some(mut req) = world.get_resource_mut::<ProductionRuntimeLoadRequest>() {
             req.take();
         }
     }
     if opening {
-        if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
+        if let Some(mut ux) = world.get_resource_mut::<PlayState>() {
             ux.pending_food_move = None;
         }
         god_hand::cancel_for_menu(world);
@@ -1881,9 +1719,8 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
 fn apply_menu_pause(world: &mut World, resume: Option<bool>) {
     let modal = world.resource::<MenuState>().screen != Screen::Closed;
     let prior_pause = !world.resource::<MenuState>().resume_on_close;
-    let away = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.focus_suspended);
-    #[cfg(feature = "gpu-runtime")]
-    if let Some(mut sched) = world.get_resource_mut::<ProductionGpuBrainTickScheduleResource>() {
+    let away = world.get_resource::<PlayState>().is_some_and(|u| u.focus_suspended);
+    if let Some(mut sched) = world.get_resource_mut::<BrainTickSchedule>() {
         if modal || away || resume == Some(false) {
             sched.pause_for_menu();
         } else if resume == Some(true) && sched.is_paused() {
@@ -1891,27 +1728,11 @@ fn apply_menu_pause(world: &mut World, resume: Option<bool>) {
         }
     }
     if modal || resume.is_some() {
-        if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
+        if let Some(mut ux) = world.get_resource_mut::<PlayState>() {
             ux.menu_saved_pause = modal.then_some(prior_pause);
             ux.settings.paused = modal || resume == Some(false) || ux.focus_suspended;
         }
     }
-}
-
-/// The startup recovery picker already confirmed and admitted this world.
-/// Consume the initial menu, retaining the launch pause and input release gate.
-#[cfg(feature = "gpu-runtime")]
-pub(crate) fn finish_cold_load(world: &mut World) {
-    let resume = {
-        let mut menu = world.resource_mut::<MenuState>();
-        if menu.screen != Screen::Main || menu.busy() {
-            return;
-        }
-        menu.offered_save = None;
-        menu.finish_load();
-        menu.close(false)
-    };
-    apply_menu_pause(world, Some(resume));
 }
 
 fn ui_cursor(world: &mut World) -> Option<Vec2> {
@@ -1926,35 +1747,28 @@ fn ui_cursor(world: &mut World) -> Option<Vec2> {
     Some(cur - off)
 }
 
-pub(super) fn save(
-    ux: &mut Fvr05ProductionUxStateResource,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<&mut crate::GpuLiveBrainRuntime>,
-) -> bool {
+pub(super) fn save(ux: &mut PlayState, runtime: Option<&mut crate::GpuLiveBrainRuntime>) -> bool {
     ux.persist_ui_settings();
-    #[cfg(feature = "gpu-runtime")]
     {
-        // Only an accepted checkpoint request can supersede a failed submission.
         ux.manual_save_rejected = true;
     }
     if ux.last_error.is_some() {
         return false;
     }
-    #[cfg(feature = "gpu-runtime")]
     if let Some(rt) = runtime {
         ux.write_gpu_runtime_save(false, rt);
     } else {
         ux.last_error = Some("GPU runtime unavailable; save was not queued".into());
         ux.last_action = "Save failed".into();
     }
-    #[cfg(not(feature = "gpu-runtime"))]
-    ux.write_runtime_save(false);
+
     ux.last_error.is_none()
 }
 
 pub(super) fn speed(
     mode: crate::ProductionRunMode,
-    ux: &mut Fvr05ProductionUxStateResource,
-    #[cfg(feature = "gpu-runtime")] schedule: Option<&mut ProductionGpuBrainTickScheduleResource>,
+    ux: &mut PlayState,
+    schedule: Option<&mut BrainTickSchedule>,
     record_performance: bool,
     modal: bool,
 ) {
@@ -1962,7 +1776,6 @@ pub(super) fn speed(
         ux.last_error = Some("Finish graphical performance recording before entering headless mode".into());
         return;
     }
-    #[cfg(feature = "gpu-runtime")]
     if let Some(sched) = schedule {
         sched.set_run_mode(mode);
         if mode == crate::ProductionRunMode::HeadlessMaxSpeed && !modal && sched.is_paused() {
@@ -1975,17 +1788,11 @@ pub(super) fn speed(
     } else {
         ux.last_error = Some("Playback requires the GPU runtime".into());
     }
-    #[cfg(not(feature = "gpu-runtime"))]
-    {
-        let _ = modal;
-        ux.last_error = Some("Playback requires the GPU runtime".into());
-    }
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn queue_load(
     state: &mut MenuState,
-    ux: &mut Fvr05ProductionUxStateResource,
+    ux: &mut PlayState,
     request: &mut ProductionRuntimeLoadRequest,
     runtime: Option<&crate::GpuLiveBrainRuntime>,
 ) {
@@ -2001,12 +1808,7 @@ pub(super) fn queue_load(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
-pub(super) fn begin_quit(
-    state: &mut MenuState,
-    ux: &mut Fvr05ProductionUxStateResource,
-    runtime: Option<&mut crate::GpuLiveBrainRuntime>,
-) {
+pub(super) fn begin_quit(state: &mut MenuState, ux: &mut PlayState, runtime: Option<&mut crate::GpuLiveBrainRuntime>) {
     if state.quit.is_some() || state.screen.stopped() {
         return;
     }
@@ -2029,45 +1831,34 @@ pub(super) fn begin_quit(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn report_quit_failure(world: &mut World, message: String) {
-    let rt = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| &r.runtime);
-    let persistence = QuitPersistence::observe(rt);
-    let status = rt.map(|r| r.manual_checkpoint_status().clone());
+    let rt = world.get_non_send::<BrainRuntime>().map(|r| &r.runtime);
+    let (persistence, status) = (QuitPersistence::observe(rt), rt.map(|r| r.manual_checkpoint_status().clone()));
     world.resource_scope(|world, mut state: Mut<MenuState>| {
-        let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
-        // Consume this observation so an earlier Complete can't replace the
-        // failure notice with a success message on the next UX pass.
+        let mut ux = world.resource_mut::<PlayState>();
         ux.last_manual_checkpoint_status = status;
         state.quit_failed(&mut ux, persistence, message);
     });
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn poll_quit(world: &mut World) {
     sanctuary::observe_queued_save(world);
     let Some(QuitRequest::Checkpoint { destination, tick }) = &world.resource::<MenuState>().quit else { return };
     let (destination, tick) = (destination.clone(), *tick);
     let res = (|| -> Result<bool, String> {
-        let mut rt = world
-            .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()
-            .ok_or("GPU runtime unavailable during quit")?;
+        let mut rt = world.get_non_send_mut::<BrainRuntime>().ok_or("GPU runtime unavailable during quit")?;
         if QuitPersistence::observe(Some(&rt.runtime)) == QuitPersistence::Stopped {
             return Err(rt.runtime.persistence_shutdown_diagnostics());
         }
         rt.runtime.poll_persistence_for_shutdown().map_err(|e| e.to_string())?;
         let persistence = QuitPersistence::observe(Some(&rt.runtime));
-        if persistence == QuitPersistence::Stopped {
-            return Err(rt.runtime.persistence_shutdown_diagnostics());
-        }
+        alife_core::bail_if!(persistence == QuitPersistence::Stopped, rt.runtime.persistence_shutdown_diagnostics());
         if let crate::GpuManualCheckpointStatus::Failed { message, .. } = rt.runtime.manual_checkpoint_status() {
             return Err(message.clone());
         }
         if quit_checkpoint_complete(rt.runtime.manual_checkpoint_status(), &destination, tick, persistence) {
             return Ok(true);
         }
-        // A slow writer is still authoritative. Keep polling across frames until
-        // the exact save finishes, the player stays, or the runtime fails.
         if persistence == QuitPersistence::Idle {
             return Err("Save ended without confirming the requested world and tick".into());
         }
@@ -2082,7 +1873,6 @@ fn poll_quit(world: &mut World) {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn quit_checkpoint_complete(
     status: &crate::GpuManualCheckpointStatus,
     dest: &Path,
@@ -2109,7 +1899,7 @@ fn button_color(int: UiPointer, selected: bool) -> Color {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_ui(
     state: Res<MenuState>,
-    ux: Res<Fvr05ProductionUxStateResource>,
+    ux: Res<PlayState>,
     player_settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     sanctuary: Option<Res<sanctuary::Shelf>>,
     mut roots: Query<(&MenuRoot, &mut Node, &mut Visibility), (Without<Status>, Without<SelectionLamp>)>,
@@ -2151,30 +1941,22 @@ fn sync_ui(
     for (panel, btn, relief, mut node) in &mut accessibility {
         let screen = btn.map(|b| b.screen).or_else(|| panel.map(|p| p.0)).or_else(|| relief.map(|_| Screen::Garden));
         let shown = screen == Some(state.screen) && (screen != Some(Screen::Closed) || show_corner);
+        set_a11y_hidden(&mut node, !shown);
         if !shown {
-            if !node.is_hidden() {
-                node.set_hidden();
-            }
             continue;
         }
-        if node.is_hidden() {
-            node.clear_hidden();
-        }
         if let Some(b) = btn {
-            if state.menu_input_blocked() || state.conversation_capture || state.release_gate || !available(b.action) {
-                node.set_disabled();
-            } else {
-                node.clear_disabled();
-            }
+            set_a11y_disabled(
+                &mut node,
+                state.menu_input_blocked() || state.conversation_capture || state.release_gate || !available(b.action),
+            );
             if let Some(act) = mode_active(b.action) {
-                node.set_toggled(if act { accesskit::Toggled::True } else { accesskit::Toggled::False });
+                set_a11y_toggled(&mut node, act);
             }
         }
     }
     for (root, mut node, mut vis) in &mut roots {
-        let shown = root.0 == state.screen && (root.0 != Screen::Closed || show_corner);
-        set_display_if_changed(&mut node, if shown { Display::Flex } else { Display::None });
-        vis.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+        set_shown(&mut node, &mut vis, root.0 == state.screen && (root.0 != Screen::Closed || show_corner));
     }
     for (btn, int, mut bg, mut border, setting) in &mut buttons {
         if btn.screen == Screen::Map || btn.screen != state.screen {
@@ -2190,7 +1972,6 @@ fn sync_ui(
         } else if available(btn.action) {
             (button_color(*int, selected), if selected || high_contrast { paper::INK } else { paper::STONE })
         } else {
-            // Keep the focus ring on disabled stops in the garden and on Continue.
             let rim = if selected && (btn.screen == Screen::Garden || btn.action == Action::Continue) {
                 paper::INK
             } else {
@@ -2198,11 +1979,10 @@ fn sync_ui(
             };
             (Color::srgb_u8(218, 210, 194), rim)
         };
-        bg.set_if_neq(BackgroundColor(fill));
-        border.set_if_neq(BorderColor::all(rim));
+        paint_surface(&mut bg, &mut border, fill, rim);
     }
     for (lamp, mut vis) in &mut lamps {
-        vis.set_if_neq(if mode_active(lamp.0) == Some(true) { Visibility::Inherited } else { Visibility::Hidden });
+        set_inherited_vis(&mut vis, mode_active(lamp.0) == Some(true));
     }
     let status = if ux.last_error.is_some() {
         "Failed"
@@ -2220,15 +2000,15 @@ fn sync_ui(
         ""
     };
     for (mut glyph, mut vis) in &mut statuses {
-        vis.set_if_neq(if status.is_empty() { Visibility::Hidden } else { Visibility::Inherited });
-        let img = match status {
-            "Failed" => &glyphs.warning,
-            "Saved" | "Loaded" => &glyphs.saved,
-            _ => &glyphs.pending,
-        };
-        if &glyph.image != img {
-            glyph.image = img.clone();
-        }
+        set_inherited_vis(&mut vis, !status.is_empty());
+        set_image_if_changed(
+            &mut glyph,
+            match status {
+                "Failed" => &glyphs.warning,
+                "Saved" | "Loaded" => &glyphs.saved,
+                _ => &glyphs.pending,
+            },
+        );
     }
 }
 
@@ -2245,15 +2025,7 @@ struct MenuLayout {
 fn menu_layout(world: &World, size: Vec2) -> MenuLayout {
     let (safe_pct, text_scale, high_contrast) =
         world.get_resource::<super::settings_runtime::PlayerSettingsState>().map_or_else(
-            || {
-                (
-                    100.0,
-                    1.0,
-                    world
-                        .get_resource::<Fvr05ProductionUxStateResource>()
-                        .is_some_and(|u| u.settings.preferences.high_contrast),
-                )
-            },
+            || (100.0, 1.0, world.get_resource::<PlayState>().is_some_and(|u| u.settings.preferences.high_contrast)),
             |ps| {
                 let l = ps.live_preview();
                 (
@@ -2288,11 +2060,8 @@ struct LoadLayout {
     icon: f32,
     button: f32,
 }
-
 impl LoadLayout {
     fn fit(safe: Vec2, text_scale: f32) -> Self {
-        // Keep both decisions reachable. Leave room for a sixth line if the
-        // saved day and population wrap, and for full-width u64 identifiers.
         let inner = (safe - Vec2::splat(4.)).max(Vec2::ONE);
         let compact = 6. * 20. + 22. + 2. * 30. + 3. * 4. + 2. * 5.;
         let extra = 14. + 2. * 16. + 3. * 6. + 2. * 9.;
@@ -2317,16 +2086,12 @@ struct MainLayout {
     hint_height: f32,
     plain_height: f32,
 }
-
 impl MainLayout {
     fn fit(safe: Vec2, text_scale: f32) -> Self {
-        // One row with hints, five plain rows and up to three lines for
-        // the save warning. Tighten gaps and padding before shrinking text.
-        let inner = (safe - Vec2::splat(4.0)).max(Vec2::ONE); // panel border
+        let inner = (safe - Vec2::splat(4.0)).max(Vec2::ONE);
         let compact_height = 76.0 + 44.0 + 5.0 * 27.0 + 6.0 * 3.0 + 2.0 * 4.0;
         let scale = text_scale.min(inner.x / 336.0).min(inner.y / compact_height);
-        let extra = 12.0 + 5.0 * 14.0 + 6.0 * 6.0 + 2.0 * 8.0;
-        let space = ((inner.y / scale - compact_height) / extra).clamp(0.0, 1.0);
+        let space = ((inner.y / scale - compact_height) / (12.0 + 5.0 * 14.0 + 6.0 * 6.0 + 2.0 * 8.0)).clamp(0.0, 1.0);
         Self {
             scale,
             width: inner.x.min(384.0 * scale),
@@ -2336,7 +2101,6 @@ impl MainLayout {
             plain_height: (27.0 + 14.0 * space) * scale,
         }
     }
-
     fn button_width(&self) -> f32 {
         ((self.width - 2.0 * self.padding - self.gap) * 0.5).floor()
     }
@@ -2346,21 +2110,21 @@ fn apply_layout(world: &mut World, size: Vec2) {
     let MenuLayout { safe_pct, text_scale, high_contrast, .. } = menu_layout(world, size);
     let (inset_x, inset_y) = (size.x * ((100.0 - safe_pct) * 0.005), size.y * ((100.0 - safe_pct) * 0.005));
     let safe = size * (safe_pct * 0.01);
-    let main = MainLayout::fit(safe, text_scale);
-    let load = LoadLayout::fit(safe, text_scale);
-    let map_width = island_map::fit(world, safe, text_scale);
+    let (main, load, map_width) = (
+        MainLayout::fit(safe, text_scale),
+        LoadLayout::fit(safe, text_scale),
+        island_map::fit(world, safe, text_scale),
+    );
     for mut node in world.query_filtered::<&mut Node, With<LoadWarning>>().iter_mut(world) {
-        node.width = Val::Px(load.icon);
-        node.height = Val::Px(load.icon);
+        node.width = px(load.icon);
+        node.height = px(load.icon);
     }
     let art_width = (size.x - 24.0).min((size.y - 154.0).max(70.0) * 16.0 / 9.0 + 36.0).min(640.);
     let short = size.y < 300.;
     let garden_width = art_width.max(if short { 254. } else { 270. });
-    // Six 36px targets and five 4px gaps fit the narrowest 238px interior.
     let garden_inner = garden_width - if short { 16. } else { 32. };
     let action_width = (44. + 80. * text_scale).ceil();
     let ready_inline = 3. * 42. + 5. * 6. + 3. * action_width <= garden_inner;
-    // Preserve the Visit Bed and Find Soil labels at their previous breakpoint.
     let compact_width = action_width - 7.;
     let inline = 4. * 36. + 5. * 4. + 2. * compact_width <= garden_inner;
     let (garden_icon, garden_gap, action_width) = if inline && !ready_inline {
@@ -2376,7 +2140,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
             GardenLabel::Inline(action) => labelled(*action),
             GardenLabel::Hover => !inline,
         };
-        set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
+        set_display_shown(&mut node, show);
     }
     for (panel, mut bg, mut border) in
         world.query::<(&MenuPanel, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
@@ -2436,83 +2200,62 @@ fn apply_layout(world: &mut World, size: Vec2) {
     sync_menu_focus(world);
     for (mut node, root, panel, button) in world.query_filtered::<(&mut Node, Option<&MenuRoot>, Option<&MenuPanel>, Option<&MenuButton>), Or<(With<MenuRoot>, With<MenuPanel>, With<MenuButton>)>>().iter_mut(world) {
         if root.is_some_and(|r| r.0 != Screen::Closed) {
-            if node.padding.bottom != Val::Px(0.0) { node.padding.bottom = Val::Px(0.0); }
+            if node.padding.bottom != px(0) { node.padding.bottom = px(0); }
         } else if let Some(panel) = panel {
             match panel.0 {
                 Screen::Settings => {
-                    node.width = Val::Px((size.x - 24.0 - inset_x * 2.0).clamp(288.0, 940.0));
-                    node.height = Val::Px((size.y - 24.0 - inset_y * 2.0).clamp(184.0, 640.0));
-                    node.padding = UiRect::all(Val::Px(if size.y < 360.0 || size.x < 480.0 { 6.0 } else { 14.0 }));
+                    node.width = px((size.x - 24.0 - inset_x * 2.0).clamp(288.0, 940.0));
+                    node.height = px((size.y - 24.0 - inset_y * 2.0).clamp(184.0, 640.0));
+                    node.padding = UiRect::all(px(if size.y < 360.0 || size.x < 480.0 { 6.0 } else { 14.0 }));
                     node.flex_direction = FlexDirection::Column; node.flex_wrap = FlexWrap::NoWrap;
-                    node.row_gap = Val::Px(6.0); node.overflow = Overflow::clip();
+                    node.row_gap = px(6); node.overflow = Overflow::clip();
                 }
                 Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {}
                 s if s.illustrated() => {
                     if s == Screen::Garden {
-                        node.width = Val::Px(garden_width);
-                        node.padding = UiRect::all(Val::Px(if short { 6. } else { 14. }));
-                        node.row_gap = Val::Px(if short { 4. } else { 10. });
+                        node.width = px(garden_width); node.padding = UiRect::all(px(if short { 6. } else { 14. })); node.row_gap = px(if short { 4. } else { 10. });
                     } else {
-                        node.width = Val::Px(art_width.max(236.));
+                        node.width = px(art_width.max(236.));
                     }
                     node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap;
-                    node.justify_content = JustifyContent::Center;
-                    node.column_gap = Val::Px(if s == Screen::Garden { garden_gap } else { 6. });
+                    node.justify_content = JustifyContent::Center; node.column_gap = px(if s == Screen::Garden { garden_gap } else { 6. });
                 }
-                Screen::ConfirmLoad => {
-                    node.width = Val::Px(load.width);
-                    node.padding = UiRect::all(Val::Px(load.padding));
-                    node.row_gap = Val::Px(load.gap);
-                }
+                Screen::ConfirmLoad => { node.width = px(load.width); node.padding = UiRect::all(px(load.padding)); node.row_gap = px(load.gap); }
                 Screen::Main => {
-                    node.width = Val::Px(main.width + 4.0);
-                    node.padding = UiRect::all(Val::Px(main.padding));
-                    node.row_gap = Val::Px(main.gap);
-                    node.column_gap = Val::Px(main.gap);
-                    node.flex_direction = FlexDirection::Row;
-                    node.flex_wrap = FlexWrap::Wrap;
-                    node.justify_content = JustifyContent::Center;
+                    node.width = px(main.width + 4.0); node.padding = UiRect::all(px(main.padding));
+                    node.row_gap = px(main.gap); node.column_gap = px(main.gap);
+                    node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap; node.justify_content = JustifyContent::Center;
                 }
                 Screen::Map => {
-                    if node.width != Val::Px(map_width) {
-                        node.width = Val::Px(map_width);
-                    }
-                    if node.row_gap != Val::Px(island_map::GAP) {
-                        node.row_gap = Val::Px(island_map::GAP);
-                    }
+                    if node.width != px(map_width) { node.width = px(map_width); }
+                    if node.row_gap != px(island_map::GAP) { node.row_gap = px(island_map::GAP); }
                 }
                 _ => {
                     let w = 256.0_f32.min((size.x - 24.0).max(188.0));
-                    if node.width != Val::Px(w) { node.width = Val::Px(w); }
-                    if node.column_gap != Val::Px(10.0) { node.column_gap = Val::Px(10.0); }
+                    if node.width != px(w) { node.width = px(w); }
+                    if node.column_gap != px(10) { node.column_gap = px(10); }
                 }
             }
         } else if let Some(b) = button {
             match b.screen {
                 Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {}
-                Screen::Closed | Screen::Map | Screen::Settings => {
-                    if b.screen == Screen::Closed && b.action == Action::Open {
-                        node.right = Val::Px(16.0 + inset_x); node.top = Val::Px(16.0 + inset_y);
-                    }
-                }
+                Screen::Closed | Screen::Map | Screen::Settings => if b.screen == Screen::Closed && b.action == Action::Open {
+                    node.right = px(16.0 + inset_x); node.top = px(16.0 + inset_y);
+                },
                 s if s.illustrated() => {
                     let label = labelled(b.action);
                     let icon = if s == Screen::Garden { garden_icon } else { 42. };
-                    node.width = Val::Px(if label { action_width } else { icon });
-                    node.column_gap = Val::Px(if label { 6. } else { 0. });
-                    node.height = Val::Px(36.);
+                    node.width = px(if label { action_width } else { icon });
+                    node.column_gap = px(if label { 6. } else { 0. }); node.height = px(36);
                 }
-                Screen::ConfirmLoad => {
-                    node.width = Val::Percent(100.);
-                    node.height = Val::Px(load.button);
-                }
+                Screen::ConfirmLoad => { node.width = percent(100); node.height = px(load.button); }
                 Screen::Main => {
-                    node.width = Val::Px(main.button_width());
-                    node.height = Val::Px(if matches!(b.action, Action::Play | Action::Continue) { main.hint_height } else { main.plain_height });
+                    node.width = px(main.button_width());
+                    node.height = px(if matches!(b.action, Action::Play | Action::Continue) { main.hint_height } else { main.plain_height });
                 }
                 _ => {
-                    node.height = Val::Px(if size.y < 300.0 { 32.0 } else { 46.0 });
-                    if node.width != Val::Px(216.0) { node.width = Val::Px(216.0); }
+                    node.height = px(if size.y < 300.0 { 32.0 } else { 46.0 });
+                    if node.width != px(216) { node.width = px(216); }
                 }
             }
         }
@@ -2627,7 +2370,6 @@ mod tests {
         assert_eq!(app.world().resource::<Calls>().0, 2);
     }
 
-    #[cfg(feature = "gpu-runtime")]
     #[test]
     fn closing_waits_for_an_explicit_choice_and_discard_never_queues_save() {
         for native in [false, true] {
@@ -2643,9 +2385,10 @@ mod tests {
                     s.input(&default(), false, false, true, None, false, &[], false, false, LoadAvailability::Ready)
                 };
                 assert!(!step(&mut s).discard_and_quit);
-                assert_eq!(s.screen, Screen::ConfirmQuit);
-                assert!(s.pending.is_none() && s.quit.is_none());
-                assert_eq!(s.rows()[s.selected].0, Action::Back);
+                assert_eq!(
+                    (s.screen, s.pending, s.quit.is_none(), s.rows()[s.selected].0),
+                    (Screen::ConfirmQuit, None, true, Action::Back)
+                );
                 step(&mut s);
                 s.accessible_action = Some(choice);
                 let outcome = step(&mut s);
@@ -2657,5 +2400,4 @@ mod tests {
             }
         }
     }
-
 }

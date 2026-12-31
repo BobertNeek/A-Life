@@ -76,13 +76,9 @@ pub(super) fn store(folder: &Path, ms: u64, rgba: &image::RgbaImage) -> io::Resu
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "not a field-camera plate");
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > LIMIT {
-        return Err(invalid());
-    }
+    alife_core::bail_if!(!meta.is_file() || meta.len() > LIMIT, invalid());
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT || !valid_header(&bytes) {
-        return Err(invalid());
-    }
+    alife_core::bail_if!(bytes.len() as u64 > LIMIT || !valid_header(&bytes), invalid());
     Ok(bytes)
 }

@@ -181,4 +181,3 @@ fn playlist(out: &mut impl Write, saved: &mut [(u32, f64)], fps: u32) -> io::Res
     }
     Ok(())
 }
-

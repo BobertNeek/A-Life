@@ -1,20 +1,45 @@
 use super::*;
-use crate as world;
-use crate::{AssetManifest, CanonicalNewGame, CreatureSaveState, PortableSaveFile, RuntimeConfig};
+use crate::{
+    create_canonical_new_game_with_n2048_germline_and_breeds, AssetManifest, CanonicalNewGame, CanonicalNewGameConfig,
+    CreatureSaveState, FoundingBreedPlan, PortableSaveFile, RuntimeConfig,
+};
 use alife_core::{
     AlleleSide, BrainScaleTier, ChromosomeKind, CompiledSynapseKind, DevelopmentState, MutationRecord,
-    NormalizedScalar, PhenotypeCompiler,
+    NormalizedScalar, PhenotypeCompiler, SensorProfile,
 };
-use std::time::Instant;
 
-use garden::{advance, founders};
+fn founders() -> CanonicalNewGame {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/founders/standard-n2048-r86");
+    let asset = |name| std::fs::read(path.join(name)).unwrap();
+    let inputs = serde_json::from_slice(&asset("compiler-inputs.json")).unwrap();
+    let donor = serde_json::from_slice(&asset("donor-genome.json")).unwrap();
+    let wiring = serde_json::from_slice(&asset("inherited-wiring.json")).unwrap();
+    let mut config = CanonicalNewGameConfig::phase3(53047, 4).unwrap();
+    config.brain_class = BrainScaleTier::Standard2048;
+    config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    create_canonical_new_game_with_n2048_germline_and_breeds(
+        &config,
+        &inputs,
+        Some(&donor),
+        Some(&wiring),
+        FoundingBreedPlan::RivalLineages,
+        false,
+    )
+    .unwrap()
+}
+
+fn advance(world: &mut HeadlessWorld, ticks: u64) {
+    for _ in 0..ticks {
+        world.try_advance_tick().unwrap();
+    }
+}
 
 fn portable_round_trip(world: &HeadlessWorld, founders: &[CreatureSaveState]) -> HeadlessWorld {
     let mut creatures = founders.to_vec();
     for creature in &mut creatures {
         let state = world.organism_registry().get(creature.organism_id).unwrap().biochemistry();
         creature.development_tick = state.development.last_update_tick;
-        creature.mind.tick = state.tick;
+
         creature.mind.homeostasis = state.homeostasis;
     }
     let save = PortableSaveFile::from_headless_world(
@@ -134,17 +159,13 @@ fn guided_evolution_r86_pregnancy_repair_resume_laying_and_hatch() {
     let mut counters = GuidedEvolutionStats::default();
     for age in 1..GESTATION_TICKS {
         let tick = Tick(probe.conceived_at.raw() + age);
-        if let Some(circuit) = scheduled_circuit(&probe, tick) {
-            let at = Instant::now();
+        if scheduled_circuit(&probe, tick).is_some() {
             let restored = counters.inspect(&probe, tick).unwrap();
-            println!("{circuit:?} repair at age {age} including expression {:?}", at.elapsed());
             probe.genome = restored.into();
-            // Full admission is an independent test oracle, outside the timer.
             compile(&probe.genome);
         }
     }
     assert!(probe.genome.as_ref() == &expected);
-    let started = Instant::now();
     advance(&mut world, GESTATION_TICKS / 2);
     let early = world.guided_evolution_stats().unwrap();
     assert_eq!(
@@ -208,10 +229,4 @@ fn guided_evolution_r86_pregnancy_repair_resume_laying_and_hatch() {
     assert!(passed.motor_learning_rate() > 0.);
     assert!(next.brain.construction.maternal_learning.sleep_staging_rate() > 0.);
     assert!(next.brain.construction.maternal_learning.eligibility_decay() > 0.);
-    println!(
-        "induced damage, two continuations including hatch {:?}, {:?}",
-        started.elapsed(),
-        world.guided_evolution_stats()
-    );
 }
-

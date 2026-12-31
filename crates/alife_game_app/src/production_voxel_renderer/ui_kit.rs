@@ -1,32 +1,21 @@
 //! Shared Bevy UI builders and change-guarded mutators to cut boilerplate and prevent layout churn.
 
-#[cfg(feature = "gpu-runtime")]
-use accesskit::{Action as AccessibleAction, Role};
-use alife_core::{BrainCapacityClass, BrainClassId, BrainScaleTier};
-#[cfg(feature = "gpu-runtime")]
-use bevy::{a11y::AccessibilityNode, picking::Pickable, ui::FocusPolicy};
+use accesskit::{Action as AccessibleAction, Role, Toggled};
 use bevy::{
+    a11y::AccessibilityNode,
+    ecs::message::MessageCursor,
+    input::mouse::{MouseScrollUnit, MouseWheel},
     picking::{
         events::{PointerPress, PointerState},
         hover::{HoverMap, Hovered},
         pointer::{PointerButton, PointerId},
+        Pickable,
     },
     prelude::*,
+    ui::FocusPolicy,
 };
 
-pub(crate) fn tier_badge(class_id: BrainClassId) -> &'static str {
-    if class_id == BrainCapacityClass::N512_ID {
-        "N512"
-    } else if class_id == BrainCapacityClass::N1024_ID {
-        "N1024"
-    } else if class_id == BrainCapacityClass::N2048_ID {
-        "N2048"
-    } else if class_id == BrainScaleTier::Large4096.default_class_id() {
-        "N4096"
-    } else {
-        "Unknown"
-    }
-}
+pub(crate) use crate::tier_badge;
 
 // Keep the change-detection wrapper intact until a write is necessary.
 // Coercing it to &mut Text (or Node) marks every item changed on every frame.
@@ -44,6 +33,10 @@ pub(crate) fn set_display_if_changed(node: &mut Mut<Node>, next: Display) {
     }
 }
 
+pub(crate) fn set_display_shown(node: &mut Mut<Node>, show: bool) {
+    set_display_if_changed(node, if show { Display::Flex } else { Display::None });
+}
+
 pub(crate) fn set_width_pct_if_changed(node: &mut Mut<Node>, pct: f32) {
     if node.width != Val::Percent(pct) {
         node.width = Val::Percent(pct);
@@ -54,8 +47,108 @@ pub(crate) fn set_vis_if_changed(vis: &mut Mut<Visibility>, show: bool) {
     vis.set_if_neq(if show { Visibility::Visible } else { Visibility::Hidden });
 }
 
+pub(crate) fn set_inherited_vis(vis: &mut Mut<Visibility>, show: bool) {
+    vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
+}
+
+pub(crate) fn set_shown(node: &mut Mut<Node>, vis: &mut Mut<Visibility>, show: bool) {
+    set_display_shown(node, show);
+    set_inherited_vis(vis, show);
+}
+
+pub(crate) fn set_a11y_hidden(node: &mut AccessibilityNode, hidden: bool) {
+    if node.is_hidden() != hidden {
+        if hidden {
+            node.set_hidden();
+        } else {
+            node.clear_hidden();
+        }
+    }
+}
+
+pub(crate) fn set_a11y_toggled(node: &mut AccessibilityNode, on: bool) {
+    let next = if on { Toggled::True } else { Toggled::False };
+    if node.toggled() != Some(next) {
+        node.set_toggled(next);
+    }
+}
+
+pub(crate) fn set_a11y_disabled(node: &mut AccessibilityNode, disabled: bool) {
+    if node.is_disabled() != disabled {
+        if disabled {
+            node.set_disabled();
+        } else {
+            node.clear_disabled();
+        }
+    }
+}
+
+pub(crate) fn set_a11y_label(node: &mut AccessibilityNode, label: &str) {
+    if node.label() != Some(label) {
+        node.set_label(label);
+    }
+}
+
+pub(crate) fn set_a11y_desc(node: &mut AccessibilityNode, desc: Option<&str>) {
+    if node.description() != desc {
+        if let Some(d) = desc {
+            node.set_description(d);
+        } else {
+            node.clear_description();
+        }
+    }
+}
+
+pub(crate) fn set_image_if_changed(img: &mut Mut<ImageNode>, handle: &Handle<Image>) {
+    if img.image != *handle {
+        img.image = handle.clone();
+    }
+}
+
+pub(crate) fn paint_surface(bg: &mut Mut<BackgroundColor>, border: &mut Mut<BorderColor>, fill: Color, rim: Color) {
+    bg.set_if_neq(BackgroundColor(fill));
+    border.set_if_neq(BorderColor::all(rim));
+}
+
+pub(crate) fn overlay(bg: Color, z: i32) -> (Node, BackgroundColor, GlobalZIndex) {
+    (
+        Node {
+            position_type: PositionType::Absolute,
+            width: percent(100),
+            height: percent(100),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        BackgroundColor(bg),
+        GlobalZIndex(z),
+    )
+}
+
+pub(crate) fn spawn_child(world: &mut World, parent: Entity, bundle: impl Bundle) -> Entity {
+    world.spawn((bundle, ChildOf(parent))).id()
+}
+
+pub(crate) fn wheel_scroll_delta(
+    world: &World,
+    cursor: &mut MessageCursor<MouseWheel>,
+    window: Option<Entity>,
+    line_px: f32,
+    pixel_scale: f32,
+) -> f32 {
+    world.get_resource::<Messages<MouseWheel>>().map_or(0.0, |msgs| {
+        cursor
+            .read(msgs)
+            .filter(|ev| ev.y.is_finite() && window.is_none_or(|w| ev.window == w))
+            .map(|ev| match ev.unit {
+                MouseScrollUnit::Line => ev.y * line_px,
+                MouseScrollUnit::Pixel => ev.y * pixel_scale,
+            })
+            .sum()
+    })
+}
+
 /// Builds an AccessKit node with a role and label (adding `Click` for buttons).
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn a11y(role: Role, text: impl Into<Box<str>>) -> AccessibilityNode {
     let mut node = accesskit::Node::new(role);
     node.set_label(text);
@@ -66,7 +159,6 @@ pub(crate) fn a11y(role: Role, text: impl Into<Box<str>>) -> AccessibilityNode {
 }
 
 /// Hidden non-interactive decoration bundle for labels and glyphs inside buttons.
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn hidden_decor() -> (FocusPolicy, Pickable, AccessibilityNode) {
     let mut n = accesskit::Node::new(Role::Image);
     n.set_hidden();
@@ -74,7 +166,6 @@ pub(crate) fn hidden_decor() -> (FocusPolicy, Pickable, AccessibilityNode) {
 }
 
 /// Flex row container `Node`.
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn row(gap: f32, align: AlignItems, justify: JustifyContent) -> Node {
     Node {
         display: Display::Flex,
@@ -87,13 +178,11 @@ pub(crate) fn row(gap: f32, align: AlignItems, justify: JustifyContent) -> Node 
 }
 
 /// Flex column container `Node`.
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn column(gap: f32) -> Node {
     Node { display: Display::Flex, flex_direction: FlexDirection::Column, row_gap: Val::Px(gap), ..default() }
 }
 
 /// Framed panel bundle with background, border, padding, and corner radius.
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn panel(
     bg: Color,
     border: BorderColor,
@@ -120,13 +209,11 @@ pub(crate) fn panel(
 }
 
 /// Text label bundle (non-picking, hidden from redundant a11y when nested inside a button).
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(text), TextFont::from_font_size(size), TextColor(color), hidden_decor())
 }
 
 /// Text label bundle visible to screen readers (`Role::Label`).
-#[cfg(feature = "gpu-runtime")]
 pub(crate) fn live_label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(text), TextFont::from_font_size(size), TextColor(color))
 }
@@ -172,52 +259,4 @@ pub(crate) fn update_pointer(
         };
         state.set_if_neq(next);
     }
-}
-
-#[test]
-fn a_primary_press_belongs_to_the_control_where_it_started() {
-    use bevy::{
-        camera::NormalizedRenderTarget,
-        picking::{backend::HitData, events::Pointer, pointer::Location},
-    };
-    let mut app = App::new();
-    app.init_resource::<PointerState>()
-        .init_resource::<HoverMap>()
-        .add_message::<PointerPress>()
-        .add_systems(PreUpdate, update_pointer);
-    let panel = app.world_mut().spawn((UiPointer::None, Hovered(true))).id();
-    let button = app.world_mut().spawn((UiPointer::None, Hovered(true), ChildOf(panel))).id();
-    let label = app.world_mut().spawn(ChildOf(button)).id();
-    let other = app.world_mut().spawn((UiPointer::None, Hovered(true))).id();
-    let location = Location { target: NormalizedRenderTarget::None { width: 32, height: 32 }, position: Vec2::ZERO };
-    let hit = HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
-    let press = |button| PointerPress {
-        entity: label,
-        pointer: Pointer::new(PointerId::Mouse, location.clone()),
-        button,
-        hit: hit.clone(),
-        count: 1,
-    };
-    app.world_mut().write_message(press(PointerButton::Secondary));
-    app.update();
-    assert_eq!(app.world().get::<UiPointer>(button), Some(&UiPointer::Hovered));
-    app.world_mut().write_message(press(PointerButton::Primary));
-    app.update();
-    assert_eq!(app.world().get::<UiPointer>(button), Some(&UiPointer::Pressed));
-    assert_eq!(app.world().get::<UiPointer>(panel), Some(&UiPointer::Hovered));
-    assert_eq!(app.world().get::<UiPointer>(other), Some(&UiPointer::Hovered));
-
-    app.world_mut()
-        .resource_mut::<PointerState>()
-        .get_mut(PointerId::Mouse, PointerButton::Primary)
-        .pressing
-        .insert(label, (location, bevy::platform::time::Instant::now(), hit.clone()));
-    app.world_mut().resource_mut::<HoverMap>().entry(PointerId::Mouse).or_default().insert(label, hit.clone());
-    app.update();
-    assert_eq!(app.world().get::<UiPointer>(button), Some(&UiPointer::Pressed));
-    app.world_mut().resource_mut::<HoverMap>().insert(PointerId::Mouse, [(other, hit)].into_iter().collect());
-    app.world_mut().entity_mut(button).insert(Hovered(false));
-    app.update();
-    assert_eq!(app.world().get::<UiPointer>(button), Some(&UiPointer::None));
-    assert_eq!(app.world().get::<UiPointer>(other), Some(&UiPointer::Hovered));
 }

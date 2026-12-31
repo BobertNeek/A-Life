@@ -132,4 +132,3 @@ impl HeadlessWorld {
         EatFailureReason::Other
     }
 }
-

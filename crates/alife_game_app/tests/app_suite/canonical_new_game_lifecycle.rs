@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use alife_core::BrainScaleTier;
 #[cfg(feature = "gpu-tests")]
 use alife_core::{
-    BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId, PolicyBackend, ScaffoldContractError,
+    BrainCapacityClass, ContractError, CreatureGenome, FoundationGeneticIdentity, OrganismId, PolicyBackend,
     SensorProfile, Tick, WorldEntityId,
 };
 #[cfg(feature = "gpu-tests")]
@@ -101,7 +101,7 @@ fn n512_record_with_unknown_foundation_metadata_is_not_compatibility_admitted() 
             Tick::ZERO,
             SensorProfile::GroundedObjectSlotsV1,
         ),
-        Err(ScaffoldContractError::PhenotypeCompile)
+        Err(ContractError::PhenotypeCompile)
     );
 }
 

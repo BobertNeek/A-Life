@@ -1,8 +1,7 @@
 //! Immutable content-addressed creature birth/life archive and lineage index.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -11,10 +10,9 @@ use std::{
 use alife_core::{
     ArchiveAssetKind, ArchiveAssetRef, ArchiveCheckpointDisposition, ArchiveCheckpointRef, ArchiveCheckpointRetention,
     ArchivePageRef, ArchiveRetirementReceipt, Blake3Digest, BrainCapacityClass, BrainGenome, BrainPhenotype,
-    CreatureArchiveManifest, CreatureGenome, CreatureLifeArchiveRecord, ExperienceSequenceId,
-    FoundationGeneticIdentity, FoundationWeightAsset, GeneticArchiveRecord, GenomeId, LineageId,
-    N512FounderProjectionReceipt, OrganismId, PassiveLifeStatistics, PhenotypeHash, ScaffoldContractError,
-    SensorProfile, Tick, Validate, CREATURE_ARCHIVE_SCHEMA_VERSION,
+    ContractError, CreatureArchiveManifest, CreatureGenome, CreatureLifeArchiveRecord, ExperienceSequenceId,
+    FoundationWeightAsset, GeneticArchiveRecord, OrganismId, PassiveLifeStatistics, Tick, Validate,
+    CREATURE_ARCHIVE_SCHEMA_VERSION,
 };
 
 mod bundle;
@@ -24,8 +22,6 @@ pub const ARCHIVE_PAGE_BYTES: usize = 65_536;
 pub const DEFAULT_FULL_STATE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_TEMPORARY_PER_RUN: u32 = 64;
 pub const DEFAULT_MAX_AUTOMATIC_PER_RUN: u32 = 24;
-pub const MAX_COMPOSITE_BIRTH_BATCH_ITEMS: usize = 256;
-pub const MAX_COMPOSITE_BIRTH_BATCH_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_CHECKPOINT_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_CHECKPOINT_COMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_CHECKPOINT_PAGE_COMPRESSED_BYTES: u64 = 256 * 1024;
@@ -39,7 +35,7 @@ pub enum ArchiveError {
     #[error("archive JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("archive contract error: {0}")]
-    Contract(#[from] ScaffoldContractError),
+    Contract(#[from] ContractError),
     #[error("archive integrity error: {0}")]
     Integrity(String),
 }
@@ -70,9 +66,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, ArchiveError> {
 fn write_if_absent_verified(dest: &Path, bytes: &[u8]) -> Result<(), ArchiveError> {
     if dest.exists() {
         let existing = fs::read(dest)?;
-        if existing != bytes {
-            return Err(integrity("content-addressed archive collision mismatch"));
-        }
+        alife_core::bail_if!(existing != bytes, integrity("content-addressed archive collision mismatch"));
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
@@ -80,20 +74,6 @@ fn write_if_absent_verified(dest: &Path, bytes: &[u8]) -> Result<(), ArchiveErro
     }
     alife_storage::write_atomic(dest, bytes)?;
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineageGenomeDisplayAbi {
-    CanonicalV2,
-}
-
-impl LineageGenomeDisplayAbi {
-    pub const fn label(self) -> &'static str {
-        "Canonical v2"
-    }
-    pub const fn runtime_admissible(self) -> bool {
-        true
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,13 +95,13 @@ impl LineageLibraryConfig {
     }
 
     fn validate(&self) -> Result<(), ArchiveError> {
-        if self.root.as_os_str().is_empty()
-            || self.full_state_quota_bytes == 0
-            || self.max_temporary_per_run == 0
-            || self.max_automatic_per_run == 0
-        {
-            return Err(integrity("lineage library config must use nonzero bounded storage"));
-        }
+        alife_core::bail_if!(
+            self.root.as_os_str().is_empty()
+                || self.full_state_quota_bytes == 0
+                || self.max_temporary_per_run == 0
+                || self.max_automatic_per_run == 0,
+            integrity("lineage library config must use nonzero bounded storage")
+        );
         Ok(())
     }
 }
@@ -133,114 +113,6 @@ pub struct GeneticArchiveInput<'a> {
     pub genome: &'a BrainGenome,
     pub phenotype: &'a BrainPhenotype,
     pub foundation_asset_bytes: Option<&'a [u8]>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CompositeGeneticArchiveBatchInput<'a> {
-    pub source_run_id: &'a str,
-    pub organism_id: OrganismId,
-    pub genome_id: GenomeId,
-    pub lineage_id: LineageId,
-    pub birth_tick: Tick,
-    pub foundation: FoundationGeneticIdentity,
-    pub foundation_content_digest: Blake3Digest,
-    pub sensor_profile: SensorProfile,
-    pub projection_receipt: Option<&'a N512FounderProjectionReceipt>,
-    pub phenotype_hash: PhenotypeHash,
-    pub creature_genome: &'a CreatureGenome,
-    pub phenotype: &'a BrainPhenotype,
-    pub foundation_asset_bytes: &'a [u8],
-}
-
-macro_rules! def_birth_record {
-    ($name:ident) => {
-        #[derive(Debug, Clone, PartialEq)]
-        pub struct $name {
-            source_run_id: String,
-            organism_id: OrganismId,
-            genome_id: GenomeId,
-            lineage_id: LineageId,
-            birth_tick: Tick,
-            manifest_digest: Blake3Digest,
-            manifest: CreatureArchiveManifest,
-        }
-        impl $name {
-            pub fn source_run_id(&self) -> &str {
-                &self.source_run_id
-            }
-            pub const fn organism_id(&self) -> OrganismId {
-                self.organism_id
-            }
-            pub const fn genome_id(&self) -> GenomeId {
-                self.genome_id
-            }
-            pub const fn lineage_id(&self) -> LineageId {
-                self.lineage_id
-            }
-            pub const fn birth_tick(&self) -> Tick {
-                self.birth_tick
-            }
-            pub const fn manifest_digest(&self) -> Blake3Digest {
-                self.manifest_digest
-            }
-            pub const fn manifest(&self) -> &CreatureArchiveManifest {
-                &self.manifest
-            }
-        }
-    };
-}
-def_birth_record!(PreparedCompositeBirth);
-def_birth_record!(CommittedCompositeBirth);
-
-struct StagedBlob {
-    path: PathBuf,
-    bytes: Vec<u8>,
-}
-
-pub struct PreparedCompositeBirthBatch {
-    items: Vec<PreparedCompositeBirth>,
-    blobs: Vec<StagedBlob>,
-}
-
-impl fmt::Debug for PreparedCompositeBirthBatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PreparedCompositeBirthBatch").field("items", &self.items).finish()
-    }
-}
-
-impl PreparedCompositeBirthBatch {
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-    pub fn items(&self) -> &[PreparedCompositeBirth] {
-        &self.items
-    }
-    pub fn manifest_digests(&self) -> Vec<Blake3Digest> {
-        self.items.iter().map(PreparedCompositeBirth::manifest_digest).collect()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CommittedCompositeBirthBatch {
-    entries: Vec<CommittedCompositeBirth>,
-}
-
-impl CommittedCompositeBirthBatch {
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    pub fn entries(&self) -> &[CommittedCompositeBirth] {
-        &self.entries
-    }
-    pub fn manifest_digests(&self) -> Vec<Blake3Digest> {
-        self.entries.iter().map(CommittedCompositeBirth::manifest_digest).collect()
-    }
 }
 
 pub struct LifeArchiveInput<'a> {
@@ -353,128 +225,6 @@ impl LineageLibrary {
             return Err(integrity("archive asset digest or size mismatch"));
         }
         Ok(bytes)
-    }
-
-    pub fn prepare_composite_birth_batch(
-        &self,
-        inputs: &[CompositeGeneticArchiveBatchInput<'_>],
-    ) -> Result<PreparedCompositeBirthBatch, ArchiveError> {
-        if inputs.is_empty() || inputs.len() > MAX_COMPOSITE_BIRTH_BATCH_ITEMS {
-            return Err(integrity("composite birth batch count out of bounds"));
-        }
-        let mut items = Vec::with_capacity(inputs.len());
-        let mut blobs = Vec::new();
-        let mut total_bytes = 0_u64;
-        let mut seen = BTreeSet::new();
-        for input in inputs {
-            validate_run_id(input.source_run_id)?;
-            input.organism_id.validate()?;
-            if !seen.insert((input.source_run_id, input.organism_id.raw())) {
-                return Err(integrity("duplicate organism in composite birth batch"));
-            }
-            if self.latest_manifest_for(input.source_run_id, input.organism_id)?.is_some() {
-                return Err(integrity("organism already exists in lineage archive"));
-            }
-            input.creature_genome.validate_contract()?;
-            let brain_genome = input.creature_genome.express()?.brain_genome;
-            input
-                .phenotype
-                .validate_against(&BrainCapacityClass::production_for_id(input.phenotype.brain_class_id())?)?;
-            validate_genetic_foundation_asset(input.phenotype, Some(input.foundation_asset_bytes))?;
-            let genome_bytes = serde_json::to_vec(&brain_genome)?;
-            let composite_bytes = serde_json::to_vec(input.creature_genome)?;
-            let foundation_bytes = input.foundation_asset_bytes.to_vec();
-
-            let genome_digest = digest_bytes(&genome_bytes);
-            let composite_digest = digest_bytes(&composite_bytes);
-            let foundation_digest = digest_bytes(&foundation_bytes);
-            let (abi, lang) = (input.phenotype.foundation_abi(), input.phenotype.language_codebook());
-            let manifest = CreatureArchiveManifest {
-                schema_version: CREATURE_ARCHIVE_SCHEMA_VERSION,
-                genetic: GeneticArchiveRecord {
-                    source_run_id: input.source_run_id.to_string(),
-                    organism_id: input.organism_id,
-                    genome_id: input.genome_id,
-                    lineage_id: Some(input.lineage_id),
-                    brain_class_id: input.phenotype.brain_class_id(),
-                    birth_tick: input.birth_tick,
-                    sensor_profile: input.sensor_profile,
-                    phenotype_hash: input.phenotype_hash,
-                    foundation_id: abi.foundation_id(),
-                    foundation_version: abi.foundation_version(),
-                    compatibility_family_id: abi.compatibility_family_id(),
-                    foundation_payload_digest: abi.foundation_payload_digest(),
-                    persistent_address_map_digest: input.phenotype.persistent_address_map().digest(),
-                    language_codebook_id: lang.id(),
-                    language_codebook_digest: lang.canonical_digest(),
-                    genome_asset: ArchiveAssetRef {
-                        kind: ArchiveAssetKind::Genome,
-                        digest: genome_digest,
-                        size_bytes: genome_bytes.len() as u64,
-                    },
-                    composite_genome_asset: Some(ArchiveAssetRef {
-                        kind: ArchiveAssetKind::CompositeGenome,
-                        digest: composite_digest,
-                        size_bytes: composite_bytes.len() as u64,
-                    }),
-                    foundation_asset: Some(ArchiveAssetRef {
-                        kind: ArchiveAssetKind::Foundation,
-                        digest: foundation_digest,
-                        size_bytes: foundation_bytes.len() as u64,
-                    }),
-                },
-                previous_manifest_digest: None,
-                life: None,
-            };
-            manifest.validate_contract()?;
-            let manifest_bytes = serde_json::to_vec(&manifest)?;
-            let manifest_digest = digest_bytes(&manifest_bytes);
-            for (path, bytes) in [
-                (self.asset_path(genome_digest), genome_bytes),
-                (self.asset_path(composite_digest), composite_bytes),
-                (self.asset_path(foundation_digest), foundation_bytes),
-                (self.manifest_path(manifest_digest), manifest_bytes),
-            ] {
-                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                if total_bytes > MAX_COMPOSITE_BIRTH_BATCH_BYTES {
-                    return Err(integrity("composite birth batch exceeds byte limit"));
-                }
-                blobs.push(StagedBlob { path, bytes });
-            }
-            items.push(PreparedCompositeBirth {
-                source_run_id: input.source_run_id.to_string(),
-                organism_id: input.organism_id,
-                genome_id: input.genome_id,
-                lineage_id: input.lineage_id,
-                birth_tick: input.birth_tick,
-                manifest_digest,
-                manifest,
-            });
-        }
-        Ok(PreparedCompositeBirthBatch { items, blobs })
-    }
-
-    pub fn commit_composite_birth_batch(
-        &mut self,
-        prepared: PreparedCompositeBirthBatch,
-    ) -> Result<CommittedCompositeBirthBatch, ArchiveError> {
-        for blob in &prepared.blobs {
-            write_if_absent_verified(&blob.path, &blob.bytes)?;
-        }
-        let mut entries = Vec::with_capacity(prepared.items.len());
-        for item in prepared.items {
-            self.index.insert(item.manifest_digest, index_row(item.manifest_digest, &item.manifest));
-            entries.push(CommittedCompositeBirth {
-                source_run_id: item.source_run_id,
-                organism_id: item.organism_id,
-                genome_id: item.genome_id,
-                lineage_id: item.lineage_id,
-                birth_tick: item.birth_tick,
-                manifest_digest: item.manifest_digest,
-                manifest: item.manifest,
-            });
-        }
-        Ok(CommittedCompositeBirthBatch { entries })
     }
 
     pub fn archive_birth(&mut self, input: GeneticArchiveInput<'_>) -> Result<Blake3Digest, ArchiveError> {
@@ -592,9 +342,7 @@ impl LineageLibrary {
     }
 
     pub fn archive_life(&mut self, input: LifeArchiveInput<'_>) -> Result<ArchiveRetirementReceipt, ArchiveError> {
-        if input.statistics_bytes.is_empty() {
-            return Err(integrity("life archive requires final statistics"));
-        }
+        alife_core::bail_if!(input.statistics_bytes.is_empty(), integrity("life archive requires final statistics"));
         let birth = self.load_manifest(input.birth_manifest_digest)?;
         if birth.life.is_some() || birth.previous_manifest_digest.is_some() {
             return Err(integrity("life archive must extend an immutable birth manifest"));
@@ -648,9 +396,7 @@ impl LineageLibrary {
 
     pub fn load_manifest(&self, digest: Blake3Digest) -> Result<CreatureArchiveManifest, ArchiveError> {
         let bytes = read_bounded(&self.manifest_path(digest), MAX_MANIFEST_BYTES)?;
-        if digest_bytes(&bytes) != digest {
-            return Err(integrity("creature manifest digest mismatch"));
-        }
+        alife_core::bail_if!(digest_bytes(&bytes) != digest, integrity("creature manifest digest mismatch"));
         let manifest: CreatureArchiveManifest = serde_json::from_slice(&bytes)?;
         manifest.validate_contract()?;
         Ok(manifest)
@@ -658,11 +404,11 @@ impl LineageLibrary {
 
     pub fn read_checkpoint(&self, r: &ArchiveCheckpointRef) -> Result<Vec<u8>, ArchiveError> {
         r.validate_contract()?;
-        if r.total_uncompressed_bytes > MAX_CHECKPOINT_DECODED_BYTES
-            || r.total_compressed_bytes > MAX_CHECKPOINT_COMPRESSED_BYTES
-        {
-            return Err(integrity("checkpoint byte limit exceeded"));
-        }
+        alife_core::bail_if!(
+            r.total_uncompressed_bytes > MAX_CHECKPOINT_DECODED_BYTES
+                || r.total_compressed_bytes > MAX_CHECKPOINT_COMPRESSED_BYTES,
+            integrity("checkpoint byte limit exceeded")
+        );
         let dir = self.config.root.join("checkpoints").join(r.digest.to_string());
         let mut out = Vec::with_capacity(r.total_uncompressed_bytes as usize);
         for (i, page) in r.pages.iter().enumerate() {
@@ -708,14 +454,6 @@ impl LineageLibrary {
         Ok(genome)
     }
 
-    pub fn lineage_genome_display_abi(
-        &self,
-        manifest: &CreatureArchiveManifest,
-    ) -> Result<LineageGenomeDisplayAbi, ArchiveError> {
-        let _ = self.load_brain_genome(manifest)?;
-        Ok(LineageGenomeDisplayAbi::CanonicalV2)
-    }
-
     pub fn load_creature_genome(&self, manifest: &CreatureArchiveManifest) -> Result<CreatureGenome, ArchiveError> {
         manifest.validate_contract()?;
         let g = &manifest.genetic;
@@ -742,26 +480,6 @@ impl LineageLibrary {
             ))
         });
         Ok(rows.into_iter().map(|r| r.digest).collect())
-    }
-
-    pub fn latest_manifest_digests(&self) -> Result<Vec<Blake3Digest>, ArchiveError> {
-        let mut rows: Vec<_> = self.index.values().collect();
-        rows.sort_by(|a, b| {
-            a.source_run_id
-                .cmp(&b.source_run_id)
-                .then_with(|| a.organism_id.cmp(&b.organism_id))
-                .then_with(|| b.is_life.cmp(&a.is_life))
-                .then_with(|| b.death_tick.cmp(&a.death_tick))
-                .then_with(|| b.digest.cmp(&a.digest))
-        });
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            if seen.insert((&row.source_run_id, row.organism_id)) {
-                out.push(row.digest);
-            }
-        }
-        Ok(out)
     }
 
     pub fn manifest_count(&self) -> Result<u64, ArchiveError> {
@@ -798,7 +516,12 @@ impl LineageLibrary {
             .index
             .values()
             .filter(|r| r.source_run_id == source_run_id && r.organism_id == organism_id.raw())
-            .max_by(|a, b| a.is_life.cmp(&b.is_life).then_with(|| a.death_tick.cmp(&b.death_tick)).then_with(|| a.digest.cmp(&b.digest)))
+            .max_by(|a, b| {
+                a.is_life
+                    .cmp(&b.is_life)
+                    .then_with(|| a.death_tick.cmp(&b.death_tick))
+                    .then_with(|| a.digest.cmp(&b.digest))
+            })
             .map(|r| r.digest))
     }
 }

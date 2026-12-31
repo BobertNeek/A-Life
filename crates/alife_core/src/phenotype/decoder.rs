@@ -4,8 +4,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    CandidateActionFamily, CandidateFeatureVector, CanonicalDigestBuilder, DriveSnapshot, LobeKind, MotorChannel,
-    ScaffoldContractError, CANDIDATE_FEATURE_COUNT,
+    CandidateActionFamily, CanonicalDigestBuilder, ContractError::PhenotypeCompile, ContractResult, LobeKind,
+    MotorChannel, CANDIDATE_FEATURE_COUNT,
 };
 
 use super::{BrainPhenotype, CompiledSynapseKind, DecoderHeadKind, MemoryChannelPlan};
@@ -63,74 +63,9 @@ pub struct CandidateDecoderFamilyPlan {
 
 impl CandidateDecoderFamilyPlan {
     copy_getters! {
-        family: CandidateActionFamily,
-        bias: f32,
-        innate_drive_mask: u32,
-        innate_gain: f32,
-        innate_cue_lane: Option<u8>,
-        innate_cue_inverted: bool,
-        innate_requires_reach: bool,
-    }
-    /// Innate salience is a gene-compiled part of this decoder, not a world score.
-    pub fn innate_contribution(&self, drives: DriveSnapshot, features: CandidateFeatureVector) -> f32 {
-        // Targetless NO_POSTURE is the neutral Posture choice; emergency drives
-        // must not penalize it below Rest.
-        if self.family == CandidateActionFamily::Other
-            && features.0[0] == 0.0
-            && features.0[1] == 0.0
-            && features.0[21] == 1.0
-            && features.0[22] == 0.0
-            && features.0[23] == 1.0
-        {
-            return 0.0;
-        }
-        let noncontact_avoid = self.family == CandidateActionFamily::Avoid
-            && self.innate_cue_lane == Some(15)
-            && self.innate_cue_inverted
-            && !self.innate_requires_reach
-            && features.0[18] == 0.0;
-        // Non-contact Avoid responds to fear/pain threats only, never bare
-        // ambient temperature stress (e.g. fleeing a safe hearth when cold).
-        let effective_mask =
-            if noncontact_avoid { self.innate_drive_mask & ((1 << 2) | (1 << 3)) } else { self.innate_drive_mask };
-        let urgency = drives
-            .to_array()
-            .iter()
-            .enumerate()
-            .filter(|(lane, _)| effective_mask & (1 << lane) != 0)
-            .map(|(_, value)| *value)
-            .fold(0.0_f32, f32::max);
-        let cue = self.innate_cue_lane.map_or(1.0, |lane| {
-            let noncontact_bearing =
-                (1.0 - features.0[18]) * (features.0[0].abs() + features.0[1].abs()).clamp(0.0, 1.0);
-            let signal = if lane == INNATE_NONCONTACT_CUE {
-                let chem = features.0[15];
-                let valence_scale = if chem < -0.2 {
-                    0.0
-                } else if chem > 0.2 {
-                    1.0
-                } else {
-                    0.75
-                };
-                noncontact_bearing * valence_scale
-            } else {
-                features.0[usize::from(lane)]
-            };
-            // Before contact chemistry is unavailable; reviewed avoidance uses
-            // observed geometry while preserving the original cue metadata.
-            let signal = if noncontact_avoid {
-                noncontact_bearing
-            } else if self.innate_cue_inverted {
-                -signal
-            } else {
-                signal
-            };
-            ((signal - 0.4) / 0.6).clamp(0.0, 1.0)
-        });
-        // Match physical EAT_RADIUS (1.25 m / 8.0 m = 0.15625) so innate Ingest
-        // never fires beyond reachable distance.
-        let reach = if self.innate_requires_reach { ((0.15625 - features.0[2]) / 0.10).clamp(0.0, 1.0) } else { 1.0 };
-        (urgency - 0.55).max(0.0) * self.innate_gain * cue * reach
+        family: CandidateActionFamily, bias: f32, innate_drive_mask: u32, innate_gain: f32,
+        innate_cue_lane: Option<u8>, innate_cue_inverted: bool, innate_requires_reach: bool,
+        decoder_synapse_start: u32, decoder_synapse_count: u32,
     }
     pub(super) const fn with_innate_priority(
         mut self,
@@ -146,12 +81,6 @@ impl CandidateDecoderFamilyPlan {
         self.innate_cue_inverted = cue_inverted;
         self.innate_requires_reach = requires_reach;
         self
-    }
-    pub const fn decoder_synapse_start(&self) -> u32 {
-        self.decoder_synapse_start
-    }
-    pub const fn decoder_synapse_count(&self) -> u32 {
-        self.decoder_synapse_count
     }
     pub(super) const fn new(
         family: CandidateActionFamily,
@@ -189,43 +118,30 @@ validated_record! {
 
 impl CandidateDecoderPlan {
     copy_getters! {
-        schema_version: u16,
-        motor_start: u32,
-        motor_width: u16,
-        feature_count: u16,
-        flattened_input_lane_count: u16,
+        schema_version: u16, motor_start: u32, motor_width: u16, feature_count: u16,
+        flattened_input_lane_count: u16, canonical_digest: [u64; 4],
     }
-    pub const fn memory_channel(&self) -> Option<&MemoryChannelPlan> {
-        self.memory_channel.as_ref()
-    }
-    pub fn families(&self) -> &[CandidateDecoderFamilyPlan] {
-        &self.families
-    }
+    opt_ref_getters! { memory_channel: &MemoryChannelPlan }
+    slice_getters! { families: &[CandidateDecoderFamilyPlan] }
     pub fn decoder_synapse_count(&self) -> u32 {
         self.families.iter().try_fold(0_u32, |sum, row| sum.checked_add(row.decoder_synapse_count)).unwrap_or(u32::MAX)
     }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
-    }
-    pub fn factorized_motor_channels(
-        &self,
-        phenotype: &BrainPhenotype,
-    ) -> Result<Vec<MotorChannel>, ScaffoldContractError> {
+    pub fn factorized_motor_channels(&self, phenotype: &BrainPhenotype) -> ContractResult<Vec<MotorChannel>> {
         let architecture = phenotype.cognitive_architecture();
         let head_count = usize::from(architecture.motor_head_count());
         let width = architecture.motor_head_width();
         let channels: &[MotorChannel] = match architecture.motor_layout_schema_version() {
             1 => &FACTORIZED_MOTOR_CHANNELS,
             2 | 3 => &ORIENTATION_MOTOR_CHANNELS_V2,
-            _ => return Err(ScaffoldContractError::PhenotypeCompile),
+            _ => return Err(PhenotypeCompile),
         };
-        if head_count == 0
-            || head_count > channels.len()
-            || width == 0
-            || u32::from(width) * head_count as u32 > u32::from(self.motor_width)
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            head_count == 0
+                || head_count > channels.len()
+                || width == 0
+                || u32::from(width) * head_count as u32 > u32::from(self.motor_width),
+            PhenotypeCompile
+        );
         Ok(channels[..head_count].to_vec())
     }
     pub(super) fn try_new(
@@ -235,7 +151,7 @@ impl CandidateDecoderPlan {
         flattened_input_lane_count: u16,
         memory_channel: Option<MemoryChannelPlan>,
         families: Vec<CandidateDecoderFamilyPlan>,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let mut value = Self {
             schema_version: DECODER_SCHEMA_VERSION,
             motor_start,
@@ -250,146 +166,130 @@ impl CandidateDecoderPlan {
         value.canonical_digest = value.recompute_digest()?;
         Ok(value)
     }
-    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> ContractResult<()> {
         self.validate_local()?;
         self.factorized_motor_channels(phenotype)?;
         if let Some(plan) = self.memory_channel {
             let architecture = phenotype.cognitive_architecture();
-            if plan.max_candidate_gain().to_bits() != architecture.memory_candidate_bound().to_bits()
-                || (plan.schema_version() == 2) != (matches!(architecture.schema_version(), 4 | 5))
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            bail_if!(
+                plan.max_candidate_gain().to_bits() != architecture.memory_candidate_bound().to_bits()
+                    || (plan.schema_version() == 2) != (matches!(architecture.schema_version(), 4 | 5)),
+                PhenotypeCompile
+            );
         } else if matches!(phenotype.cognitive_architecture().schema_version(), 4 | 5) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
+            return Err(PhenotypeCompile);
         }
-        let capacity = crate::BrainCapacityClass::supported_for_id(phenotype.brain_class_id())?;
+        let capacity = crate::BrainCapacityClass::production_for_id(phenotype.brain_class_id())?;
         let execution = capacity.execution();
         let expected_stride = self
             .memory_channel
             .map_or(u32::from(execution.candidate_feature_count()), |plan| plan.decoder_input_stride());
         let expected_lanes =
             phenotype.cognitive_channel_plan().map_or(self.flattened_input_lane_count, |plan| plan.input_lane_end());
-        if self.feature_count != execution.candidate_feature_count()
-            || u32::from(self.flattened_input_lane_count) != expected_stride
-            || expected_lanes != phenotype.budgets().global.decoder_input_lanes
-            || self.flattened_input_lane_count > execution.max_decoder_input_lanes()
-            || self.decoder_synapse_count() > phenotype.budgets().global.action_decoder_synapses
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        let motor =
-            phenotype.lobe_layout().region(LobeKind::ActionPlanning).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        let motor_end =
-            self.motor_start.checked_add(u32::from(self.motor_width)).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        bail_if!(
+            self.feature_count != execution.candidate_feature_count()
+                || u32::from(self.flattened_input_lane_count) != expected_stride
+                || expected_lanes != phenotype.budgets().global.decoder_input_lanes
+                || self.flattened_input_lane_count > execution.max_decoder_input_lanes()
+                || self.decoder_synapse_count() > phenotype.budgets().global.action_decoder_synapses,
+            PhenotypeCompile
+        );
+        let motor = phenotype.lobe_layout().region(LobeKind::ActionPlanning).ok_or(PhenotypeCompile)?;
+        let motor_end = self.motor_start.checked_add(u32::from(self.motor_width)).ok_or(PhenotypeCompile)?;
         if !motor.enabled || self.motor_width == 0 || self.motor_start < motor.start || motor_end > motor.end() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
+            return Err(PhenotypeCompile);
         }
         for row in &self.families {
-            let end = row
-                .decoder_synapse_start
-                .checked_add(row.decoder_synapse_count)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            let slice = phenotype
-                .synapses()
-                .get(row.decoder_synapse_start as usize..end as usize)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            let end = row.decoder_synapse_start.checked_add(row.decoder_synapse_count).ok_or(PhenotypeCompile)?;
+            let slice =
+                phenotype.synapses().get(row.decoder_synapse_start as usize..end as usize).ok_or(PhenotypeCompile)?;
             for synapse in slice {
                 let CompiledSynapseKind::Decoder(coordinate) = synapse.kind() else {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
+                    return Err(PhenotypeCompile);
                 };
-                if coordinate.head() != DecoderHeadKind::ActionCandidate
-                    || coordinate.family() != row.family
-                    || coordinate.input_lane() >= self.feature_count
-                    || coordinate.motor_index() >= self.motor_width
-                    || synapse.source() != self.motor_start + u32::from(coordinate.motor_index())
-                    || synapse.target() != self.motor_start + u32::from(coordinate.motor_index())
-                {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
+                bail_if!(
+                    coordinate.head() != DecoderHeadKind::ActionCandidate
+                        || coordinate.family() != row.family
+                        || coordinate.input_lane() >= self.feature_count
+                        || coordinate.motor_index() >= self.motor_width
+                        || synapse.source() != self.motor_start + u32::from(coordinate.motor_index())
+                        || synapse.target() != self.motor_start + u32::from(coordinate.motor_index()),
+                    PhenotypeCompile
+                );
             }
         }
         Ok(())
     }
-    fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != DECODER_SCHEMA_VERSION
-            || self.motor_width == 0
-            || self.feature_count != CANDIDATE_FEATURE_COUNT as u16
-            || self.flattened_input_lane_count
-                != self.memory_channel.map_or(CANDIDATE_FEATURE_COUNT as u16, |plan| {
-                    u16::try_from(plan.decoder_input_stride()).unwrap_or(u16::MAX)
-                })
-            || self.families.len() != FAMILY_COUNT
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+    fn validate_shape(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != DECODER_SCHEMA_VERSION
+                || self.motor_width == 0
+                || self.feature_count != CANDIDATE_FEATURE_COUNT as u16
+                || self.flattened_input_lane_count
+                    != self.memory_channel.map_or(CANDIDATE_FEATURE_COUNT as u16, |plan| {
+                        u16::try_from(plan.decoder_input_stride()).unwrap_or(u16::MAX)
+                    })
+                || self.families.len() != FAMILY_COUNT,
+            PhenotypeCompile
+        );
         if let Some(plan) = self.memory_channel {
             plan.validate_contract()?;
         }
         let mut cursor = self.families.first().map_or(0, |row| row.decoder_synapse_start);
         for (raw, row) in self.families.iter().enumerate() {
-            let raw = u8::try_from(raw).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-            if row.family.raw() != raw
-                || row.bias.to_bits() != 0.0_f32.to_bits()
-                || row.innate_drive_mask & !0x1ff != 0
-                || !row.innate_gain.is_finite()
-                || row.innate_gain.abs() > 128.0
-                || row.innate_cue_lane.is_some_and(|lane| lane > INNATE_NONCONTACT_CUE)
-                || (row.innate_cue_lane == Some(INNATE_NONCONTACT_CUE)
-                    && (row.family != CandidateActionFamily::Approach
-                        || row.innate_cue_inverted
-                        || row.innate_requires_reach))
-                || (row.innate_cue_inverted && row.innate_cue_lane.is_none())
-                || (row.innate_drive_mask == 0
-                    && (row.innate_gain != 0.0
-                        || row.innate_cue_lane.is_some()
-                        || row.innate_cue_inverted
-                        || row.innate_requires_reach))
-                || (row.innate_drive_mask != 0 && row.innate_gain == 0.0)
-                || row.decoder_synapse_start != cursor
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            let raw = u8::try_from(raw).map_err(|_| PhenotypeCompile)?;
+            bail_if!(
+                row.family.raw() != raw
+                    || row.bias.to_bits() != 0.0_f32.to_bits()
+                    || row.innate_drive_mask & !0x1ff != 0
+                    || !row.innate_gain.is_finite()
+                    || row.innate_gain.abs() > 128.0
+                    || row.innate_cue_lane.is_some_and(|lane| lane > INNATE_NONCONTACT_CUE)
+                    || (row.innate_cue_lane == Some(INNATE_NONCONTACT_CUE)
+                        && (row.family != CandidateActionFamily::Approach
+                            || row.innate_cue_inverted
+                            || row.innate_requires_reach))
+                    || (row.innate_cue_inverted && row.innate_cue_lane.is_none())
+                    || (row.innate_drive_mask == 0
+                        && (row.innate_gain != 0.0
+                            || row.innate_cue_lane.is_some()
+                            || row.innate_cue_inverted
+                            || row.innate_requires_reach))
+                    || (row.innate_drive_mask != 0 && row.innate_gain == 0.0)
+                    || row.decoder_synapse_start != cursor,
+                PhenotypeCompile
+            );
             CandidateActionFamily::try_from_raw(raw)?;
-            cursor = cursor.checked_add(row.decoder_synapse_count).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            cursor = cursor.checked_add(row.decoder_synapse_count).ok_or(PhenotypeCompile)?;
         }
         Ok(())
     }
-    pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_local(&self) -> ContractResult<()> {
         self.validate_shape()?;
-        if self.recompute_digest()? != self.canonical_digest {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(self.recompute_digest()? != self.canonical_digest, PhenotypeCompile)
     }
-    fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(DECODER_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_u32(self.motor_start);
-        digest.write_u16(self.motor_width);
-        digest.write_u16(self.feature_count);
-        digest.write_u16(self.flattened_input_lane_count);
-        digest.write_bool(self.memory_channel.is_some());
+    fn recompute_digest(&self) -> ContractResult<[u64; 4]> {
+        let mut d = CanonicalDigestBuilder::new(DECODER_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_u32(self.motor_start);
+        d.write_u16s(&[self.motor_width, self.feature_count, self.flattened_input_lane_count]);
+        d.write_bool(self.memory_channel.is_some());
         if let Some(plan) = self.memory_channel {
-            for word in plan.canonical_digest() {
-                digest.write_u64(word);
-            }
+            d.write_u64s(&plan.canonical_digest());
         }
-        digest.write_sequence_len(self.families.len());
-        for row in &self.families {
-            digest.write_u8(row.family.raw());
-            digest.write_f32(row.bias)?;
+        d.try_write_seq(&self.families, |d, row| {
+            d.write_u8(row.family.raw());
+            d.write_f32(row.bias)?;
             if row.innate_drive_mask != 0 {
-                digest.write_u32(row.innate_drive_mask);
-                digest.write_f32(row.innate_gain)?;
-                digest.write_u8(row.innate_cue_lane.map_or(0, |lane| lane + 1));
-                digest.write_bool(row.innate_cue_inverted);
-                digest.write_bool(row.innate_requires_reach);
+                d.write_u32(row.innate_drive_mask);
+                d.write_f32(row.innate_gain)?;
+                d.write_u8(row.innate_cue_lane.map_or(0, |lane| lane + 1));
+                d.write_bools(&[row.innate_cue_inverted, row.innate_requires_reach]);
             }
-            digest.write_u32(row.decoder_synapse_start);
-            digest.write_u32(row.decoder_synapse_count);
-        }
-        Ok(digest.finish256())
+            d.write_u32s(&[row.decoder_synapse_start, row.decoder_synapse_count]);
+            Ok(())
+        })?;
+        Ok(d.finish256())
     }
 }
 
@@ -417,7 +317,7 @@ impl AuxiliaryDecoderPlan {
         output_width: u16,
         decoder_synapse_start: u32,
         decoder_synapse_count: u32,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let mut value = Self {
             schema_version: AUXILIARY_DECODER_SCHEMA_VERSION,
             head,
@@ -439,60 +339,49 @@ impl AuxiliaryDecoderPlan {
         decoder_synapse_count: u32,
         canonical_digest: [u64; 4],
     }
-    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
+    pub fn validate_against(&self, phenotype: &BrainPhenotype) -> ContractResult<()> {
         self.validate_local()?;
-        let end = self
-            .decoder_synapse_start
-            .checked_add(self.decoder_synapse_count)
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        let slice = phenotype
-            .synapses()
-            .get(self.decoder_synapse_start as usize..end as usize)
-            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        if slice.iter().any(|synapse| {
-            !matches!(synapse.kind(), CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == self.head)
-        }) { return Err(ScaffoldContractError::PhenotypeCompile); }
+        let end = self.decoder_synapse_start.checked_add(self.decoder_synapse_count).ok_or(PhenotypeCompile)?;
+        let slice =
+            phenotype.synapses().get(self.decoder_synapse_start as usize..end as usize).ok_or(PhenotypeCompile)?;
+        bail_if!(
+            slice.iter().any(|synapse| {
+                !matches!(synapse.kind(), CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == self.head)
+            }),
+            PhenotypeCompile
+        );
         let total_for_head = phenotype.synapses().iter().filter(|synapse| {
                 matches!(synapse.kind(), CompiledSynapseKind::Decoder(coordinate) if coordinate.head() == self.head)
             }).count();
-        if total_for_head
-            != usize::try_from(self.decoder_synapse_count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(
+            total_for_head != usize::try_from(self.decoder_synapse_count).map_err(|_| PhenotypeCompile)?,
+            PhenotypeCompile,
+        )
     }
-    pub(super) fn validate_local(&self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_local(&self) -> ContractResult<()> {
         self.validate_shape()?;
-        if self.canonical_digest != self.recompute_digest() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        crate::reject_if(self.canonical_digest != self.recompute_digest(), PhenotypeCompile)
     }
-    fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != AUXILIARY_DECODER_SCHEMA_VERSION
-            || !matches!(
-                self.head,
-                DecoderHeadKind::SpeechPayload | DecoderHeadKind::MemoryContext | DecoderHeadKind::CognitiveContext
-            )
-            || self.input_width == 0
-            || self.output_width == 0
-            || self.decoder_synapse_count != u32::from(self.input_width) * u32::from(self.output_width)
-            || self.decoder_synapse_start.checked_add(self.decoder_synapse_count).is_none()
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    fn validate_shape(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.schema_version != AUXILIARY_DECODER_SCHEMA_VERSION
+                || !matches!(
+                    self.head,
+                    DecoderHeadKind::SpeechPayload | DecoderHeadKind::MemoryContext | DecoderHeadKind::CognitiveContext
+                )
+                || self.input_width == 0
+                || self.output_width == 0
+                || self.decoder_synapse_count != u32::from(self.input_width) * u32::from(self.output_width)
+                || self.decoder_synapse_start.checked_add(self.decoder_synapse_count).is_none(),
+            PhenotypeCompile,
+        )
     }
     fn recompute_digest(&self) -> [u64; 4] {
         let mut d = CanonicalDigestBuilder::new(AUXILIARY_DECODER_DOMAIN);
         d.write_u16(self.schema_version);
         d.write_u32(self.head.raw());
-        d.write_u16(self.input_width);
-        d.write_u16(self.output_width);
-        d.write_u32(self.decoder_synapse_start);
-        d.write_u32(self.decoder_synapse_count);
+        d.write_u16s(&[self.input_width, self.output_width]);
+        d.write_u32s(&[self.decoder_synapse_start, self.decoder_synapse_count]);
         d.finish256()
     }
 }
-

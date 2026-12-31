@@ -5,23 +5,23 @@ use bevy::{
     prelude::{App, Assets, Color, Handle, Res, ResMut, Resource, StandardMaterial, Time, Update},
 };
 
-use crate::Fvr05ProductionUxStateResource;
+use crate::PlayState;
 
 #[derive(Debug, Clone, Resource)]
-pub(crate) struct Fvr11AnimatedWaterMaterial {
+pub(crate) struct AnimatedWaterMaterial {
     pub handle: Handle<StandardMaterial>,
     pub phase: f32,
 }
 
 pub(crate) fn install_animated_water_material(app: &mut App, handle: Handle<StandardMaterial>) {
-    app.insert_resource(Fvr11AnimatedWaterMaterial { handle, phase: 0.0 });
+    app.insert_resource(AnimatedWaterMaterial { handle, phase: 0.0 });
     app.add_systems(Update, animate_water_material);
 }
 
 fn animate_water_material(
     time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    mut water: ResMut<Fvr11AnimatedWaterMaterial>,
+    ux: Option<Res<PlayState>>,
+    mut water: ResMut<AnimatedWaterMaterial>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     if ux.as_ref().is_some_and(|u| u.settings.paused) {

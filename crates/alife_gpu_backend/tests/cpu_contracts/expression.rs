@@ -1,10 +1,9 @@
 //! Genetic interventions on the real fixed-slot upload and replay plans.
 //! The hardware tests cover the corresponding shader execution.
 use alife_core::{
-    genome::CognitiveArchitectureGenomeParameters as Architecture,
-    sleep::{BoundedReplayBatch, ReplayEligibilitySample, ReplaySynapseSpan},
-    BrainCapacityClass, BrainGenome, BrainPhenotype, DendriticBranch, DendriticBranchSet, DendriticInputRef,
-    DevelopmentState, LobeKind, NeuralAllocationV1, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
+    genome::CognitiveArchitectureGenomeParameters as Architecture, BrainCapacityClass, BrainGenome, BrainPhenotype,
+    DendriticBranch, DendriticBranchSet, DendriticInputRef, DevelopmentState, LobeKind, NeuralAllocationV1,
+    NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
 };
 use alife_gpu_backend::{GpuDevelopmentalPlasticity, GpuLiveTopologyCheckpointV1, GpuV11CausalState, GpuV11SparseEdge};
 
@@ -54,35 +53,36 @@ fn inherited(brain: &BrainPhenotype) -> GpuV11CausalState {
 
 #[test]
 fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_exactly() {
-    let architecture = architecture(512, 8, 32, 1, 1.0);
-    let original = build(architecture, Default::default());
+    let arch = architecture(512, 8, 32, 1, 1.0);
+    let original = build(arch, Default::default());
     let inherited_original = inherited(&original);
     let saved =
         GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&original, inherited_original.checkpoint()).unwrap();
     for amount in [-16, 16] {
         for k in 0..5 {
-            let mut allocation = NeuralAllocationV1::default();
+            let mut alloc = NeuralAllocationV1::default();
             if k == 0 || k == 4 {
-                allocation.sensory = amount;
+                alloc.sensory = amount;
             }
             if k == 1 || k == 4 {
-                allocation.association = amount;
+                alloc.association = amount;
             }
             if k == 2 || k == 4 {
-                allocation.working_context = amount;
+                alloc.working_context = amount;
             }
             if k == 3 || k == 4 {
-                allocation.recurrent_edges = amount * 12;
+                alloc.recurrent_edges = amount * 12;
             }
-            let brain = build(architecture, allocation);
+            let brain = build(arch, alloc);
             let state = inherited(&brain);
             let total: u32 = brain.lobe_layout().iter_regions().map(|r| brain.functional_region_len(r.kind)).sum();
-            assert_eq!(total, 2048);
             let reserve = |p: &BrainPhenotype| p.functional_region_len(LobeKind::FlexibleReserve) as i32;
-            let transferred = i32::from(allocation.sensory + allocation.association + allocation.working_context);
-            assert_eq!(reserve(&original) - reserve(&brain), transferred);
+            let transferred = i32::from(alloc.sensory + alloc.association + alloc.working_context);
             let effects = |p: &BrainPhenotype| alife_core::NeuralReceptorPhenotype::compile(p).unwrap();
-            assert_eq!(effects(&original) != effects(&brain), transferred != 0);
+            assert_eq!(
+                (total, reserve(&original) - reserve(&brain), effects(&original) != effects(&brain)),
+                (2048, transferred, transferred != 0)
+            );
             let expression = alife_core::phenotype::RecurrentExpression::for_brain(&brain);
             let mut off = 0;
             for (i, synapse) in brain.synapses().iter().enumerate() {
@@ -105,30 +105,31 @@ fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_
                     .map(|(_, s)| s.source())
                     .collect();
                 assert_eq!(retired.len(), 16, "every returned site must lose real outputs");
-                for &source in &retired {
-                    assert!(state.vnext_sparse_edges().iter().any(|edge| edge.source == source));
-                }
+                assert!(retired.iter().all(|&src| state.vnext_sparse_edges().iter().any(|e| e.source == src)));
             }
             if k < 3 && amount > 0 {
                 let base = 1952 + k * 16;
                 for relay in base..base + 16 {
-                    assert!(state.vnext_sparse_edges().iter().any(|s| s.target == relay));
-                    assert!(state.vnext_sparse_edges().iter().any(|s| s.source == relay));
+                    assert!(
+                        state.vnext_sparse_edges().iter().any(|s| s.target == relay)
+                            && state.vnext_sparse_edges().iter().any(|s| s.source == relay)
+                    );
                 }
             }
             if k == 3 {
-                assert_eq!(state.vnext_sparse_edges().len(), if amount > 0 { 193 } else { 1 });
-                assert_eq!(off, if amount > 0 { 0 } else { 192 });
+                assert_eq!((state.vnext_sparse_edges().len(), off), if amount > 0 { (193, 0) } else { (1, 192) });
             }
             let restored = GpuV11CausalState::restore(state.checkpoint()).unwrap();
             assert_eq!(restored.checkpoint(), state.checkpoint());
             let rebound = GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&brain, restored.checkpoint()).unwrap();
             assert_eq!(
-                rebound.synapse_learning_metadata_words.as_chunks::<8>().0.iter().filter(|row| row[7] != 0).count(),
+                rebound.synapse_learning_metadata_words.as_chunks::<8>().0.iter().filter(|r| r[7] != 0).count(),
                 off
             );
-            assert_eq!(saved.genetic_weight_bits, rebound.genetic_weight_bits);
-            assert_eq!(saved.source_indices, rebound.source_indices);
+            assert_eq!(
+                (&saved.genetic_weight_bits, &saved.source_indices),
+                (&rebound.genetic_weight_bits, &rebound.source_indices)
+            );
             assert_ne!(rebound.phenotype_hash, saved.phenotype_hash);
             let upload = alife_gpu_backend::GpuPhenotypeUpload::try_from(&brain).unwrap();
             let withdrawn_routes: std::collections::BTreeSet<u32> = brain
@@ -141,8 +142,7 @@ fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_
                 .map(|(_, s)| u32::from(s.route_index()))
                 .collect();
             for rm in &upload.route_metadata {
-                assert_eq!(rm.reserved0, u32::from(withdrawn_routes.contains(&rm.route_index)));
-                assert_eq!(rm.reserved1, 0);
+                assert_eq!((rm.reserved0, rm.reserved1), (u32::from(withdrawn_routes.contains(&rm.route_index)), 0));
             }
             let mut tampered = upload.clone();
             tampered.route_metadata[0].reserved0 ^= 1;
@@ -167,14 +167,19 @@ fn expression_waking_replay_and_staging_rates_reach_the_execution_parameters() {
                 .find(|p| p.source_lobe() == lobe || p.target_lobe() == lobe)
                 .unwrap()
                 .route_index();
-            assert_eq!(metadata.effective_rate(0.005, Some(route), 1), 0.005 * gain);
-            assert_eq!(metadata.effective_rate(0.125, Some(route), 2), 0.125 * gain * gain);
-            assert_eq!(metadata.effective_rate(0., Some(route), 1), 0.);
+            assert_eq!(
+                (
+                    metadata.effective_rate(0.005, Some(route), 1),
+                    metadata.effective_rate(0.125, Some(route), 2),
+                    metadata.effective_rate(0., Some(route), 1)
+                ),
+                (0.005 * gain, 0.125 * gain * gain, 0.)
+            );
         }
-        assert_eq!(metadata.effective_rate(0.005, None, 1), 0.005 * gain);
-        assert_eq!(brain.effective_sleep_staging_rate(), 0.5 * gain);
-        let state = inherited(&brain);
-        GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&brain, state.checkpoint()).unwrap();
+        assert_eq!(
+            (metadata.effective_rate(0.005, None, 1), brain.effective_sleep_staging_rate()),
+            (0.005 * gain, 0.5 * gain)
+        );
+        GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&brain, inherited(&brain).checkpoint()).unwrap();
     }
 }
-

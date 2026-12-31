@@ -1,20 +1,20 @@
 //! Bounded CPU Bevy layout/hit-testing and shared control tests.
 use super::*;
 
-fn state() -> ProductionConversationLineageUiState {
-    super::super::speech_completion_state_tests::state()
+fn state() -> ConversationLineageUi {
+    super::super::test_state()
 }
 
 #[test]
 fn composer_pictograms_controls_and_inline_or_worker_completions() {
-    // Inline completion clears and closes its submitted draft without touching bindings/status.
+    // Inline completion clears and closes its submitted draft without touching bindings.
     let mut s = state();
     s.prepare_typed_speech_fixture("the submitted draft");
     s.input_cue = SpeechInputCue::Failed;
-    let (bindings, status) = (s.bindings.clone(), s.status.clone());
+    let bindings = s.bindings.clone();
     s.complete_player_speech_input(PlayerSpeechCompletionOrigin::Inline);
     assert!(s.input.is_empty() && !s.input_open && s.input_cue == SpeechInputCue::None && s.address_selected);
-    assert_eq!((&s.bindings, &s.status), (&bindings, &status));
+    assert_eq!(s.bindings, bindings);
     s.complete_player_speech_input(PlayerSpeechCompletionOrigin::Inline);
     assert!(s.input.is_empty() && !s.input_open);
 
@@ -59,15 +59,26 @@ fn composer_pictograms_controls_and_inline_or_worker_completions() {
     assert!(apply_controls(&mut s, &keys, None));
     s.complete_player_speech_input(PlayerSpeechCompletionOrigin::Worker);
     assert!(!s.input_open && s.input.is_empty() && s.input_cue == SpeechInputCue::None);
+
+    // Worker completion preserves a reopened newer unicode draft and its cue/flags.
+    for cue in [SpeechInputCue::None, SpeechInputCue::Failed] {
+        let mut s = state();
+        s.prepare_typed_speech_fixture("first draft");
+        s.accept_player_speech_translation();
+        assert!(s.input.is_empty() && !s.input_open && s.input_cue == SpeechInputCue::Pending);
+        s.prepare_typed_speech_fixture("Élodie, 猫 🐾");
+        (s.input_cue, s.address_selected, s.input_help_open) = (cue, false, true);
+        s.complete_player_speech_input(PlayerSpeechCompletionOrigin::Worker);
+        assert_eq!((s.input.as_str(), s.input_cue), ("Élodie, 猫 🐾", cue));
+        assert!(s.input_open && s.input_help_open && !s.address_selected);
+    }
 }
 
 #[test]
 fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
-    use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
-    use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
+    use crate::bevy_shell::BrainTickSchedule as Schedule;
     use alife_world::{
-        HeadlessScenarioBuilder, SpatialSpeechBus, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord,
-        WorldOrganismRecord, DEFAULT_SPEECH_HEARING_RADIUS,
+        HeadlessScenarioBuilder, SpatialSpeechBus, StableVoxelObjectRef, VoxelTileCoord, DEFAULT_SPEECH_HEARING_RADIUS,
     };
 
     let near = Vec3f::new(1.5, 0.5, 0.);
@@ -78,29 +89,14 @@ fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
         .build()
         .unwrap();
     for (name, org) in [("Pip", OrganismId(1)), ("Ada", OrganismId(2))] {
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let pheno = genome.express().unwrap();
-        let chem = BiochemistryState::new_with_age(&pheno, Tick::ZERO, Tick::ZERO).unwrap();
-        sim.register_organism_record(
-            WorldOrganismRecord::new(org, sim.entity_id(name).unwrap(), genome, pheno, chem, Tick::ZERO).unwrap(),
-        )
-        .unwrap();
+        crate::tests::register_founder(&mut sim, org, name, 21);
     }
     let ada = sim.entity_id("Ada").unwrap();
-    let tile = StableVoxelObjectRef {
-        kind: StableVoxelRefKind::Tile,
-        stable_id: None,
-        chunk: VoxelChunkCoord::new(0, 0),
-        tile: Some(VoxelTileCoord::new(0, 0)),
-    };
+    let tile = crate::tests::obj_ref(StableVoxelRefKind::Tile, None, 0, 0);
     let mut w = World::new();
     let mut s = state();
     s.prepare_typed_speech_fixture("Ada, eat");
-    let selection = Fvr03ProductionVoxelSelectionResource { hovered: None, selected: Some(tile) };
+    let selection = VoxelSelection { hovered: None, selected: Some(tile) };
     let source = player_speech_position(&selection, &sim).unwrap();
     let (to, _) = resolve_addressed_player_speech(&s.input, &sim).unwrap();
     assert_eq!(to, Some(OrganismId(2)));
@@ -111,12 +107,12 @@ fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
     w.insert_resource(s);
     w.insert_resource(selection);
     w.insert_resource(Schedule::new(0));
-    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    w.insert_resource(PresentationFrames::from_authoritative_world(&sim).unwrap());
     let size = Vec2::new(492., 600.);
     let mut cache = AdaptCache::default();
     let mut update = |world: &World, sim: &HeadlessWorld| {
         let result = address_update(world, Some(sim), &mut cache, size);
-        let s = world.resource::<ProductionConversationLineageUiState>();
+        let s = world.resource::<ConversationLineageUi>();
         cache.valid = true;
         cache.input.clone_from(&s.input);
         cache.selected = s.address_selected;
@@ -134,31 +130,31 @@ fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
     assert_eq!(update(&w, &sim).unwrap().0, neutral);
     w.resource_mut::<Schedule>().toggle_playback();
     assert_eq!(update(&w, &sim).unwrap().0, far);
-    w.resource_mut::<ProductionConversationLineageUiState>().input_cue = SpeechInputCue::Pending;
+    w.resource_mut::<ConversationLineageUi>().input_cue = SpeechInputCue::Pending;
     assert_eq!(update(&w, &sim).unwrap().0, neutral);
-    w.resource_mut::<ProductionConversationLineageUiState>().input_cue = SpeechInputCue::None;
-    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected =
+    w.resource_mut::<ConversationLineageUi>().input_cue = SpeechInputCue::None;
+    w.resource_mut::<VoxelSelection>().selected =
         Some(StableVoxelObjectRef { kind: StableVoxelRefKind::Creature, stable_id: sim.entity_id("Pip"), ..tile });
     // A stable object alone cannot establish the selected creature's identity.
     assert_eq!(update(&w, &sim).unwrap().0, neutral);
-    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(tile);
+    w.resource_mut::<VoxelSelection>().selected = Some(tile);
     assert_eq!(update(&w, &sim).unwrap().0, far);
 
     sim.editor_move_object(ada, Vec3f::new(edge.x, edge.y, edge.z + 1.)).unwrap();
     assert_eq!(update(&w, &sim).unwrap().0, neutral); // stale frame, same tick
-    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    w.insert_resource(PresentationFrames::from_authoritative_world(&sim).unwrap());
     assert_eq!(update(&w, &sim).unwrap().0, far);
     let inside = Vec3f::new(edge.x, edge.y, edge.z - 0.01);
     sim.editor_move_object(ada, inside).unwrap();
     assert_eq!(bus.heard_tokens(OrganismId(2), inside, sim.tick()).unwrap().len(), 1);
-    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    w.insert_resource(PresentationFrames::from_authoritative_world(&sim).unwrap());
     assert_eq!(update(&w, &sim).unwrap().0, neutral);
     assert!(update(&w, &sim).is_none());
-    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected =
+    w.resource_mut::<VoxelSelection>().selected =
         Some(StableVoxelObjectRef { tile: Some(VoxelTileCoord::new(2, 0)), ..tile });
     assert_eq!(update(&w, &sim).unwrap().0, far);
-    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
+    w.resource_mut::<VoxelSelection>().selected = None;
     assert_eq!(update(&w, &sim).unwrap().0, neutral);
-    w.resource_mut::<ProductionConversationLineageUiState>().input = "eat".into();
+    w.resource_mut::<ConversationLineageUi>().input = "eat".into();
     assert_eq!(update(&w, &sim).unwrap().0, "Broadcast\nNo creature selected");
 }

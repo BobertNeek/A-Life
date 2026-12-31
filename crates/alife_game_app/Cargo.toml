@@ -25,6 +25,7 @@ required-features = ["gpu-tests"]
 
 [dependencies]
 alife_storage.workspace = true
+alife_live_runtime = { path = "../alife_live_runtime" }
 rayon = { version = "1.11", optional = true }
 accesskit = { version = "0.24", optional = true }
 alife_core = { path = "../alife_core" }
@@ -67,6 +68,7 @@ alife_semantic = { path = "../alife_semantic" }
 [features]
 default = []
 hot-weight-workbench = [
+    "alife_live_runtime/hot-weight-workbench",
     "gpu-runtime",
     "alife_gpu_backend/hot-weight-workbench",
     "alife_runtime/hot-weight-workbench",
@@ -74,8 +76,10 @@ hot-weight-workbench = [
     "serde_json/raw_value",
 ]
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
-qualia-village-review = ["alife_world/qualia-village-review"]
+qualia-village-review = ["alife_live_runtime/qualia-village-review", "alife_world/qualia-village-review"]
 bevy-app = [
+    "gpu-runtime",
+    "alife_live_runtime/bevy-app",
     "alife_core/game-frontend",
     "dep:accesskit",
     "dep:bevy",
@@ -112,19 +116,20 @@ bevy-app = [
     # Use Bevy's pure-Rust zstd decoder (shared with bevy_ferracotta, no C zstd-sys build).
     "bevy/zstd_rust",
 ]
-gpu-runtime = ["dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
+gpu-runtime = ["alife_live_runtime/gpu-runtime", "dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
 gpu-tests = [
+    "alife_live_runtime/gpu-tests",
     "alife_core/lab-gpu-tests",
     "gpu-runtime",
     "alife_gpu_backend/gpu-tests",
     "alife_runtime/gpu-tests",
 ]
 production-voxel-frontend = [
+    "alife_live_runtime/production-voxel-frontend",
     "bevy_ferracotta/editor",
     "bevy-app",
-    "gpu-runtime",
 ]
-hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
+hot-reload = ["alife_live_runtime/hot-reload", "bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
 # Keep existing development commands working. Bevy's combined DLL exceeds
 # the Windows export limit, so the launcher opts into it only on other hosts.
 dev-fast = ["hot-reload"]

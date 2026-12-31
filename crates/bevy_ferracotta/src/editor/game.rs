@@ -235,7 +235,6 @@ impl StudioTemplate {
                 menu,
                 pending: None,
                 running: false,
-                host_notice: None,
                 exit: None,
                 exit_draft: false,
                 result: None,
@@ -312,12 +311,13 @@ impl Menu {
     pub(super) fn allows(&self, action: &StudioAction) -> bool {
         use tools::Command as C;
         use StudioAction::*;
+        let r = &self.rules;
         match action {
-            SwitchTab(tab) => self.rules.tab(*tab),
-            SwitchForm(_) => self.rules.forms,
-            SelectPart(id) => self.rules.build && self.slots.contains_key(id),
-            SelectPartCategory(name) => self.rules.build && self.slots.values().any(|s| s.category.title() == name),
-            UndoEdit | RedoEdit => self.rules.build || self.rules.paint,
+            SwitchTab(tab) => r.tab(*tab),
+            SwitchForm(_) => r.forms,
+            SelectPart(id) => r.build && self.slots.contains_key(id),
+            SelectPartCategory(name) => r.build && self.slots.values().any(|s| s.category.title() == name),
+            UndoEdit | RedoEdit => r.build || r.paint,
             SculptMode
             | InflateNode(_)
             | AddSpineNode
@@ -329,23 +329,23 @@ impl Menu {
             | DeleteSelectedPart
             | AdjustLimbLength(_)
             | AdjustLimbThickness(_)
-            | FlipLimbKnee => self.rules.build,
-            CycleEndEffector => self.rules.build && self.rules.builtin_parts && self.rules.part_ids.is_none(),
-            SelectPaintChannel(_) => self.rules.paint,
-            PickSwatch(rgb) => self.rules.paint && self.rules.palette.as_ref().is_none_or(|p| p.contains(rgb)),
+            | FlipLimbKnee => r.build,
+            CycleEndEffector => r.build && r.builtin_parts && r.part_ids.is_none(),
+            SelectPaintChannel(_) => r.paint,
+            PickSwatch(rgb) => r.paint && r.palette.as_ref().is_none_or(|p| p.contains(rgb)),
             ApplyTheme(_) | SetSurface(_) | SetPattern(_) | AdjustFluff(_) | AdjustDensity(_) | ToggleWhiteBelly
-            | AdjustBellyPatch(_) => self.rules.paint && self.rules.palette.is_none(),
+            | AdjustBellyPatch(_) => r.paint && r.palette.is_none(),
             ToggleTurntableSpin | TogglePause => true,
-            SetActivity(..) => self.rules.test_drive,
-            AutoGenAllForms => self.rules.forms && self.rules.build,
+            SetActivity(..) => r.test_drive,
+            AutoGenAllForms => r.forms && r.build,
             MutateSlight => false,
             Tool(cmd) => match cmd {
                 C::File(tools::FileAction::Open | tools::FileAction::Card) => self.cards,
-                C::PromptAutoGen | C::CancelAutoGen => self.rules.forms && self.rules.build,
-                C::FinishAlternate => self.rules.alternate_accept.is_some(),
-                C::FinishTransfer => self.rules.transfer_accept.is_some(),
+                C::PromptAutoGen | C::CancelAutoGen => r.forms && r.build,
+                C::FinishAlternate => r.alternate_accept.is_some(),
+                C::FinishTransfer => r.transfer_accept.is_some(),
                 C::Finish(_) | C::Frame | C::Zoom(_) | C::QuickHelp => true,
-                C::Light => self.rules.lighting,
+                C::Light => r.lighting,
                 C::Rig(_)
                 | C::Edit(_)
                 | C::TogglePair
@@ -354,9 +354,9 @@ impl Menu {
                 | C::Flip
                 | C::MirrorAcross
                 | C::Categories
-                | C::Browse(_) => self.rules.build,
+                | C::Browse(_) => r.build,
                 C::Paint(palette::Action::Save | palette::Action::Recall(_)) => false,
-                C::Paint(palette::Action::Daylight) => self.rules.lighting,
+                C::Paint(palette::Action::Daylight) => r.lighting,
                 C::Paint(_)
                 | C::Brush(_)
                 | C::BrushSize(_)
@@ -365,9 +365,9 @@ impl Menu {
                 | C::CustomColor
                 | C::SetColor(_)
                 | C::ClearPaint
-                | C::StampPair => self.rules.paint && self.rules.palette.is_none(),
-                C::Companion => self.rules.test_drive && self.rules.forms,
-                C::Emotion(_) | C::Sprint | C::Arena | C::Jump | C::Dance | C::Sing | C::Home => self.rules.test_drive,
+                | C::StampPair => r.paint && r.palette.is_none(),
+                C::Companion => r.test_drive && r.forms,
+                C::Emotion(_) | C::Sprint | C::Arena | C::Jump | C::Dance | C::Sing | C::Home => r.test_drive,
                 _ => false,
             },
         }
@@ -393,7 +393,6 @@ pub struct StudioSession {
     menu: Arc<Menu>,
     pending: Option<(CreatureBlueprint, Option<String>)>,
     running: bool,
-    host_notice: Option<String>,
     exit: Option<bool>,
     exit_draft: bool,
     result: Option<StudioOutcome>,
@@ -404,21 +403,16 @@ impl StudioSession {
     pub fn is_open(&self) -> bool {
         self.pending.is_some() || self.running
     }
-
     /// Start a fresh copy of the configured game starter.
     pub fn open(&mut self) -> Result<(), String> {
         self.edit(self.starter.clone())
     }
-
-    /// Open an existing game-owned creature. New choices are restricted to
-    /// the template. The host is responsible for trusting its initial input.
+    /// Open an existing game-owned creature. New choices are restricted to the template.
     pub fn edit(&mut self, creature: CreatureBlueprint) -> Result<(), String> {
         self.edit_with_accept_tip(creature, None)
     }
 
     /// Like [Self::edit], with an optional checkmark tip for this opening only.
-    /// Describe both the checkmark and Enter. The tip also appears on entry
-    /// and after opening a card, which replaces the design but not its destination.
     pub fn edit_with_accept_tip(&mut self, creature: CreatureBlueprint, tip: Option<String>) -> Result<(), String> {
         if self.is_open() || self.result.is_some() {
             return Err("Finish the current session and take its result first".into());
@@ -428,31 +422,21 @@ impl StudioSession {
         Ok(())
     }
 
-    /// Show a host instruction and ignore any finish gesture on this frame.
-    pub fn keep_open_with_notice(&mut self, message: impl Into<String>) {
-        if self.is_open() {
-            self.host_notice = Some(message.into());
-        }
-    }
-
     pub fn request_exit_draft(&mut self) {
         if self.is_open() {
             self.exit_draft = true;
         }
     }
-
     pub fn accept(&mut self) {
         if self.is_open() {
             self.exit = Some(true);
         }
     }
-
     pub fn cancel(&mut self) {
         if self.is_open() {
             self.exit = Some(false);
         }
     }
-
     pub fn take_result(&mut self) -> Option<StudioOutcome> {
         self.result.take()
     }
@@ -577,11 +561,6 @@ fn finish(
     let draft = std::mem::take(&mut session.exit_draft);
     let gesture = session.exit.take().map(Decision::from).or(state.tools.finish.take());
     let decision = if draft { Some(Decision::from(true)) } else { gesture };
-    if let Some(message) = session.host_notice.take() {
-        state.tools.quick_help = false;
-        hud.host_notice = Some(message);
-        return;
-    }
     let Some(decision) = decision else { return };
     let outcome = if decision != Decision::Cancel {
         let Ok(component) = subject.single() else { return };

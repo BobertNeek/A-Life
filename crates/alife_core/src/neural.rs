@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dendritic::{apply_dendritic_conjunctions, DendriticBranchSet, DendriticWorkReceipt};
 use crate::{
-    validate_finite, BrainClassId, BrainClassSpec, LobeKind, ProjectionType, ScaffoldContractError, Tick,
-    WeightSplitContract,
+    validate_finite, BrainClassId, BrainClassSpec, ContractError, LobeKind, ProjectionType, Tick, WeightSplitContract,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,13 +27,13 @@ impl ActivationFunction {
     pub const fn raw(self) -> u8 {
         self as u8
     }
-    pub fn try_from_raw(raw: u8) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_raw(raw: u8) -> crate::ContractResult<Self> {
         match raw {
             0 => Ok(Self::Identity),
             1 => Ok(Self::Relu),
             2 => Ok(Self::Tanh),
             3 => Ok(Self::Logistic),
-            _ => Err(ScaffoldContractError::PhenotypeCompile),
+            _ => Err(ContractError::PhenotypeCompile),
         }
     }
 }
@@ -62,7 +61,7 @@ pub struct CpuNeuralState {
 }
 
 impl CpuNeuralState {
-    pub fn for_brain_class(spec: &BrainClassSpec) -> Result<Self, ScaffoldContractError> {
+    pub fn for_brain_class(spec: &BrainClassSpec) -> crate::ContractResult<Self> {
         spec.validate()?;
         let n = spec.neuron_count as usize;
         Ok(Self {
@@ -88,15 +87,14 @@ impl CpuNeuralState {
             },
         })
     }
-    fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_shape(&self) -> crate::ContractResult<()> {
         let expected = self.neuron_count as usize;
-        if self.activations.len() != expected
-            || self.previous_activations.len() != expected
-            || self.accumulators.len() != expected
-        {
-            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-        }
-        Ok(())
+        crate::reject_if(
+            self.activations.len() != expected
+                || self.previous_activations.len() != expected
+                || self.accumulators.len() != expected,
+            ContractError::InvalidSparseProjectionSchema,
+        )
     }
 }
 
@@ -123,13 +121,11 @@ pub struct NeuralUpdateReport {
 pub fn finalize_cpu_activations(
     state: &mut CpuNeuralState,
     config: NeuralActivationConfig,
-) -> Result<NeuralUpdateReport, ScaffoldContractError> {
+) -> crate::ContractResult<NeuralUpdateReport> {
     state.validate_shape()?;
     validate_finite(config.clamp_min)?;
     validate_finite(config.clamp_max)?;
-    if config.clamp_min > config.clamp_max {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
+    bail_if!(config.clamp_min > config.clamp_max, ContractError::ScalarOutOfRange);
     state.previous_activations.clone_from(&state.activations);
     let dendritic_work =
         apply_dendritic_conjunctions(&state.activations, &mut state.accumulators, &state.dendritic_branches)?;

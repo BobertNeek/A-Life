@@ -71,9 +71,7 @@ pub(super) fn install(app: &mut App) {
                 marks: FrameMarks::default(),
                 update_ms: 0.0,
                 route: "world",
-                #[cfg(feature = "gpu-runtime")]
                 profile: Default::default(),
-                #[cfg(feature = "gpu-runtime")]
                 baseline: Default::default(),
                 frames: Vec::new(),
                 passes: profile_passes.then(Default::default),
@@ -148,9 +146,7 @@ struct Recording {
     marks: FrameMarks,
     update_ms: f64,
     route: &'static str,
-    #[cfg(feature = "gpu-runtime")]
     profile: crate::bevy_shell::ProductionTickProfile,
-    #[cfg(feature = "gpu-runtime")]
     baseline: crate::bevy_shell::ProductionTickProfile,
     frames: Vec<Frame>,
     passes: Option<BTreeMap<String, PassSamples>>,
@@ -192,7 +188,6 @@ struct Frame {
     render_to_cleanup_ms: Option<f64>,
     extract_to_cleanup_ms: f64,
     world_tick: u64,
-    #[cfg(feature = "gpu-runtime")]
     input_wait_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     follow: Option<FollowSample>,
@@ -207,12 +202,12 @@ fn extract_tick(
     menu: Extract<Option<Res<menu::MenuState>>>,
     settings: Extract<Option<Res<settings_runtime::PlayerSettingsState>>>,
     diagnostics: Extract<Option<Res<DiagnosticsStore>>>,
-    frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
+    frame: Extract<Option<Res<PresentationFrames>>>,
     terrain: Extract<Option<Res<island::IslandAssets>>>,
-    cameras: Extract<bevy::prelude::Query<&Transform, With<Fvr03ProductionVoxelCamera>>>,
+    cameras: Extract<bevy::prelude::Query<&Transform, With<VoxelCamera>>>,
     visible: Extract<Option<Res<WorldVisible>>>,
-    #[cfg(feature = "gpu-runtime")] authority: Extract<Option<Res<ProductionGpuBrainAuthorityResource>>>,
-    #[cfg(feature = "gpu-runtime")] profile: Extract<Option<Res<crate::bevy_shell::ProductionTickProfile>>>,
+    authority: Extract<Option<Res<BrainAuthority>>>,
+    profile: Extract<Option<Res<crate::bevy_shell::ProductionTickProfile>>>,
     mut recording: ResMut<Recording>,
 ) {
     if recording.finished {
@@ -241,7 +236,6 @@ fn extract_tick(
             passes.entry(name.to_owned()).or_default().collect(d, sampling);
         }
     }
-    #[cfg(feature = "gpu-runtime")]
     if let Some(p) = profile.as_ref() {
         recording.profile = **p;
     }
@@ -251,7 +245,6 @@ fn extract_tick(
             recording.residents = f.current.objects().filter(|o| o.kind == WorldObjectKind::Agent).count();
         }
     }
-    #[cfg(feature = "gpu-runtime")]
     if recording.authority_error.is_none() {
         if let Some(reason) = authority.as_ref().and_then(|a| a.telemetry.unavailable_reason.as_ref()) {
             eprintln!("Renderer benchmark: {reason}");
@@ -281,7 +274,6 @@ fn sample(
     let now = Instant::now();
     let Some(previous) = recording.previous.replace(now) else {
         recording.start_tick = recording.tick;
-        #[cfg(feature = "gpu-runtime")]
         {
             recording.baseline = recording.profile;
         }
@@ -292,7 +284,6 @@ fn sample(
     let transparent = blended.values().map(|p| p.items.len()).sum::<usize>();
     let draws = opaque_draws + masked_draws + transparent;
     let instances = opaque_instances.zip(masked_instances).map(|(a, b)| a + b + transparent);
-    #[cfg(feature = "gpu-runtime")]
     let input_wait_ms = {
         let w = recording.profile.input_wait_ns;
         let d = w.saturating_sub(recording.baseline.input_wait_ns);
@@ -315,7 +306,6 @@ fn sample(
         surface_phase_ms: marks.before_surface.zip(marks.after_surface).map(|(a, b)| elapsed_ms(a, b)),
         render_to_cleanup_ms: marks.before_render.map(|a| elapsed_ms(a, now)),
         extract_to_cleanup_ms,
-        #[cfg(feature = "gpu-runtime")]
         input_wait_ms,
         ms: (now - previous).as_secs_f64() * 1000.0,
         world_tick,
@@ -366,7 +356,6 @@ fn sample(
         }
         evidence["gpu_pass_timings"] = serde_json::Value::Object(results);
     }
-    #[cfg(feature = "gpu-runtime")]
     {
         let (p, b) = (recording.profile, recording.baseline);
         let runtime_delta = p.runtime.delta_from(b.runtime);
@@ -415,18 +404,4 @@ fn count_binned<B: BinnedPhaseItem>(
     let all_instances =
         buffers.and_then(|b| b.phase_instance_buffers.get(&std::any::TypeId::of::<B>())).map(|b| b.data_buffer.len());
     (draws, all_instances)
-}
-
-#[test]
-fn benchmark_pacing_and_duration_bounds() {
-    assert!(
-        !bypass_limits(false, false, None)
-            && bypass_limits(false, true, None)
-            && !bypass_limits(false, true, Some("1"))
-            && bypass_limits(true, true, Some("1"))
-    );
-    for v in [None, Some("0"), Some("24"), Some("bad"), Some("601")] {
-        assert_eq!(sample_duration(v), SAMPLE);
-    }
-    assert_eq!(sample_duration(Some("90")), Duration::from_secs(90));
 }

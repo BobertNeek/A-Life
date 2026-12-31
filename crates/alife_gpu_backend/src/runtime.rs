@@ -51,20 +51,6 @@ impl GpuRuntimeHardwareProbe {
         self.adapter_available && self.device_request_succeeded
     }
 
-    pub fn hardware_identifier(&self) -> Option<String> {
-        self.adapter_name.as_ref().map(|name| {
-            let backend = self.backend_api.as_deref().unwrap_or("unknown-backend");
-            let adapter_type = self.adapter_type.as_deref().unwrap_or("unknown-type");
-            let driver = self.driver_info.as_deref().or(self.driver.as_deref());
-            match driver {
-                Some(driver) if !driver.is_empty() => {
-                    format!("{name} ({backend}, {adapter_type}, {driver})")
-                }
-                _ => format!("{name} ({backend}, {adapter_type})"),
-            }
-        })
-    }
-
     fn from_adapter(
         requested_backend: GpuRuntimeBackendKind,
         info: wgpu::AdapterInfo,
@@ -73,8 +59,6 @@ impl GpuRuntimeHardwareProbe {
         error: Option<String>,
     ) -> Self {
         Self {
-            schema_version: P29_RUNTIME_SCHEMA_VERSION,
-            requested_backend,
             adapter_available: true,
             device_request_succeeded,
             adapter_name: Some(info.name),
@@ -84,9 +68,9 @@ impl GpuRuntimeHardwareProbe {
             device_id: Some(info.device),
             driver: Some(info.driver),
             driver_info: Some(info.driver_info),
-            required_storage_buffers_per_shader_stage: required_storage_buffers(requested_backend),
             adapter_storage_buffers_per_shader_stage: Some(limits.max_storage_buffers_per_shader_stage),
             error,
+            ..Self::unavailable(requested_backend, "")
         }
     }
 }
@@ -98,7 +82,6 @@ pub fn probe_local_wgpu_runtime_for_graphics_backend(
     let backends = match graphics_backend.trim().to_ascii_lowercase().as_str() {
         "dx12" | "d3d12" => Some(wgpu::Backends::DX12),
         "vulkan" | "vk" => Some(wgpu::Backends::VULKAN),
-        "auto" | "existing" | "" => None,
         _ => None,
     };
     pollster::block_on(probe_local_wgpu_runtime_async(requested_backend, backends))
@@ -108,12 +91,13 @@ async fn probe_local_wgpu_runtime_async(
     requested_backend: GpuRuntimeBackendKind,
     backends: Option<wgpu::Backends>,
 ) -> GpuRuntimeHardwareProbe {
-    let instance = if let Some(backends) = backends {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = backends;
-        wgpu::Instance::new(descriptor)
-    } else {
-        wgpu::Instance::default()
+    let instance = match backends {
+        Some(b) => {
+            let mut d = wgpu::InstanceDescriptor::new_without_display_handle();
+            d.backends = b;
+            wgpu::Instance::new(d)
+        }
+        None => wgpu::Instance::default(),
     };
     let adapter = match instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -124,66 +108,45 @@ async fn probe_local_wgpu_runtime_async(
         })
         .await
     {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            return GpuRuntimeHardwareProbe::unavailable(
-                requested_backend,
-                format!("wgpu adapter request failed: {error}"),
-            );
+        Ok(a) => a,
+        Err(e) => {
+            return GpuRuntimeHardwareProbe::unavailable(requested_backend, format!("wgpu adapter request failed: {e}"))
         }
     };
-
-    let info = adapter.get_info();
-    let limits = adapter.limits();
-    if let Some(error) = adapter_admission_error(info.device_type, info.backend, adapter.features(), &limits) {
-        return GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, false, Some(error));
+    let (info, limits) = (adapter.get_info(), adapter.limits());
+    let req = required_device_limits();
+    let error = if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Noop {
+        Some("gameplay requires a hardware GPU adapter".into())
+    } else if !adapter.features().contains(required_device_features()) {
+        Some("adapter does not support the timestamp queries required by gameplay".into())
+    } else if !req.check_limits(&limits) {
+        Some(format!(
+            "adapter limits do not meet gameplay requirements (storage buffers per stage: {} required, {} available)",
+            req.max_storage_buffers_per_shader_stage, limits.max_storage_buffers_per_shader_stage,
+        ))
+    } else {
+        None
+    };
+    if error.is_some() {
+        return GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, false, error);
     }
-
-    match adapter
+    let (ok, err) = match adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("alife-local-gpu-runtime-probe-device"),
             required_features: required_device_features(),
-            required_limits: required_device_limits(),
+            required_limits: req,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         })
         .await
     {
-        Ok((_device, _queue)) => GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, true, None),
-        Err(error) => GpuRuntimeHardwareProbe::from_adapter(
-            requested_backend,
-            info,
-            limits,
-            false,
-            Some(format!("wgpu device request failed: {error}")),
-        ),
-    }
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(format!("wgpu device request failed: {e}"))),
+    };
+    GpuRuntimeHardwareProbe::from_adapter(requested_backend, info, limits, ok, err)
 }
 
 pub fn required_storage_buffers(_backend: GpuRuntimeBackendKind) -> u32 {
     required_device_limits().max_storage_buffers_per_shader_stage
 }
-
-fn adapter_admission_error(
-    device_type: wgpu::DeviceType,
-    backend: wgpu::Backend,
-    features: wgpu::Features,
-    limits: &wgpu::Limits,
-) -> Option<String> {
-    if device_type == wgpu::DeviceType::Cpu || backend == wgpu::Backend::Noop {
-        return Some("gameplay requires a hardware GPU adapter".into());
-    }
-    if !features.contains(required_device_features()) {
-        return Some("adapter does not support the timestamp queries required by gameplay".into());
-    }
-    let required = required_device_limits();
-    if !required.check_limits(limits) {
-        return Some(format!(
-            "adapter limits do not meet gameplay requirements (storage buffers per stage: {} required, {} available)",
-            required.max_storage_buffers_per_shader_stage, limits.max_storage_buffers_per_shader_stage,
-        ));
-    }
-    None
-}
-

@@ -1,337 +1,278 @@
 //! N2048 foundation and language ABI checks.
+use crate::fx::{early_mammal_phenotype, ns};
+use alife_core::*;
 
-use std::collections::BTreeSet;
-
-use alife_core::{
-    BrainCapacityClass, BrainGenome, BrainPhenotype, CompiledSynapseKind, DevelopmentState, FoundationWeightAsset,
-    LanguageCodebookV1, LanguageTokenClass, LanguageTokenId, LifetimePlasticityBand, LobeKind, N2048FoundationLayoutV1,
-    NormalizedScalar, PersistentAddressMap, PhenotypeCompiler, PhenotypeCompilerInputs, SensorProfile, SpeechActKind,
-    SpeechDecoderLayoutV1, Tick,
-};
-
-fn compile(class: BrainCapacityClass, seed: u64) -> BrainPhenotype {
-    let genome = BrainGenome::scaffold(seed, class.id());
-    let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    PhenotypeCompiler::compile(&genome, &class, &development, SensorProfile::PrivilegedAffordanceV1).unwrap()
+fn assert_inputs_roundtrip(inputs: &PhenotypeCompilerInputs, cap: &BrainCapacityClass, expected: &BrainPhenotype) {
+    let restored: PhenotypeCompilerInputs = serde_json::from_slice(&serde_json::to_vec(inputs).unwrap()).unwrap();
+    assert_eq!(PhenotypeCompiler::compile_validated(&restored, cap).unwrap(), *expected);
 }
 
 #[test]
 fn n2048_layout_routes_and_decoder_partitions_are_exact() {
-    let expected_lobes = [
-        (LobeKind::PerceptualIntegration, 0, 256),
-        (LobeKind::InteroceptiveMotivational, 256, 128),
-        (LobeKind::SocialCommunication, 384, 256),
-        (LobeKind::MultimodalAssociation, 640, 256),
-        (LobeKind::TemporalPredictive, 896, 448),
-        (LobeKind::MemoryInterface, 1_344, 256),
-        (LobeKind::WorkingContextExecutive, 1_600, 128),
-        (LobeKind::ActionPlanning, 1_728, 224),
-        (LobeKind::FlexibleReserve, 1_952, 96),
-    ];
+    use LobeKind::*;
     let layout = N2048FoundationLayoutV1::lobe_layout();
-    for (kind, start, len) in expected_lobes {
-        let region = layout.region(kind).unwrap();
-        assert_eq!((region.start, region.len, region.enabled), (start, len, true));
+    for (kind, start, len) in [
+        (PerceptualIntegration, 0, 256),
+        (InteroceptiveMotivational, 256, 128),
+        (SocialCommunication, 384, 256),
+        (MultimodalAssociation, 640, 256),
+        (TemporalPredictive, 896, 448),
+        (MemoryInterface, 1_344, 256),
+        (WorkingContextExecutive, 1_600, 128),
+        (ActionPlanning, 1_728, 224),
+        (FlexibleReserve, 1_952, 96),
+    ] {
+        let r = layout.region(kind).unwrap();
+        assert_eq!((r.start, r.len, r.enabled), (start, len, true));
     }
     assert_eq!(layout.total_neurons(), 2_048);
     let expected_routes = [
-        (LobeKind::PerceptualIntegration, LobeKind::TemporalPredictive, 3_584),
-        (LobeKind::SocialCommunication, LobeKind::TemporalPredictive, 3_072),
-        (LobeKind::InteroceptiveMotivational, LobeKind::FlexibleReserve, 1_024),
-        (LobeKind::FlexibleReserve, LobeKind::TemporalPredictive, 1_024),
-        (LobeKind::FlexibleReserve, LobeKind::ActionPlanning, 768),
-        (LobeKind::TemporalPredictive, LobeKind::ActionPlanning, 3_072),
-        (LobeKind::ActionPlanning, LobeKind::ActionPlanning, 1_536),
-        (LobeKind::TemporalPredictive, LobeKind::WorkingContextExecutive, 1_536),
-        (LobeKind::WorkingContextExecutive, LobeKind::TemporalPredictive, 1_536),
-        (LobeKind::TemporalPredictive, LobeKind::MemoryInterface, 1_536),
-        (LobeKind::MemoryInterface, LobeKind::TemporalPredictive, 1_536),
-        (LobeKind::TemporalPredictive, LobeKind::MultimodalAssociation, 1_536),
-        (LobeKind::MultimodalAssociation, LobeKind::TemporalPredictive, 1_536),
-        (LobeKind::MultimodalAssociation, LobeKind::WorkingContextExecutive, 768),
-        (LobeKind::WorkingContextExecutive, LobeKind::MultimodalAssociation, 512),
+        (PerceptualIntegration, TemporalPredictive, 3_584, (0, 3_584, 0)),
+        (SocialCommunication, TemporalPredictive, 3_072, (0, 3_072, 0)),
+        (InteroceptiveMotivational, FlexibleReserve, 1_024, (0, 1_024, 0)),
+        (FlexibleReserve, TemporalPredictive, 1_024, (0, 1_024, 0)),
+        (FlexibleReserve, ActionPlanning, 768, (0, 768, 0)),
+        (TemporalPredictive, ActionPlanning, 3_072, (0, 2_048, 1_024)),
+        (ActionPlanning, ActionPlanning, 1_536, (0, 1_536, 0)),
+        (TemporalPredictive, WorkingContextExecutive, 1_536, (0, 0, 1_536)),
+        (WorkingContextExecutive, TemporalPredictive, 1_536, (0, 0, 1_536)),
+        (TemporalPredictive, MemoryInterface, 1_536, (0, 0, 1_536)),
+        (MemoryInterface, TemporalPredictive, 1_536, (0, 0, 1_536)),
+        (TemporalPredictive, MultimodalAssociation, 1_536, (0, 0, 1_536)),
+        (MultimodalAssociation, TemporalPredictive, 1_536, (0, 0, 1_536)),
+        (MultimodalAssociation, WorkingContextExecutive, 768, (0, 0, 768)),
+        (WorkingContextExecutive, MultimodalAssociation, 512, (0, 0, 512)),
     ];
     let route_specs = N2048FoundationLayoutV1::route_specs();
-    assert_eq!(route_specs.len(), expected_routes.len());
-    assert_eq!(route_specs.iter().map(|route| route.synapse_count()).sum::<u32>(), 24_576,);
-    let expected_policies = [
-        (0, 3_584, 0),
-        (0, 3_072, 0),
-        (0, 1_024, 0),
-        (0, 1_024, 0),
-        (0, 768, 0),
-        (0, 2_048, 1_024),
-        (0, 1_536, 0),
-        (0, 0, 1_536),
-        (0, 0, 1_536),
-        (0, 0, 1_536),
-        (0, 0, 1_536),
-        (0, 0, 1_536),
-        (0, 0, 1_536),
-        (0, 0, 768),
-        (0, 0, 512),
-    ];
-    for ((spec, expected), policy) in route_specs.iter().zip(expected_routes).zip(expected_policies) {
-        assert_eq!((spec.source_lobe(), spec.target_lobe(), spec.synapse_count()), expected,);
+    assert_eq!(
+        (route_specs.len(), route_specs.iter().map(|r| r.synapse_count()).sum::<u32>()),
+        (expected_routes.len(), 24_576)
+    );
+    for (spec, (src, dst, count, policy)) in route_specs.iter().zip(expected_routes) {
+        let p = spec.section_policy();
+        assert_eq!(
+            (spec.source_lobe(), spec.target_lobe(), spec.synapse_count(), p.total_synapses()),
+            (src, dst, count, count)
+        );
         assert_eq!(
             (
-                spec.section_policy().count(LifetimePlasticityBand::Fixed),
-                spec.section_policy().count(LifetimePlasticityBand::Slow),
-                spec.section_policy().count(LifetimePlasticityBand::Fast),
+                p.count(LifetimePlasticityBand::Fixed),
+                p.count(LifetimePlasticityBand::Slow),
+                p.count(LifetimePlasticityBand::Fast)
             ),
-            policy,
+            policy
         );
-        assert_eq!(spec.section_policy().total_synapses(), spec.synapse_count());
     }
-    let core_motor = route_specs
-        .iter()
-        .find(|route| {
-            route.source_lobe() == LobeKind::TemporalPredictive && route.target_lobe() == LobeKind::ActionPlanning
-        })
-        .unwrap();
-    assert!(core_motor.section_policy().count(LifetimePlasticityBand::Slow) > 0);
-    assert!(core_motor.section_policy().count(LifetimePlasticityBand::Fast) > 0);
-    let phenotype = compile(BrainCapacityClass::n2048(), 0x2048_F00D);
-    assert_eq!(phenotype.lobe_layout(), &layout);
-    assert_eq!(phenotype.projections().len(), route_specs.len() + 2);
-    for (index, (spec, projection)) in route_specs.iter().zip(phenotype.projections().iter()).enumerate() {
-        assert_eq!(projection.route_index(), index as u16);
-        assert_eq!(projection.source_lobe(), spec.source_lobe());
-        assert_eq!(projection.target_lobe(), spec.target_lobe());
-        assert_eq!(projection.synapse_range().1, spec.synapse_count());
+    let cap = BrainCapacityClass::n2048();
+    let g = BrainGenome::scaffold(0x2048_F00D, cap.id());
+    let phenotype = PhenotypeCompiler::compile(
+        &g,
+        &cap,
+        &DevelopmentState::new(g.id, Tick::ZERO, ns(1.0)),
+        SensorProfile::PrivilegedAffordanceV1,
+    )
+    .unwrap();
+    assert_eq!((phenotype.lobe_layout(), phenotype.projections().len()), (&layout, route_specs.len() + 2));
+    for (i, (spec, proj)) in route_specs.iter().zip(phenotype.projections()).enumerate() {
+        assert_eq!(
+            (proj.route_index(), proj.source_lobe(), proj.target_lobe(), proj.synapse_range().1),
+            (i as u16, spec.source_lobe(), spec.target_lobe(), spec.synapse_count())
+        );
     }
-    let (social_start, social_len) = phenotype.projections()[1].synapse_range();
-    assert_eq!(social_len, 3_072);
-    let social_rows = &phenotype.synapses()[social_start as usize..(social_start + social_len) as usize];
-    assert!(social_rows[..1_536].iter().all(|row| (384..512).contains(&row.source())));
-    assert!(social_rows[1_536..].iter().all(|row| (512..640).contains(&row.source())));
-    assert!(social_rows.iter().all(|row| (896..1_344).contains(&row.target()) && row.route_index() == 1));
+    let (s0, slen) = phenotype.projections()[1].synapse_range();
+    let srows = &phenotype.synapses()[s0 as usize..(s0 + slen) as usize];
+    assert!(
+        slen == 3_072
+            && srows[..1_536].iter().all(|r| (384..512).contains(&r.source()))
+            && srows[1_536..].iter().all(|r| (512..640).contains(&r.source()))
+    );
+    assert!(srows.iter().all(|r| (896..1_344).contains(&r.target()) && r.route_index() == 1));
+    let bg = &phenotype.budgets().global;
+    assert_eq!(
+        (bg.recurrent_synapses, bg.action_decoder_synapses, bg.memory_decoder_synapses, bg.total_synapses),
+        (24_576, 4_096, 4_096, 32_768)
+    );
     assert_eq!(
         (
-            phenotype.budgets().global.recurrent_synapses,
-            phenotype.budgets().global.action_decoder_synapses,
-            phenotype.budgets().global.memory_decoder_synapses,
-            phenotype.budgets().global.total_synapses,
+            phenotype.candidate_decoder().decoder_synapse_count(),
+            phenotype.speech_decoder().unwrap().decoder_synapse_count(),
+            phenotype.memory_decoder().unwrap().decoder_synapse_count()
         ),
-        (24_576, 4_096, 4_096, 32_768),
+        (3_072, 1_024, 4_096)
     );
-    assert_eq!(phenotype.candidate_decoder().decoder_synapse_count(), 3_072);
-    assert_eq!(phenotype.speech_decoder().unwrap().decoder_synapse_count(), 1_024,);
-    assert_eq!(phenotype.memory_decoder().unwrap().decoder_synapse_count(), 4_096,);
 }
 
 #[test]
 fn production_n2048_birth_loads_immutable_foundation_asset_and_binds_payload_identity() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xF0A0_DA71, capacity.id());
-    let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let cap = BrainCapacityClass::n2048();
+    let genome = BrainGenome::scaffold(0xF0A0_DA71, cap.id());
+    let dev = DevelopmentState::new(genome.id, Tick::ZERO, ns(1.0));
     let asset = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::PrivilegedAffordanceV1).unwrap();
     let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
         &genome,
-        &capacity,
-        &development,
+        &cap,
+        &dev,
         SensorProfile::PrivilegedAffordanceV1,
         &asset,
     )
     .unwrap();
-    let foundation = phenotype.foundation_abi();
-    assert!(foundation.canonical_v2().is_none());
-    let migration = foundation.migrated_n2048_foundation_v1().unwrap();
+    let f = phenotype.foundation_abi();
+    assert!(f.canonical_v2().is_none());
+    let m = f.migrated_n2048_foundation_v1().unwrap();
     assert_eq!(
-        migration.migration_recipe_digest(),
-        [0x0ed9_76a6_7662_5381, 0x7f63_ccf0_ce75_07df, 0x8a99_0a43_017d_da13, 0x6323_baab_7821_2ea6],
-        "the source-to-target endpoint recipe is an immutable ABI",
+        m.migration_recipe_digest(),
+        [0x0ed9_76a6_7662_5381, 0x7f63_ccf0_ce75_07df, 0x8a99_0a43_017d_da13, 0x6323_baab_7821_2ea6]
     );
-    assert_eq!(migration.runtime_address_map_digest(), phenotype.persistent_address_map().digest(),);
-    assert_eq!(foundation.capacity_class_id(), BrainCapacityClass::N2048_ID);
-    assert_eq!(foundation.foundation_id().unwrap().raw(), 0x4E32_3034_385F_5631);
-    assert_eq!(foundation.foundation_version().unwrap().raw(), 1);
-    assert_eq!(foundation.foundation_payload_digest(), Some(asset.digest()));
-    assert_ne!(
-        phenotype.synapses().iter().map(|row| row.genetic_weight().to_bits()).collect::<Vec<_>>(),
-        asset.weights().iter().map(|weight| weight.to_bits()).collect::<Vec<_>>(),
+    assert_eq!(m.runtime_address_map_digest(), phenotype.persistent_address_map().digest());
+    assert_eq!(
+        (
+            f.capacity_class_id(),
+            f.foundation_id().unwrap().raw(),
+            f.foundation_version().unwrap().raw(),
+            f.foundation_payload_digest()
+        ),
+        (BrainCapacityClass::N2048_ID, 0x4E32_3034_385F_5631, 1, Some(asset.digest()))
     );
-    let changed_weights = phenotype
+    let changed = phenotype
         .synapses()
         .iter()
         .zip(asset.weights())
-        .filter(|(synapse, foundation)| synapse.genetic_weight().to_bits() != foundation.to_bits())
+        .filter(|(s, w)| s.genetic_weight().to_bits() != w.to_bits())
         .count();
-    assert!(changed_weights > 0);
-    assert!(changed_weights <= asset.weights().len() / 8, "heritable genome deltas must remain sparse");
+    assert!(changed > 0 && changed <= asset.weights().len() / 8);
     let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
         genome,
-        &capacity,
-        development,
+        &cap,
+        dev,
         SensorProfile::PrivilegedAffordanceV1,
         phenotype.foundation_abi().clone(),
     )
     .unwrap();
-    assert_eq!(
-        PhenotypeCompiler::compile_validated(&inputs, &capacity).unwrap(),
-        phenotype,
-        "checkpoint reconstruction must resolve the same immutable foundation asset",
-    );
+    assert_eq!(PhenotypeCompiler::compile_validated(&inputs, &cap).unwrap(), phenotype);
     let mut forged = serde_json::to_value(&phenotype).unwrap();
-    let recipe_word = forged.pointer_mut("/foundation_abi_selection/contract/migration_recipe_digest/0").unwrap();
-    *recipe_word = serde_json::json!(recipe_word.as_u64().unwrap() ^ 1);
+    let word = forged.pointer_mut("/foundation_abi_selection/contract/migration_recipe_digest/0").unwrap();
+    *word = serde_json::json!(word.as_u64().unwrap() ^ 1);
     assert!(serde_json::from_value::<BrainPhenotype>(forged).is_err());
 }
 
 #[test]
 fn foundation_payload_codec_round_trips_and_rejects_corruption() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xF0A0_DA76, capacity.id());
-    let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let cap = BrainCapacityClass::n2048();
+    let genome = BrainGenome::scaffold(0xF0A0_DA76, cap.id());
     let baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
         &genome,
-        &capacity,
-        &development,
+        &cap,
+        &DevelopmentState::new(genome.id, Tick::ZERO, ns(1.0)),
         SensorProfile::GroundedObjectSlotsV1,
     )
     .unwrap();
     let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&baseline).unwrap();
-    let bytes = asset.encode_canonical().unwrap();
+    let mut bytes = asset.encode_canonical().unwrap();
     let decoded = FoundationWeightAsset::decode_canonical(&bytes).unwrap();
-    assert_eq!(decoded, asset);
-    assert_eq!(decoded.encode_canonical().unwrap(), bytes);
-    assert_eq!(decoded.manifest().training_stage().completed_stage_count(), 0);
-    assert!(!decoded.manifest().promotion_receipt().is_promoted());
-    let mut corrupt = bytes;
-    let last = corrupt.last_mut().unwrap();
-    *last ^= 0x01;
-    assert!(FoundationWeightAsset::decode_canonical(&corrupt).is_err());
+    assert_eq!(
+        (
+            &decoded,
+            decoded.encode_canonical().unwrap(),
+            decoded.manifest().training_stage().completed_stage_count(),
+            decoded.manifest().promotion_receipt().is_promoted()
+        ),
+        (&asset, bytes.clone(), 0, false)
+    );
+    *bytes.last_mut().unwrap() ^= 0x01;
+    assert!(FoundationWeightAsset::decode_canonical(&bytes).is_err());
 }
 
 #[test]
 fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_foundation_identity() {
-    use alife_core::{
-        CreatureGenome, FoundationGeneticIdentity, N512FounderFoundationProjection, ScaffoldContractError,
-        SensorEncoderSourceGroup,
+    let check_builtin = |loader: fn(SensorProfile) -> Result<FoundationWeightAsset, ContractError>| {
+        let (slots, terrain) = (
+            loader(SensorProfile::GroundedObjectSlotsV1).unwrap(),
+            loader(SensorProfile::GroundedTerrainVisionV1).unwrap(),
+        );
+        assert_eq!(
+            (&terrain, terrain.digest(), terrain.manifest().sensor_profile()),
+            (&slots, slots.digest(), SensorProfile::GroundedObjectSlotsV1)
+        );
+        assert_eq!(loader(SensorProfile::GroundedTerrainObjectPortsV2), Err(ContractError::SensorProfileMismatch));
+        (slots, terrain)
+    };
+    let (n512_slots, n512_terrain) = check_builtin(FoundationWeightAsset::builtin_nano512_v1);
+    let (n2048_slots, n2048_terrain) = check_builtin(FoundationWeightAsset::builtin_n2048_v1);
+    let express_for = |a: &FoundationWeightAsset, cid, seed| {
+        let m = a.manifest();
+        early_mammal_phenotype(seed, m.foundation_id().raw(), m.compatibility_family_id().raw(), cid)
     };
 
-    let n512_slots = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-    let n512_terrain = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedTerrainVisionV1).unwrap();
-    assert_eq!(n512_terrain, n512_slots);
-    assert_eq!(n512_terrain.digest(), n512_slots.digest());
-    assert_eq!(n512_terrain.manifest().sensor_profile(), SensorProfile::GroundedObjectSlotsV1);
-    assert_eq!(
-        FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedTerrainObjectPortsV2),
-        Err(ScaffoldContractError::SensorProfileMismatch)
-    );
+    let (n512_cap, n512_exp) =
+        (BrainCapacityClass::n512(), express_for(&n512_terrain, BrainCapacityClass::N512_ID, 0x5120_7E57));
+    let n512_proj =
+        N512FounderFoundationProjection::compile(&n512_exp, SensorProfile::GroundedTerrainVisionV1, &n512_terrain)
+            .unwrap();
+    n512_proj.validate().unwrap();
+    let n512_p = n512_proj.compiled_phenotype();
+    assert_eq!(n512_p.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+    n512_terrain.validate_against(n512_p).unwrap();
+    assert_inputs_roundtrip(&n512_proj.compiler_inputs().unwrap(), &n512_cap, n512_p);
 
-    let n2048_slots = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-    let n2048_terrain = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedTerrainVisionV1).unwrap();
-    assert_eq!(n2048_terrain, n2048_slots);
-    assert_eq!(n2048_terrain.digest(), n2048_slots.digest());
-    assert_eq!(n2048_terrain.manifest().sensor_profile(), SensorProfile::GroundedObjectSlotsV1);
-    assert_eq!(
-        FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedTerrainObjectPortsV2),
-        Err(ScaffoldContractError::SensorProfileMismatch)
-    );
-
-    // Check Nano512 founder projection, its receipt and a JSON round trip.
-    let n512_cap = BrainCapacityClass::n512();
-    let n512_manifest = n512_terrain.manifest();
-    let n512_identity = FoundationGeneticIdentity::new(
-        n512_manifest.foundation_id().raw(),
-        n512_manifest.foundation_version().raw() as u16,
-        n512_manifest.compatibility_family_id().raw(),
-        BrainCapacityClass::N512_ID,
-    )
-    .unwrap();
-    let n512_expressed = CreatureGenome::early_mammal_founder(0x5120_7E57, n512_identity).unwrap().express().unwrap();
-    let n512_proj = N512FounderFoundationProjection::compile(
-        &n512_expressed,
+    let (legacy_p, legacy_in, legacy_rcpt) = PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
         SensorProfile::GroundedTerrainVisionV1,
         &n512_terrain,
     )
-    .unwrap();
-    n512_proj.validate().unwrap();
-    let n512_phenotype = n512_proj.compiled_phenotype();
-    assert_eq!(n512_phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
-    n512_terrain.validate_against(n512_phenotype).unwrap();
-    let n512_inputs = n512_proj.compiler_inputs().unwrap();
-    let n512_inputs_restored: PhenotypeCompilerInputs =
-        serde_json::from_slice(&serde_json::to_vec(&n512_inputs).unwrap()).unwrap();
-    assert_eq!(PhenotypeCompiler::compile_validated(&n512_inputs_restored, &n512_cap).unwrap(), *n512_phenotype);
+    .unwrap()
+    .into_runtime_parts();
+    assert_eq!(legacy_p.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
+    legacy_rcpt.validate_against(&legacy_p, &n512_terrain).unwrap();
+    assert_inputs_roundtrip(&legacy_in, &n512_cap, &legacy_p);
+    let n512_slots_p =
+        N512FounderFoundationProjection::compile(&n512_exp, SensorProfile::GroundedObjectSlotsV1, &n512_slots).unwrap();
+    assert_ne!(n512_p.phenotype_hash(), n512_slots_p.compiled_phenotype().phenotype_hash());
+    assert!(legacy_rcpt.validate_against(n512_slots_p.compiled_phenotype(), &n512_slots).is_err());
 
-    // The fixed foundation also round-trips on GroundedTerrainVisionV1.
-    let (legacy_phen, legacy_inputs, legacy_receipt) =
-        PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
-            SensorProfile::GroundedTerrainVisionV1,
-            &n512_terrain,
-        )
-        .unwrap()
-        .into_runtime_parts();
-    assert_eq!(legacy_phen.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
-    legacy_receipt.validate_against(&legacy_phen, &n512_terrain).unwrap();
-    let legacy_inputs_restored: PhenotypeCompilerInputs =
-        serde_json::from_slice(&serde_json::to_vec(&legacy_inputs).unwrap()).unwrap();
-    assert_eq!(PhenotypeCompiler::compile_validated(&legacy_inputs_restored, &n512_cap).unwrap(), legacy_phen);
-    // Cross-profile validation is still rejected.
-    let n512_slots_proj =
-        N512FounderFoundationProjection::compile(&n512_expressed, SensorProfile::GroundedObjectSlotsV1, &n512_slots)
-            .unwrap();
-    assert_ne!(n512_proj.compiled_phenotype().phenotype_hash(), n512_slots_proj.compiled_phenotype().phenotype_hash());
-    assert!(legacy_receipt.validate_against(n512_slots_proj.compiled_phenotype(), &n512_slots).is_err());
-
-    // Standard2048 migrated V1 admission + JSON restore round-trip.
-    let n2048_cap = BrainCapacityClass::n2048();
-    let n2048_manifest = n2048_terrain.manifest();
-    let n2048_identity = FoundationGeneticIdentity::new(
-        n2048_manifest.foundation_id().raw(),
-        n2048_manifest.foundation_version().raw() as u16,
-        n2048_manifest.compatibility_family_id().raw(),
-        BrainCapacityClass::N2048_ID,
-    )
-    .unwrap();
-    let n2048_expressed = CreatureGenome::early_mammal_founder(0x2048_7E57, n2048_identity).unwrap().express().unwrap();
-    let n2048_dev =
-        DevelopmentState::new(n2048_expressed.brain_genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let n2048_phenotype = PhenotypeCompiler::compile_from_foundation_asset(
-        &n2048_expressed.brain_genome,
+    let (n2048_cap, n2048_exp) =
+        (BrainCapacityClass::n2048(), express_for(&n2048_terrain, BrainCapacityClass::N2048_ID, 0x2048_7E57));
+    let n2048_dev = DevelopmentState::new(n2048_exp.brain_genome.id, Tick::ZERO, ns(1.0));
+    let n2048_p = PhenotypeCompiler::compile_from_foundation_asset(
+        &n2048_exp.brain_genome,
         &n2048_cap,
         &n2048_dev,
         SensorProfile::GroundedTerrainVisionV1,
         &n2048_terrain,
     )
     .unwrap();
-    assert_eq!(n2048_phenotype.sensor_profile(), SensorProfile::GroundedTerrainVisionV1);
-    assert!(n2048_phenotype.migrated_n2048_foundation_v1().is_some());
-    n2048_terrain.validate_against(&n2048_phenotype).unwrap();
-    let n2048_inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-        n2048_expressed.brain_genome.clone(),
+    assert!(
+        n2048_p.sensor_profile() == SensorProfile::GroundedTerrainVisionV1
+            && n2048_p.migrated_n2048_foundation_v1().is_some()
+    );
+    n2048_terrain.validate_against(&n2048_p).unwrap();
+    let n2048_in = PhenotypeCompilerInputs::try_new_with_foundation_selection(
+        n2048_exp.brain_genome.clone(),
         &n2048_cap,
         n2048_dev.clone(),
         SensorProfile::GroundedTerrainVisionV1,
-        n2048_phenotype.foundation_abi().clone(),
+        n2048_p.foundation_abi().clone(),
     )
     .unwrap();
-    let n2048_inputs_restored: PhenotypeCompilerInputs =
-        serde_json::from_slice(&serde_json::to_vec(&n2048_inputs).unwrap()).unwrap();
-    assert_eq!(PhenotypeCompiler::compile_validated(&n2048_inputs_restored, &n2048_cap).unwrap(), n2048_phenotype);
-    let n2048_slots_phenotype = PhenotypeCompiler::compile_from_foundation_asset(
-        &n2048_expressed.brain_genome,
+    assert_inputs_roundtrip(&n2048_in, &n2048_cap, &n2048_p);
+    let n2048_slots_p = PhenotypeCompiler::compile_from_foundation_asset(
+        &n2048_exp.brain_genome,
         &n2048_cap,
         &n2048_dev,
         SensorProfile::GroundedObjectSlotsV1,
         &n2048_slots,
     )
     .unwrap();
-    assert_ne!(n2048_phenotype.phenotype_hash(), n2048_slots_phenotype.phenotype_hash());
+    assert_ne!(n2048_p.phenotype_hash(), n2048_slots_p.phenotype_hash());
     assert!(PhenotypeCompilerInputs::try_new_with_foundation_selection(
-        n2048_expressed.brain_genome.clone(),
+        n2048_exp.brain_genome.clone(),
         &n2048_cap,
         n2048_dev,
         SensorProfile::GroundedObjectSlotsV1,
-        n2048_phenotype.foundation_abi().clone(),
+        n2048_p.foundation_abi().clone()
     )
     .is_err());
 
-    // Both built-in classes bind real physical sensors (terrain vision, bilateral smell, touch/thermal, body, drives).
-    for (label, phenotype) in [("n512", n512_phenotype), ("n2048", &n2048_phenotype)] {
-        let assignments = phenotype.sensor_encoder().assignments();
+    for p in [n512_p, &n2048_p] {
+        let a = p.sensor_encoder().assignments();
         for (group, lanes) in [
             (SensorEncoderSourceGroup::SensoryChannel, 0..16),
             (SensorEncoderSourceGroup::SensoryChannel, 24..32),
@@ -339,23 +280,10 @@ fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_f
             (SensorEncoderSourceGroup::Body, 0..13),
             (SensorEncoderSourceGroup::Homeostasis, 0..9),
         ] {
-            for lane in lanes {
-                assert!(
-                    assignments.iter().any(|a| a.source_group() == group && a.source_index() == lane),
-                    "{label} missing real sensor binding for {group:?} lane {lane}"
-                );
-            }
+            assert!(lanes.clone().all(|lane| a.iter().any(|x| x.source_group() == group && x.source_index() == lane)));
         }
     }
-    // Standard2048 founders also receive HeardLanguage and SemanticPrior ports under GroundedTerrainVisionV1.
-    assert!(n2048_phenotype
-        .sensor_encoder()
-        .assignments()
-        .iter()
-        .any(|a| a.source_group() == SensorEncoderSourceGroup::HeardLanguage));
-    assert!(n2048_phenotype
-        .sensor_encoder()
-        .assignments()
-        .iter()
-        .any(|a| a.source_group() == SensorEncoderSourceGroup::SemanticPrior));
+    for group in [SensorEncoderSourceGroup::HeardLanguage, SensorEncoderSourceGroup::SemanticPrior] {
+        assert!(n2048_p.sensor_encoder().assignments().iter().any(|a| a.source_group() == group));
+    }
 }

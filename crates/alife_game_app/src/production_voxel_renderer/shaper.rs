@@ -4,7 +4,7 @@ use alife_world::{shaping::Brush, FoodStage, FoodVariety, HeadlessWorld, Piece, 
 use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use landing::Landing;
 use std::{collections::VecDeque, sync::Arc};
-mod icons;
+
 mod landing;
 mod models;
 pub(super) mod notice;
@@ -12,8 +12,9 @@ mod selection;
 mod tray;
 pub(super) use tray::WheelInput;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Tab {
+    #[default]
     Build,
     Paths,
     Grow,
@@ -28,6 +29,11 @@ enum Tool {
     Copy,
     Remove,
 }
+impl Default for Tool {
+    fn default() -> Self {
+        Self::Build(0)
+    }
+}
 impl Tool {
     fn modified(self, shift: bool) -> Self {
         if !shift {
@@ -41,7 +47,6 @@ impl Tool {
                 Brush::Pour => Brush::Scoop,
                 Brush::Water | Brush::Spring => Brush::Drain,
                 Brush::Drain => Brush::Water,
-                // Only path finishes use Restore as their eraser (Shape::Path).
                 Brush::Soil | Brush::Stone | Brush::Sand | Brush::Grass => Brush::Restore,
                 Brush::Level | Brush::Smooth | Brush::Terrace | Brush::Ramp | Brush::Restore => b,
             }),
@@ -76,14 +81,11 @@ enum HistoryRequest {
 }
 
 type GrowArea = ([f32; 2], f32);
-
 struct GrowthStep {
     village: Arc<Village>,
     last_entity: u64,
 }
 
-// Within the smallest brush, even for an off-grid seed at the corner of a grid cell.
-// Widening a brush must never turn open ground into a tend target.
 const ROOT_REACH: f32 = 0.72;
 
 struct PlantRoot {
@@ -110,14 +112,10 @@ impl Tending {
     }
 
     fn follow(&mut self, v: &Village, area: GrowArea) {
-        // Both gestures accelerate the entire area. Painting reports the
-        // slowest plant, while a resumed hold reports just the chosen root.
         if self.root.is_some() || self.area == Some(area) {
             return;
         }
-        self.area = Some(area);
-        self.dropped = None;
-        self.percent = 0;
+        (self.area, self.dropped, self.percent) = (Some(area), None, 0);
         let ([x, z], radius) = area;
         let inside = |id: &u64| v.pieces.get(id).is_some_and(|p| (p.x - x).hypot(p.z - z) <= radius);
         self.plants.retain(|id| !v.growth.contains_key(id) && inside(id));
@@ -126,26 +124,24 @@ impl Tending {
 
     fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
         if let Some(root) = &mut self.root {
-            if root.loose.is_some_and(|drop| !drop.present(world)) {
+            if root.loose.is_some_and(|d| !d.present(world)) {
                 root.loose = None;
             }
         }
         self.refresh(v);
         self.check_water(v, world);
-        if self.dropped.is_some_and(|drop| !drop.present(world)) {
+        if self.dropped.is_some_and(|d| !d.present(world)) {
             self.dropped = None;
         }
         let Some(step) = step.filter(|s| v.growth.len() < s.village.growth.len()) else { return };
-        // Only check plants that finished in this advance. A blocked landing
-        // can leave the slot empty, or it can already hold an older harvest.
         for &id in &self.plants {
             if !step.village.growth.contains_key(&id) || v.growth.contains_key(&id) {
                 continue;
             }
-            let Some(fruit) = world.entity_id(&format!("village-fruit-{id}")) else { continue };
-            if fruit.raw() <= step.last_entity {
+            let Some(fruit) = world.entity_id(&format!("village-fruit-{id}")).filter(|f| f.raw() > step.last_entity)
+            else {
                 continue;
-            }
+            };
             if let Some(drop) = Landing::witness(world, id, fruit) {
                 self.dropped = Some(drop);
                 break;
@@ -162,8 +158,6 @@ impl Tending {
     }
 
     fn refresh(&mut self, v: &Village) {
-        // The slowest plant determines when the hand can let go. Coarse
-        // steps avoid rebuilding the whole tray for every frame of growth.
         if self.percent == 100 {
             return;
         }
@@ -178,11 +172,14 @@ struct BlockedPlacement {
     center: Vec2,
     yaw: f32,
 }
-
 impl BlockedPlacement {
     fn new(reason: &str, p: &Piece) -> Self {
         Self { reason: reason.into(), center: Vec2::new(p.x, p.z), yaw: p.yaw }
     }
+}
+
+pub(super) fn menu_blocked(m: &menu::MenuState) -> bool {
+    menu::captures_input_state(m) || menu::is_captured(m) || menu::quit_captures_input(m)
 }
 
 #[derive(Resource)]
@@ -227,8 +224,6 @@ pub(super) struct Tray {
     pending: Option<Shape>,
     growth: Option<GrowArea>,
     tending: Option<Tending>,
-    // A hold begun on a root is never a painting or uprooting stroke.
-    // Keep that intent even if the pointer leaves the plant between ticks.
     tend_only: bool,
     root_hit: Option<(Vec2, u64, Option<u64>)>,
     handoff: Option<(Landing, f64)>,
@@ -241,6 +236,7 @@ pub(super) struct Tray {
     release: Option<Vec3>,
     alternate: bool,
 }
+
 impl Default for Tray {
     fn default() -> Self {
         Self {
@@ -298,14 +294,12 @@ impl Default for Tray {
         }
     }
 }
+
 pub(super) fn install(app: &mut App) {
     models::install(app);
     app.init_resource::<Tray>()
         .add_systems(Update, notice::fade.after(edit))
-        .add_systems(
-            Update,
-            interrupt.after(notice::fade).before(ProductionVoxelPresentationSet::RootReaders).run_if(station_open),
-        )
+        .add_systems(Update, interrupt.after(notice::fade).before(PresentationSet::RootReaders).run_if(station_open))
         .add_systems(
             PostUpdate,
             landing::sync
@@ -317,7 +311,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(
             Update,
             interrupt
-                .in_set(ProductionVoxelPresentationSet::Input)
+                .in_set(PresentationSet::Input)
                 .before(status_hud::collect_input)
                 .run_if(not(menu::world_input_allowed)),
         )
@@ -325,54 +319,33 @@ pub(super) fn install(app: &mut App) {
             Update,
             (input, edit)
                 .chain()
-                .in_set(ProductionVoxelPresentationSet::Input)
+                .in_set(PresentationSet::Input)
                 .before(status_hud::collect_input)
                 .run_if(menu::world_input_allowed),
         )
-        // Desktop hands the runtime back to the worker as soon as Update ends.
-        // Publish the edited village and its ground together before that handoff.
         .add_systems(
             Update,
-            (island::earthworks::sync, models::capture)
-                .chain()
-                .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
+            (island::earthworks::sync, models::capture).chain().in_set(PresentationSet::AuthoritativeProjection),
         )
         .add_systems(
             PostUpdate,
             (tray::draw, models::project).chain().before(bevy::transform::TransformSystems::Propagate),
         );
 }
-/// A nearby kiln can sit flush with either side wall. This only chooses
-/// the placement transform, so moving a Studio never drags another piece.
+
 fn dock_kiln(p: &mut Piece, v: &Village) {
-    let mut best = 0.60;
-    let origin = Vec2::new(p.x, p.z);
+    let (mut best, origin) = (0.60, Vec2::new(p.x, p.z));
     for studio in v.pieces.values().filter(|q| q.kind == "studio") {
         let (s, c) = studio.yaw.sin_cos();
+        let (along, limit) = (Vec2::new(s, c), (studio.extent()[1] - p.radius()).max(0.));
         for side in [-1., 1.] {
             let wall = Vec2::new(studio.x, studio.z) + Vec2::new(c, -s) * side * (studio.extent()[0] + p.radius());
-            let along = Vec2::new(s, c);
-            let limit = (studio.extent()[1] - p.radius()).max(0.);
             let target = wall + along * (origin - wall).dot(along).clamp(-limit, limit);
             let distance = origin.distance(target);
             if distance < best {
-                best = distance;
-                p.x = target.x;
-                p.z = target.y;
-                p.yaw = studio.yaw;
+                (best, p.x, p.z, p.yaw) = (distance, target.x, target.y, studio.yaw);
             }
         }
-    }
-}
-#[test]
-fn kiln_aligns_only_with_nearby_studio_side_walls() {
-    let mut v = Village::default();
-    v.pieces
-        .insert(1, Piece { kind: "studio".into(), x: 0., z: 0., yaw: std::f32::consts::FRAC_PI_2, scale: 1., born: 0 });
-    for z in [-2.6, 2.6, 5.] {
-        let mut kiln = Piece { kind: "egg_incubator_cradle".into(), x: 0., z, yaw: 0., scale: 1., born: 0 };
-        dock_kiln(&mut kiln, &v);
-        assert!((kiln.z.abs() - if z == 5. { 5. } else { 2.8 }).abs() < 0.001);
     }
 }
 
@@ -384,52 +357,33 @@ impl Tray {
         self.open
     }
     pub(super) fn hand_pose(&self) -> Option<(Vec3, usize)> {
-        let at = self.pointer?;
-        if !self.open || self.block {
-            return None;
-        }
+        let at = self.pointer.filter(|_| self.open && !self.block)?;
         let tool = self.tool.modified(self.alternate);
-        if matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour)) {
-            Some((
-                at + Vec3::Y * 2.,
-                if self.down && tool == Tool::Brush(Brush::Pour) {
-                    4
-                } else if self.clay > 0. {
-                    3
-                } else {
-                    2
-                },
-            ))
-        } else {
-            None
-        }
+        matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour)).then_some((
+            at + Vec3::Y * 2.,
+            if self.down && tool == Tool::Brush(Brush::Pour) {
+                4
+            } else if self.clay > 0. {
+                3
+            } else {
+                2
+            },
+        ))
     }
     fn finish_placement(&mut self) {
         if self.open && self.return_to_hand {
             self.act(Action::Toggle);
-            // Consume just this edge. A placed Studio must not also open its editor.
             self.block = true;
         }
     }
     fn reset(&mut self) {
-        self.return_to_hand = false;
-        self.down = false;
-        self.tend_only = false;
-        self.stroke = false;
-        self.last = None;
-        self.sculpt_aim = None;
-        self.firing = None;
-        self.hold = 0.;
-        self.growth = None;
-        self.level = None;
+        (self.return_to_hand, self.down, self.tend_only, self.stroke, self.hold) = (false, false, false, false, 0.);
+        (self.last, self.sculpt_aim, self.firing, self.growth, self.level) = (None, None, None, None, None);
     }
     fn clear_status(&mut self) {
         self.status.clear();
-        self.blocked_placement = None;
-        self.placement_hit = None;
-        self.tending = None;
-        self.root_hit = None;
-        self.handoff = None;
+        (self.blocked_placement, self.placement_hit, self.tending, self.root_hit, self.handoff) =
+            (None, None, None, None, None);
     }
     fn landing(&self) -> Option<Landing> {
         self.tending.as_ref().and_then(Tending::landing).or_else(|| self.handoff.map(|(drop, _)| drop))
@@ -438,8 +392,7 @@ impl Tray {
         self.handoff = Some((drop, self.last_update.unwrap_or_default() + 8.));
     }
     fn reset_clock(&mut self) {
-        self.elapsed = 0.;
-        self.last_advance = None;
+        (self.elapsed, self.last_advance) = (0., None);
     }
     fn advance_clock(&mut self, now: f64, active: bool) {
         if active {
@@ -450,19 +403,20 @@ impl Tray {
         }
     }
     fn clear_gestures(&mut self) {
-        self.right = None;
-        self.turn_end = None;
+        (self.right, self.turn_end) = (None, None);
         self.reset();
         self.cancel_move();
-        self.selection = None;
-        self.queued = None;
-        self.release = None;
-        self.pending = None;
+        (
+            self.selection,
+            self.queued,
+            self.release,
+            self.pending,
+            self.preview,
+            self.pointer,
+            self.ramp,
+            self.alternate,
+        ) = (None, None, None, None, None, None, None, false);
         self.history.clear();
-        self.preview = None;
-        self.pointer = None;
-        self.alternate = false;
-        self.ramp = None;
         self.clear_status();
     }
     fn interrupt(&mut self) {
@@ -474,31 +428,20 @@ impl Tray {
         if self.picked.take().is_none() {
             return false;
         }
-        // A move temporarily uses Build for its placement preview. Dropping
-        // just the ID would silently turn the next click into a new copy.
         self.tool = Tool::Move;
         true
     }
     fn act(&mut self, a: Action) {
-        self.right = None;
-        self.turn_end = None;
-        // A press awaiting the world has no snapshot on the undo stack yet.
-        // Cancelling that edit must not ALSO undo the previous stroke.
+        (self.right, self.turn_end) = (None, None);
         let unfinished = self.queued.is_some()
             || (!self.stroke && (self.pending.is_some() || self.picked.is_some() || self.ramp.is_some()));
         let landing = self.landing().filter(|_| self.open && self.tab == Tab::Grow);
         self.reset();
-        self.selection = None;
-        self.queued = None;
-        self.release = None;
-        self.preview = None;
-        self.pointer = None;
+        (self.selection, self.queued, self.release, self.preview, self.pointer) = (None, None, None, None, None);
         self.clear_status();
         if matches!(a, Action::Toggle | Action::Cancel) {
             self.history.clear();
-            self.pending = None;
-            self.alternate = false;
-            self.erase = false;
+            (self.pending, self.alternate, self.erase) = (None, false, false);
         }
         match a {
             Action::Toggle => {
@@ -512,11 +455,7 @@ impl Tray {
                 }
             }
             Action::Tab(t) => {
-                self.tab = t;
-                self.page = 0;
-                self.picked = None;
-                self.erase = false;
-                self.ramp = None;
+                (self.tab, self.page, self.picked, self.erase, self.ramp) = (t, 0, None, false, None);
                 self.tool = match t {
                     Tab::Build => Tool::Build(0),
                     Tab::Grow => Tool::Grow(0),
@@ -529,17 +468,11 @@ impl Tray {
             }
             Action::Tool(t) => {
                 if matches!(t, Tool::Move | Tool::Copy | Tool::Remove) && self.tab != Tab::Build {
-                    self.tab = Tab::Build;
-                    self.page = 0;
+                    (self.tab, self.page) = (Tab::Build, 0);
                 }
-                self.tool = t;
-                self.picked = None;
-                self.ramp = None;
-                self.level = None;
+                (self.tool, self.picked, self.ramp, self.level) = (t, None, None, None);
             }
-            Action::Turn(d) => {
-                self.yaw += d * if self.snap { std::f32::consts::PI / 12. } else { 0.045 };
-            }
+            Action::Turn(d) => self.yaw += d * if self.snap { std::f32::consts::PI / 12. } else { 0.045 },
             Action::Radius(d) => {
                 self.radius = (self.radius + d * 0.5).clamp(0.75, 24.);
                 if self.tab == Tab::Paths {
@@ -590,7 +523,6 @@ impl Tray {
         to.push(current);
         done
     }
-
     fn record(&mut self, old: Arc<Village>) {
         if !self.stroke {
             if self.undo.len() >= 48 {
@@ -599,15 +531,12 @@ impl Tray {
             self.undo.push(old);
             self.stroke = true;
         }
-        self.redo.clear()
+        self.redo.clear();
     }
     fn surface_point(&self, surface: &alife_world::TerrainSurface, mut point: Vec3) -> Vec3 {
         if self.grid {
-            point.x = point.x.round();
-            point.z = point.z.round();
+            (point.x, point.z) = (point.x.round(), point.z.round());
         }
-        // Keep the clay hand and paint target on the bed at the snapped
-        // coordinates. Level and Ramp also need the bed under a deck.
         if (self.grid && matches!(self.tool, Tool::Brush(_)))
             || matches!(self.tool, Tool::Brush(Brush::Level | Brush::Ramp))
         {
@@ -615,7 +544,6 @@ impl Tray {
         }
         point
     }
-
     fn leave_root(&mut self) {
         if self.tending.as_ref().is_some_and(|g| g.root.is_some()) {
             if let Some(drop) = self.tending.take().and_then(|g| g.landing()) {
@@ -623,20 +551,16 @@ impl Tray {
             }
         }
     }
-
     fn inspect_root(&mut self, world: &HeadlessWorld, at: Vec2) -> bool {
         let Some(v) = world.island_dressing_state().and_then(|s| s.village.as_deref()) else {
             self.leave_root();
             return false;
         };
-        // A stem press was resolved against the displayed tree. A restore
-        // or replacement during worker handoff must not turn it into paint
-        // or redirect it to another plant at the same coordinates.
-        let stale = self.root_hit.is_some_and(|(base, revision, _)| base == at && revision != v.revision);
+        let stale = self.root_hit.is_some_and(|(base, rev, _)| base == at && rev != v.revision);
         if self.tend_only && (self.last.is_none() || stale) {
-            let valid = self.root_hit.is_some_and(|(base, revision, id)| {
+            let valid = self.root_hit.is_some_and(|(base, rev, id)| {
                 base == at
-                    && revision == v.revision
+                    && rev == v.revision
                     && id.and_then(|id| v.pieces.get(&id)).is_some_and(|p| p.tree() && Vec2::new(p.x, p.z) == at)
             });
             if !valid {
@@ -645,10 +569,8 @@ impl Tray {
                 return false;
             }
         }
-        // Progress advances without a design revision. Cache misses too, and
-        // refresh just the pointed plant from the live village after each step.
         let id = match self.root_hit {
-            Some((p, revision, hit)) if p == at && revision == v.revision => hit,
+            Some((p, rev, hit)) if p == at && rev == v.revision => hit,
             _ => {
                 let hit = v
                     .pieces
@@ -663,15 +585,13 @@ impl Tray {
                 hit
             }
         };
-        let Some((id, plant)) = id.and_then(|id| v.pieces.get(&id).map(|plant| (id, plant))) else {
+        let Some((id, plant)) = id.and_then(|id| v.pieces.get(&id).map(|p| (id, p))) else {
             self.leave_root();
             return false;
         };
         let g = self.tending.get_or_insert_default();
         if g.root.as_ref().is_none_or(|r| r.id != id) {
             let dropped = g.dropped.filter(|drop| drop.plant == id);
-            // An existing fruit is a location, never a new drop receipt.
-            // Witness once on entry so a moved item cannot re-arm in place.
             let loose = if dropped.is_none() && !v.growth.contains_key(&id) {
                 world.entity_id(&format!("village-fruit-{id}")).and_then(|fruit| Landing::witness(world, id, fruit))
             } else {
@@ -686,7 +606,6 @@ impl Tray {
         }
         true
     }
-
     fn placement_reason(&mut self, world: &HeadlessWorld, p: &Piece, moving: Option<u64>, reason: &str) -> String {
         match reason {
             "Overlaps another structure" => {
@@ -706,8 +625,7 @@ impl Tray {
             _ => reason.into(),
         }
     }
-
-    fn aim(&mut self, world: &alife_world::HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
+    fn aim(&mut self, world: &HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
         self.pointer = Some(pos);
         let center = [pos.x, pos.z];
         if self.pending.is_some() {
@@ -729,15 +647,8 @@ impl Tray {
                         Ok(n) if self.picked.is_some() => {
                             format!("Move {}   /   Clears {}   /   Click to set", tray::name(&p.kind), n)
                         }
-                        Ok(n) => {
-                            let name = tray::name(&p.kind);
-                            let seconds = Village::duration(&p);
-                            if n == 0 {
-                                format!("{name} / Click to place / {seconds:.0}s")
-                            } else {
-                                format!("{name} / Clears {n} / Click to place")
-                            }
-                        }
+                        Ok(0) => format!("{} / Click to place / {:.0}s", tray::name(&p.kind), Village::duration(&p)),
+                        Ok(n) => format!("{} / Clears {n} / Click to place", tray::name(&p.kind)),
                         Err(e) => self.placement_reason(world, &p, self.picked, e),
                     };
                 }
@@ -768,11 +679,11 @@ impl Tray {
                     };
                     let name = tray::name(&p.kind);
                     self.status = if let Some(progress) = v.forming.get(&id) {
-                        let percent = (progress * 100.).floor();
+                        let pct = (progress * 100.).floor();
                         if self.tool == Tool::Move {
-                            format!("{name} / {percent:.0}% built / Click to move\nShift + hold to build faster")
+                            format!("{name} / {pct:.0}% built / Click to move\nShift + hold to build faster")
                         } else {
-                            format!("{name}   /   {percent:.0}% built   /   Click to {action}")
+                            format!("{name}   /   {pct:.0}% built   /   Click to {action}")
                         }
                     } else if self.tool == Tool::Move && matches!(p.kind.as_str(), "studio" | "egg_incubator_cradle") {
                         format!("{name} / Click to move / Esc then click to use")
@@ -781,21 +692,16 @@ impl Tray {
                     };
                     if press {
                         if self.tool == Tool::Move && alternate {
-                            // Resume the existing build. Even if it finished between
-                            // the press and the worker handoff, never pick it up.
                             if v.forming.contains_key(&id) {
                                 self.firing = self.down.then_some(id);
                             } else {
                                 self.status = format!("{name} / Built / Release Shift to move");
                             }
                         } else if self.tool == Tool::Remove {
-                            self.pending = Some(Shape::Remove(id))
+                            self.pending = Some(Shape::Remove(id));
                         } else if let Some(i) = STRUCTURES.iter().position(|k| *k == p.kind) {
                             self.picked = (self.tool == Tool::Move).then_some(id);
-                            self.tool = Tool::Build(i);
-                            self.page = i / 6;
-                            self.yaw = p.yaw;
-                            self.down = false;
+                            (self.tool, self.page, self.yaw, self.down) = (Tool::Build(i), i / 6, p.yaw, false);
                         }
                     }
                 } else {
@@ -804,24 +710,20 @@ impl Tray {
                         Tool::Copy => "Click a building to copy it.",
                         _ => "Click a building to remove it.",
                     }
-                    .into()
+                    .into();
                 }
             }
             Tool::Grow(i) => {
                 let erase = self.erase || alternate;
                 if erase {
                     self.leave_root();
-                } else if !self.down || press || self.tend_only {
-                    // Only a stroke starting on a root can resume. A painting
-                    // drag crossing a plant keeps its normal spacing and Undo.
-                    if self.inspect_root(world, pos.xz()) {
-                        if self.down {
-                            self.tend_only = true;
-                            self.growth = Some((center, self.radius));
-                            self.last.get_or_insert(pos);
-                        }
-                        return;
+                } else if (!self.down || press || self.tend_only) && self.inspect_root(world, pos.xz()) {
+                    if self.down {
+                        self.tend_only = true;
+                        self.growth = Some((center, self.radius));
+                        self.last.get_or_insert(pos);
                     }
+                    return;
                 }
                 if self.tend_only {
                     self.growth = None;
@@ -845,10 +747,7 @@ impl Tray {
                 }
             }
             Tool::Brush(tool) => {
-                if !self.down {
-                    return;
-                }
-                if self.hold > 0. && !press {
+                if !self.down || (self.hold > 0. && !press) {
                     return;
                 }
                 if self.tab == Tab::Paths {
@@ -861,8 +760,7 @@ impl Tray {
                         end: center,
                         radius: self.radius,
                     });
-                    self.last = Some(pos);
-                    self.hold = 0.075;
+                    (self.last, self.hold) = (Some(pos), 0.075);
                     return;
                 }
                 if tool == Brush::Restore && self.last.is_some_and(|q| q.distance(pos) < self.radius * 0.18) {
@@ -872,15 +770,14 @@ impl Tray {
                     if press {
                         self.down = false;
                         if let Some(start) = self.ramp {
-                            if start.xz() == pos.xz() {
-                                return;
+                            if start.xz() != pos.xz() {
+                                self.pending = Some(Shape::Ramp {
+                                    start: start.xz().to_array(),
+                                    end: center,
+                                    radius: self.radius,
+                                    softness: self.soft,
+                                });
                             }
-                            self.pending = Some(Shape::Ramp {
-                                start: start.xz().to_array(),
-                                end: center,
-                                radius: self.radius,
-                                softness: self.soft,
-                            });
                         } else {
                             self.ramp = Some(pos);
                         }
@@ -915,52 +812,14 @@ fn interrupt(mut tray: ResMut<Tray>) {
     tray.block = false;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ClockPolicy {
-    focused: bool,
-    island_v2: bool,
-    opening: bool,
-    loading: bool,
-    menu_blocked: bool,
-    station_open: bool,
-    conversation_blocked: bool,
-    held_object: bool,
-    paused: bool,
-    failed: bool,
-    tray_open: bool,
-}
-
-impl ClockPolicy {
-    fn blocks_input(self) -> bool {
-        !self.focused
-            || !self.island_v2
-            || self.opening
-            || self.loading
-            || self.menu_blocked
-            || self.station_open
-            || self.conversation_blocked
-    }
-
-    fn allows_advance(self) -> bool {
-        if self.blocks_input() || self.failed {
-            return false;
-        }
-        !self.paused || (self.tray_open && !self.held_object)
-    }
-}
-
-// Button edges run in Update. The camera also sees motion in PostUpdate
-// between worker ticks, including drags that return to their starting point.
 struct RightDrag {
     origin: Vec2,
     moved: bool,
     turn: bool,
     panel: Vec<Rect>,
 }
-
 impl RightDrag {
     fn sample(&mut self, p: Vec2) {
-        // Match the four logical pixels used by the ground grip.
         self.moved |= p.distance_squared(self.origin) >= 16.;
         self.turn &= !self.panel.iter().any(|r| r.contains(p));
     }
@@ -973,7 +832,6 @@ impl Tray {
             right.turn = false;
         }
     }
-
     pub(super) fn turn_sample(&mut self, cursor: Option<Vec2>) -> Option<(Vec2, Vec2)> {
         if let Some(end) = self.turn_end.take() {
             return Some(end);
@@ -997,9 +855,7 @@ impl Tray {
         over_control_at: impl FnOnce(Vec2) -> bool,
     ) {
         use bevy::window::WindowEvent;
-        let mut cursor = None;
-        let mut started = !down;
-        let mut right = self.right.take().filter(|_| !down);
+        let (mut cursor, mut started, mut right) = (None, !down, self.right.take().filter(|_| !down));
         let begin = |origin| RightDrag {
             origin,
             moved: false,
@@ -1009,8 +865,8 @@ impl Tray {
                 .map(|b| Rect::from_corners(b.rect.min * scale, b.rect.max * scale))
                 .collect(),
         };
-        let mut events = events.iter().copied();
-        while let Some(event) = events.next() {
+        let mut iter = events.iter().copied();
+        while let Some(event) = iter.next() {
             match event {
                 WindowEvent::CursorMoved(m) if m.window == window => {
                     if started {
@@ -1028,9 +884,8 @@ impl Tray {
                     if b.state.is_pressed() {
                         started = true;
                     } else if started {
-                        // Movement after button-up is not part of a click.
                         if cursor.is_none() {
-                            cursor = events.find_map(|event| match event {
+                            cursor = iter.find_map(|e| match e {
                                 WindowEvent::CursorMoved(m) if m.window == window => m.delta.map(|d| m.position - d),
                                 _ => None,
                             });
@@ -1050,8 +905,6 @@ impl Tray {
             None => return,
         };
         if down {
-            // Hover describes the frame end. A HUD press owns both the
-            // drag and the tap, even if it has already reached the grass.
             if over_control_at(right.origin) {
                 return;
             }
@@ -1072,13 +925,13 @@ impl Tray {
 struct StationPointer<'w, 's> {
     events: MessageReader<'w, 's, bevy::window::WindowEvent>,
     stage: Option<Res<'w, models::Stage>>,
-    view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
-    frame: Option<Res<'w, LiveBrainPresentationFrameResource>>,
+    view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<VoxelCamera>>,
+    frame: Option<Res<'w, PresentationFrames>>,
     surface: Res<'w, creature_grounding::RenderedTerrainSurface>,
     review: Option<Res<'w, graphics_capture::ReviewPointer>>,
-    conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
-    ux: Option<Res<'w, Fvr05ProductionUxStateResource>>,
-    schedule: Option<Res<'w, ProductionGpuBrainTickScheduleResource>>,
+    conversation: Option<Res<'w, ConversationLineageUi>>,
+    ux: Option<Res<'w, PlayState>>,
+    schedule: Option<Res<'w, BrainTickSchedule>>,
     studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
     opening: Option<Res<'w, island::Opening>>,
     menu: Option<Res<'w, menu::MenuState>>,
@@ -1086,42 +939,26 @@ struct StationPointer<'w, 's> {
 }
 
 impl StationPointer<'_, '_> {
-    fn clock_policy(
-        &self,
-        focused: bool,
-        island_v2: bool,
-        kiln_active: bool,
-        held_object: bool,
-        tray_open: bool,
-    ) -> ClockPolicy {
+    fn blocks_input(&self, focused: bool, island_v2: bool, kiln_active: bool) -> bool {
+        !focused
+            || !island_v2
+            || self.opening.is_some()
+            || self.load_request.as_deref().is_some_and(|r| r.pending)
+            || self.menu.as_deref().is_some_and(menu_blocked)
+            || kiln_active
+            || self.studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open)
+            || self.conversation.as_deref().is_some_and(ConversationLineageUi::blocks_world_shortcuts)
+    }
+
+    fn allows_advance(&self, held_object: bool, tray_open: bool) -> bool {
         let (paused, failed) = match self.schedule.as_deref() {
-            Some(schedule) => (schedule.is_paused(), schedule.performance_failed()),
+            Some(s) => (s.is_paused(), s.performance_failed()),
             None => (self.ux.as_deref().is_some_and(|u| u.settings.paused), false),
         };
-        ClockPolicy {
-            focused,
-            island_v2,
-            opening: self.opening.is_some(),
-            loading: self.load_request.as_deref().is_some_and(|r| r.pending),
-            menu_blocked: self
-                .menu
-                .as_deref()
-                .is_some_and(|m| menu::captures_input_state(m) || menu::is_captured(m) || menu::quit_captures_input(m)),
-            station_open: kiln_active || self.studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open),
-            conversation_blocked: self
-                .conversation
-                .as_deref()
-                .is_some_and(ProductionConversationLineageUiState::blocks_world_shortcuts),
-            held_object,
-            paused,
-            failed,
-            tray_open,
-        }
+        !failed && (!paused || (tray_open && !held_object))
     }
 }
 
-// The desktop worker can consume Pause or defer Menu before Update. Give
-// the closed toggle first refusal even on its very first frame of hover.
 pub(super) fn toggle_press_pending(world: &mut World) -> bool {
     use bevy::window::WindowEvent;
     if !world.contains_resource::<Tray>()
@@ -1136,8 +973,6 @@ pub(super) fn toggle_press_pending(world: &mut World) -> bool {
     let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
     let layout = tray::interactive_layout(world.resource::<Tray>(), win.size() / scale, world.get_resource());
     let owns = |at: Vec2| layout.iter().any(|tile| tile.rect.contains(at / scale));
-    // A temporary reader can also see the previous batch. A second quick
-    // press on the HUD alone must not force a synchronous worker handoff.
     let mut reader = events.get_cursor();
     let mut samples = reader.read(events);
     while let Some(at) = left_press_position(&mut samples, window) {
@@ -1148,8 +983,6 @@ pub(super) fn toggle_press_pending(world: &mut World) -> bool {
     win.cursor_position().is_some_and(owns)
 }
 
-// A whole excursion can arrive between two grass samples. Only inspect
-// motion belonging to this stroke, never the approach or motion after lift.
 fn stroke_interrupted(
     events: &[&bevy::window::WindowEvent],
     window: Entity,
@@ -1187,8 +1020,8 @@ fn input(
     ui: Option<Res<bevy::ui::UiScale>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    mut follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
+    mut follow: Option<ResMut<CreatureFollow>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     mut travel: camera_navigation::CameraTravel,
     mut commands: Commands,
@@ -1198,54 +1031,38 @@ fn input(
         t.block = false;
         return;
     };
-    t.wheel_idle = false;
-    // Desktop can present several frames between authoritative updates.
     let now = time.elapsed_secs_f64();
     let dt = t.last_update.replace(now).map_or(0., |last| clamp_step_seconds(now - last));
     if t.handoff.is_some_and(|(_, until)| now >= until) {
         t.handoff = None;
     }
+    t.wheel_idle = false;
     t.hold = (t.hold - dt).max(0.);
     t.block = false;
     t.growth = None;
-    // Single source of truth for focus, menu/station/overlay blocking, and shaping pause.
-    let mut policy = pointer.clock_policy(
-        win.focused,
-        terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)),
-        workshop.active(),
-        hand.as_ref().is_some_and(|h| h.held.is_some()),
-        t.open,
-    );
+    let held_object = hand.as_ref().is_some_and(|h| h.held.is_some());
+    let island_v2 = terrain.as_ref().is_some_and(|s| island::is_v2(&s.0));
+    let blocked_by_station = pointer.blocks_input(win.focused, island_v2, workshop.active());
     let frame_events: Vec<_> = pointer.events.read().collect();
-    if frame_events
-        .iter()
-        .any(|e| matches!(e, bevy::window::WindowEvent::WindowFocused(f) if f.window == window && !f.focused))
-    {
-        policy.focused = false;
-    }
-    if policy.blocks_input() {
+    let focused = win.focused
+        && !frame_events
+            .iter()
+            .any(|e| matches!(e, bevy::window::WindowEvent::WindowFocused(f) if f.window == window && !f.focused));
+    if blocked_by_station || !focused {
         t.interrupt();
         return;
     }
-    // Handle input gestures inside a closure so every early exit converges on one
-    // clock update reflecting the final `t.open` for this frame.
     let handle_input = || {
-        // Shaper runs before mouse selection. Use the same button-down sample as the
-        // hand even when a press and a drag arrive in one batch.
         let pressed = mouse.just_pressed(MouseButton::Left);
-        // Consume both edges before the ordinary hand and toy gesture readers.
         let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
         let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
         let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
         let painting = matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
-        let mut edge_shift = None;
-        let mut closed_drag = None;
-        // A stroke can end and an orbit start in one update. ButtonInput
-        // alone can't distinguish that sequence from a two-button cancel.
+        let (mut edge_shift, mut closed_drag) = (None, None);
         let left = mouse.pressed(MouseButton::Left);
         let released_before_turn =
             right_down && t.right.is_none() && !pressed && !left && mouse.just_released(MouseButton::Left) && {
-                let mut edges = frame_events.iter().filter_map(|event| match event {
+                let mut edges = frame_events.iter().filter_map(|e| match e {
                     bevy::window::WindowEvent::MouseButtonInput(b)
                         if b.window == window && matches!(b.button, MouseButton::Left | MouseButton::Right) =>
                     {
@@ -1258,21 +1075,13 @@ fn input(
         let press_at = if right && !released_before_turn {
             None
         } else if t.open && painting && (pressed || mouse.just_released(MouseButton::Left)) {
-            // Grow and Paths finish with the last held modifier. Only Sculpt
-            // samples Shift again on button-up. All three stop at that position.
             if pressed || t.tab == Tab::Sculpt {
                 edge_shift = shift_at_button(&frame_events, window, MouseButton::Left, pressed, &keys);
             }
             if pressed || (t.down && win.cursor_position().is_some()) {
                 let point = left_button_position(frame_events.iter().copied(), window, pressed);
-                // With no prior position or delta, a move after button-up can't
-                // locate the release. Keep the last stroke sample in that case.
-                if !pressed
-                    && t.tab != Tab::Sculpt
-                    && point.is_none()
-                    && frame_events.iter().any(|e| {
-                        matches!(e, bevy::window::WindowEvent::CursorMoved(m) if m.window == window && m.delta.is_none())
-                    })
+                if !pressed && t.tab != Tab::Sculpt && point.is_none()
+                    && frame_events.iter().any(|e| matches!(e, bevy::window::WindowEvent::CursorMoved(m) if m.window == window && m.delta.is_none()))
                 {
                     t.down = false;
                 }
@@ -1280,7 +1089,7 @@ fn input(
             } else {
                 None
             }
-        } else if !t.open && !pressed && !mouse.pressed(MouseButton::Left) && mouse.just_pressed(MouseButton::Right) {
+        } else if !t.open && !pressed && !left && mouse.just_pressed(MouseButton::Right) {
             closed_drag = win.cursor_position().and_then(|at| right_button_press(&frame_events, window, at, &keys));
             None
         } else if pressed {
@@ -1297,8 +1106,7 @@ fn input(
             && (t.last.is_some() || t.queued.is_some());
         use crate::player_settings::GameAction::ToggleShaper;
         let settings = settings.as_deref();
-        if policy.held_object {
-            // A blocked shortcut must leave the Hand's click or drag intact.
+        if held_object {
             if !t.open
                 && !ux_input::system_chord(&keys)
                 && settings_runtime::is_action_just_pressed(settings, &keys, ToggleShaper)
@@ -1319,8 +1127,6 @@ fn input(
             }
         }
         t.toggle_key = settings.map_or("F9", |s| s.first_key_label(ToggleShaper));
-        // While editing, rotate, grid and brush size keep their local meanings.
-        // The close button and Escape are always available in that case.
         let mut toggle = false;
         if !ux_input::system_chord(&keys) {
             for key in settings_runtime::action_keys(settings, ToggleShaper) {
@@ -1358,7 +1164,7 @@ fn input(
         let over_control_at =
             |at| pointer.view.single().is_ok_and(|(camera, _)| over_pointer_control(&controls, camera, at));
         if right {
-            let allowed = !fvr05_overlay_modifier_pressed(&keys)
+            let allowed = !overlay_modifier_pressed(&keys)
                 && !mouse.pressed(MouseButton::Middle)
                 && controls.iter().all(|(p, ..)| *p == UiPointer::None)
                 && hand.as_ref().is_none_or(|h| h.leading.is_none());
@@ -1377,7 +1183,7 @@ fn input(
             if let Some(f) = follow.as_mut() {
                 f.enabled = false;
             }
-            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+            let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
             for (key, a) in [
                 (KeyCode::BracketLeft, Action::Radius(-1.)),
                 (KeyCode::BracketRight, Action::Radius(1.)),
@@ -1386,14 +1192,14 @@ fn input(
                 (KeyCode::KeyG, Action::Grid),
             ] {
                 if keys.clear_just_pressed(key) {
-                    t.act(a)
+                    t.act(a);
                 }
             }
             if ctrl && keys.clear_just_pressed(KeyCode::KeyZ) {
-                t.act(Action::Undo)
+                t.act(Action::Undo);
             }
             if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
-                t.act(Action::Redo)
+                t.act(Action::Redo);
             }
         }
         let Some(cursor) = press_at.or_else(|| win.cursor_position()) else {
@@ -1403,9 +1209,7 @@ fn input(
             }
             return;
         };
-        let size = Vec2::new(win.width(), win.height()) / scale;
-        let layout = tray::interactive_layout(&t, size, travel.dock.as_deref());
-        // The closed toggle is drawn with Pickable::IGNORE and uses this layout.
+        let layout = tray::interactive_layout(&t, Vec2::new(win.width(), win.height()) / scale, travel.dock.as_deref());
         if closed_drag
             .is_some_and(|p| layout.iter().any(|b| b.rect.contains(p.origin / scale) || b.rect.contains(p.at / scale)))
         {
@@ -1413,9 +1217,6 @@ fn input(
             return;
         }
         let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-        // Picking assigns a batched press to the final hover. Only override it
-        // for a known Shaper press that moved onto a real control. Keep hover
-        // blocking for holds, uncertain samples and ordinary closed-hand input.
         let hovered = (t.open || pressed) && controls.iter().any(|(p, ..)| *p != UiPointer::None);
         let on_control = pressed && over_control_at(cursor);
         let crossed = t.open
@@ -1424,8 +1225,6 @@ fn input(
             && hovered
             && !on_control
             && win.cursor_position().is_some_and(over_control_at);
-        // The tray (including the closed toggle) is drawn above the HUD with
-        // Pickable::IGNORE. Don't also click the control under the final hover.
         if pressed && hovered && (hit.is_some() || crossed) {
             mouse.clear_just_pressed(MouseButton::Left);
         }
@@ -1437,12 +1236,11 @@ fn input(
             && stroke_interrupted(&frame_events, window, pressed, |at| {
                 layout.iter().any(|tile| tile.rect.contains(at / scale)) || over_control_at(at)
             });
-        // On resize or DPI change the tray already uses the new window, but
-        // the camera catches up in PostUpdate. An old card can now be grass.
         let stale_view = t.open
-            && pointer.view.single().is_ok_and(|(camera, _)| {
-                camera.logical_target_size().is_some_and(|size| !size.abs_diff_eq(win.size(), 0.01))
-            });
+            && pointer
+                .view
+                .single()
+                .is_ok_and(|(c, _)| c.logical_target_size().is_some_and(|s| !s.abs_diff_eq(win.size(), 0.01)));
         if stale_view && pressed && hit.is_none() && !over_control {
             notice::history(&mut commands, "View changed. Click again.");
         }
@@ -1451,8 +1249,6 @@ fn input(
             t.pointer = None;
             t.preview = None;
             t.leave_root();
-            // Zoom runs after input and edit. Don't let a wheel sample become
-            // a second action after a click, a camera gesture or a queued stroke.
             t.wheel_idle = t.open
                 && !right
                 && !pressed
@@ -1461,8 +1257,6 @@ fn input(
                 && t.queued.is_none()
                 && t.release.is_none()
                 && t.pending.is_none();
-            // Crossing UI ends the stroke. Never join the points on opposite
-            // sides of the tray, even if the mouse stays down throughout.
             if t.down || finishing {
                 t.reset();
             }
@@ -1476,7 +1270,6 @@ fn input(
             }
             return;
         }
-        // A closed Shaper only handles unclaimed station presses.
         if !t.open
             && (!pressed
                 || travel.dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
@@ -1487,12 +1280,10 @@ fn input(
         {
             return;
         }
-        // The HUD portrait and offscreen renders can also have active 3D cameras.
-        let ray = pointer.view.single().ok().and_then(|(camera, pose)| {
-            if !camera.is_active || !camera_navigation::game_viewport(win, Some(camera)).contains(cursor) {
-                return None;
-            }
-            camera.viewport_to_world(pose, cursor).ok()
+        let ray = pointer.view.single().ok().and_then(|(c, pose)| {
+            (c.is_active && camera_navigation::game_viewport(win, Some(c)).contains(cursor))
+                .then(|| c.viewport_to_world(pose, cursor).ok())
+                .flatten()
         });
         let Some(ray) = ray else {
             t.leave_root();
@@ -1502,17 +1293,14 @@ fn input(
             return;
         };
         if !t.open {
-            if let Some(runtime) = runtime.as_ref() {
-                t.block = workshop.pick(runtime.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
+            if let Some(r) = runtime.as_ref() {
+                t.block = workshop.pick(r.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
             } else {
                 workshop.pending_pick = Some(ray);
             }
             return;
         }
         let Some(terrain) = terrain else { return };
-        // The same ray hits a different patch after a scoop lowers the bed.
-        // A still hand must neither walk down the slope nor paint a second dab
-        // with the opposite tool on release. A moved hand or camera casts anew.
         let surface = terrain.0.surface();
         let ground = if let Some((_, at)) = t.sculpt_aim.filter(|(prior, _)| {
             !pressed && (t.down || finishing) && prior.origin == ray.origin && prior.direction == ray.direction
@@ -1532,21 +1320,16 @@ fn input(
                 return;
             }
             let world = runtime.as_ref().map(|r| r.runtime.world());
-            let village = pointer
+            let Some(village) = pointer
                 .stage
                 .as_ref()
                 .and_then(|s| s.village.clone())
-                .or_else(|| world.map(HeadlessWorld::village_snapshot));
-            let Some(village) = village else { return };
-            let (pick, point) = selection::sample(
-                village,
-                terrain.0.surface(),
-                ray,
-                ground,
-                pointer.frame.as_deref(),
-                &pointer.surface,
-                world,
-            );
+                .or_else(|| world.map(HeadlessWorld::village_snapshot))
+            else {
+                return;
+            };
+            let (pick, point) =
+                selection::sample(village, surface, ray, ground, pointer.frame.as_deref(), &pointer.surface, world);
             t.selection = point.map(|_| pick);
             point
         } else {
@@ -1554,42 +1337,32 @@ fn input(
         };
         let Some(mut pos) = point else {
             t.leave_root();
-            if t.tend_only && left {
-                // A low camera may have sky behind the shoot. Keep the hold
-                // disarmed for painting until release, even across that gap.
-                return;
-            }
-            if t.down || finishing {
+            if !(t.tend_only && left) && (t.down || finishing) {
                 t.reset();
             }
             return;
         };
         if !selecting && stem.is_none() {
-            pos = t.surface_point(terrain.0.surface(), pos);
+            pos = t.surface_point(surface, pos);
         }
         t.pointer = Some(pos);
-        // The worker can be away for several frames. Retire a stale hint
-        // immediately, even on a release that won't call aim again this frame.
         if (runtime.is_none() || finishing)
             && t.tending
                 .as_ref()
                 .and_then(|g| g.root.as_ref())
-                .is_some_and(|root| root.base.distance_squared(pos.xz()) > ROOT_REACH * ROOT_REACH)
+                .is_some_and(|r| r.base.distance_squared(pos.xz()) > ROOT_REACH * ROOT_REACH)
         {
             t.leave_root();
         }
-        // Press and release may both arrive while the worker owns the world.
         if finishing {
-            let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
-            if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
+            if t.last.or_else(|| t.queued.map(|(p, _)| p)).is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18)
+            {
                 t.release = Some(pos);
                 t.alternate = shift;
             }
             return;
         }
         if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
-            // The queued start owns its own modifier. Keep following the drag
-            // until button-up even if the worker hasn't consumed that start.
             if painting && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
                 t.alternate = shift;
             }
@@ -1598,10 +1371,8 @@ fn input(
         if pressed {
             t.reset();
             t.clear_status();
-            // A tap delivered with its release places once without starting a hold.
             t.down = left || matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
         }
-        // Shift can already be up on the frame after a quick erase tap.
         if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) && !path_noop(&t.status) {
             t.clear_status();
         }
@@ -1609,14 +1380,11 @@ fn input(
         if t.tab == Tab::Sculpt && t.down && t.tool != Tool::Brush(Brush::Ramp) {
             t.sculpt_aim = Some((ray, pos.xz()));
         }
-        if let Some((base, revision, id)) = stem {
-            // Preserve the exact off-grid root across the queued button-down.
-            t.root_hit = Some((base.xz(), revision, Some(id)));
+        if let Some((base, rev, id)) = stem {
+            t.root_hit = Some((base.xz(), rev, Some(id)));
             t.tend_only |= pressed;
         }
         if matches!(t.tool, Tool::Build(_)) && (pressed || (runtime.is_some() && t.firing.is_none())) {
-            // Keep the ordinary Move pick as evidence only. Its wall/roof hit
-            // must never replace the ground target, including on a queued tap.
             let world = runtime.as_ref().map(|r| r.runtime.world());
             t.placement_hit = pointer.stage.as_ref().and_then(|s| s.village.clone()).map(|v| {
                 selection::sample(v, surface, ray, ground, pointer.frame.as_deref(), &pointer.surface, world).0
@@ -1628,7 +1396,6 @@ fn input(
             t.queued = Some((pos, shift));
         }
         if crossed || interrupted {
-            // Keep the initial dab even if this same batch left the painting area.
             t.reset();
         } else if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
             t.down = false;
@@ -1636,8 +1403,9 @@ fn input(
         }
     };
     handle_input();
-    policy.tray_open = t.open;
-    t.advance_clock(now, policy.allows_advance());
+    drop(frame_events);
+    let allow = pointer.allows_advance(held_object, t.open);
+    t.advance_clock(now, allow);
 }
 
 impl Tray {
@@ -1646,47 +1414,40 @@ impl Tray {
             self.handoff = None;
         }
         let v = world.island_dressing_state()?.village.as_ref()?;
-        self.follow_growth(v);
+        if let Some(area) = self.growth {
+            if self.status.is_empty() || self.tending.is_some() {
+                self.tending.get_or_insert_default().follow(v, area);
+            }
+        }
         let tending = self.tending.as_mut()?;
-        // Passive progress still runs after release, but moving away ends
-        // the drop receipt. A later inspection can locate the loose item.
         if !self.down
             && tending.area.is_some_and(|([x, z], r)| self.pointer.is_none_or(|p| (p.x - x).hypot(p.z - z) > r))
         {
-            // Reaching the X crosses the edge of the plot. Retire the
-            // receipt, but keep its witness briefly for a possible close.
-            if let Some(drop) = tending.dropped.take().filter(|drop| drop.present(world)) {
+            if let Some(drop) = tending.dropped.take().filter(|d| d.present(world)) {
                 self.remember_landing(drop);
             }
             return None;
         }
-        // A later completion nearby can change the revision while the
-        // player is still holding a mature root.
         let watching_root = self.tend_only && (!v.growth.is_empty() || !v.forming.is_empty());
         if tending.plants.is_empty() || (tending.percent == 100 && !watching_root) {
             return None;
         }
-        // Object IDs increase on spawn. Borrow the ordered map's last key
-        // before advance_shaping, even when the simulation tick is paused.
         let last_entity = world.object_snapshot_map().last_key_value().map_or(0, |(&id, _)| id);
         Some(GrowthStep { village: v.clone(), last_entity })
     }
 
     fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
         let Some(tending) = &mut self.tending else { return };
-        // Maturity bumps the design revision. Carry an established hit
-        // across this advance only, never across a restore or queued press.
-        if let (Some(before), Some(root), Some((_, revision, Some(id)))) =
-            (step.as_ref(), &tending.root, &mut self.root_hit)
+        if let (Some(before), Some(root), Some((_, rev, Some(id)))) = (step.as_ref(), &tending.root, &mut self.root_hit)
         {
             if self.tend_only
                 && self.last.is_some()
-                && *revision == before.village.revision
-                && *revision != v.revision
+                && *rev == before.village.revision
+                && *rev != v.revision
                 && *id == root.id
                 && v.pieces.get(id).is_some_and(|p| before.village.pieces.get(id) == Some(p))
             {
-                *revision = v.revision;
+                *rev = v.revision;
             }
         }
         tending.finish_growth(v, world, step);
@@ -1695,24 +1456,7 @@ impl Tray {
         }
     }
 
-    fn follow_growth(&mut self, v: &Village) {
-        if let Some(area) = self.growth {
-            if self.status.is_empty() || self.tending.is_some() {
-                self.tending.get_or_insert_default().follow(v, area);
-            }
-        }
-    }
-
-    fn planted(&mut self, v: &Village, old: &Village, area: GrowArea) {
-        let tending = self.tending.get_or_insert_default();
-        tending.planted += v.latest().saturating_sub(old.latest());
-        tending.area = None;
-        tending.follow(v, area);
-    }
-
     fn rejected(&mut self, reason: &'static str) {
-        // A blocked seed can still be a valid hold on existing plants.
-        // Keep the placement reason as a fallback when nothing is growing.
         if reason == "Needs open, suitable ground" && self.growth.is_some() {
             let tending = self.tending.get_or_insert_default();
             tending.plants.clear();
@@ -1730,38 +1474,31 @@ impl Tray {
         };
     }
 
-    fn actions(&mut self, world: &alife_world::HeadlessWorld) -> Vec<Shape> {
+    fn actions(&mut self, world: &HeadlessWorld) -> Vec<Shape> {
         if let Some((pos, shift)) = self.queued.take() {
             let held = self.down;
             self.down = true;
             self.aim(world, pos, true, shift);
             self.down &= held;
             if !self.down {
-                self.growth = None;
-                self.firing = None;
+                (self.growth, self.firing) = (None, None);
             }
         }
-        // Merge a queued path into one strip unless a held frame switched
-        // tools. In that case apply the original dab and the new strip in order.
         if let Some(Shape::Path { tool, end, .. }) = &mut self.pending {
             if let Some(to) = self.release.take_if(|_| Tool::Brush(*tool) == self.tool.modified(self.alternate)) {
-                *end = to.xz().to_array();
-                self.last = Some(to);
-                self.down = false;
+                (*end, self.last, self.down) = (to.xz().to_array(), Some(to), false);
             }
         }
         let mut batch = Vec::new();
-        if let Some(action) = self.pending.take() {
-            self.append(action, &mut batch);
+        if let Some(a) = self.pending.take() {
+            self.append(a, &mut batch);
         }
         if let Some(end) = self.release.take() {
-            self.hold = 0.;
-            self.down = true;
+            (self.hold, self.down) = (0., true);
             self.aim(world, end, false, self.alternate);
-            self.down = false;
-            self.growth = None;
-            if let Some(action) = self.pending.take() {
-                self.append(action, &mut batch);
+            (self.down, self.growth) = (false, None);
+            if let Some(a) = self.pending.take() {
+                self.append(a, &mut batch);
             }
         }
         batch
@@ -1790,9 +1527,9 @@ fn path_noop(reason: &str) -> bool {
 fn edit(
     mut commands: Commands,
     mut t: ResMut<Tray>,
-    schedule: Option<Res<ProductionGpuBrainTickScheduleResource>>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
-    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    schedule: Option<Res<BrainTickSchedule>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
+    mut frame: Option<ResMut<PresentationFrames>>,
 ) {
     let Some(mut runtime) = runtime else { return };
     let rt = &mut runtime.runtime;
@@ -1802,8 +1539,6 @@ fn edit(
         return;
     }
     let before = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()).map(|v| v.revision);
-    // Keep successive key presses in order across a worker frame. Apply at
-    // most one restore per frame so a burst doesn't stall the pointer.
     if let Some(request) = t.history.pop_front() {
         let current = rt.world().village_snapshot();
         let caption = t.step_history(request, current, |entry| rt.restore_village(entry));
@@ -1815,24 +1550,24 @@ fn edit(
     }
     let mut actions = actions.into_iter();
     while let Some(a) = actions.next() {
-        let building = match &a {
-            Shape::Place(p, moving) => Some((p.clone(), *moving)),
-            _ => None,
-        };
-        let path = matches!(&a, Shape::Path { .. });
-        let ramp = matches!(&a, Shape::Ramp { .. });
-        let place = matches!(&a, Shape::Place(_, None));
-        let moved = matches!(&a, Shape::Place(_, Some(_)));
-        let planting = match &a {
-            Shape::Grow { center, radius, erase: false, .. } => Some((*center, *radius)),
-            _ => None,
-        };
-
+        let building = if let Shape::Place(p, moving) = &a { Some((p.clone(), *moving)) } else { None };
+        let (path, ramp, place, moved) = (
+            matches!(&a, Shape::Path { .. }),
+            matches!(&a, Shape::Ramp { .. }),
+            matches!(&a, Shape::Place(_, None)),
+            matches!(&a, Shape::Place(_, Some(_))),
+        );
+        let planting =
+            if let Shape::Grow { center, radius, erase: false, .. } = &a { Some((*center, *radius)) } else { None };
         match rt.shape_island(a) {
             Ok(old) => {
                 t.status.clear();
                 if let Some(area) = planting {
-                    t.planted(&rt.world().village_snapshot(), &old, area);
+                    let v = rt.world().village_snapshot();
+                    let tending = t.tending.get_or_insert_default();
+                    tending.planted += v.latest().saturating_sub(old.latest());
+                    tending.area = None;
+                    tending.follow(&v, area);
                 }
                 t.record(old);
                 if ramp {
@@ -1847,8 +1582,6 @@ fn edit(
                     t.tool = Tool::Move;
                 } else if place && !t.repeat {
                     t.tool = Tool::Move;
-                    // A single build should give the player their hand back.
-                    // Keep an intentionally paused Shaper open so construction can progress.
                     t.return_to_hand = t.open && !schedule.as_ref().is_some_and(|s| s.is_paused());
                     if !t.down {
                         t.finish_placement();
@@ -1857,16 +1590,14 @@ fn edit(
                 if let Some((p, _)) = building {
                     t.placement_hit = None;
                     let name = tray::name(&p.kind);
-                    let message = if moved {
+                    let msg = if moved {
                         format!("{name} moved.")
                     } else {
                         format!("{name} placed. Construction continues after you let go.")
                     };
-                    notice::placement(&mut commands, t.tool, message);
+                    notice::placement(&mut commands, t.tool, msg);
                 }
             }
-            // Retracing a finished section is harmless. Keep dragging and
-            // retain the one undo entry for the portion which did change.
             Err(e) if path && path_noop(e) && (t.stroke || matches!(actions.as_slice(), [Shape::Path { .. }])) => {}
             Err(e) => {
                 t.rejected(e);

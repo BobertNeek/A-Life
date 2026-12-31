@@ -78,6 +78,7 @@ fn ring(p: Patch, pixels: f32, reach: f32, wide: bool) -> f32 {
 
 fn obscurance(p: Patch) -> f32 {
     let tuning = light.tuning;
+    if tuning.x <= 0.0 && tuning.y <= 0.0 { return 0.0; }
     let nearby = 1.0 - smoothstep(0.026,0.103,p.metres);
     if nearby <= 0.0 { return 0.0; }
     var shade = 0.0;
