@@ -385,7 +385,7 @@ fn builtin_n512_n2048_and_rendered_cohort_support_grounded_terrain_vision_while_
     let mut cohort_cfg = CanonicalNewGameConfig::rendered_performance(240_832, 10).unwrap();
     cohort_cfg.brain_class = BrainScaleTier::Standard2048;
     cohort_cfg.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
-    let cohort = create_canonical_rendered_performance_cohort(&cohort_cfg, &n2048_foundation, None).unwrap();
+    let cohort = create_canonical_rendered_performance_cohort(&cohort_cfg, &n2048_foundation).unwrap();
     assert_eq!(cohort.creatures.len(), 10);
     assert!(cohort.world.organism_registry().iter().all(|r| r.genome().n2048_foundation_candidate.is_none()));
 }

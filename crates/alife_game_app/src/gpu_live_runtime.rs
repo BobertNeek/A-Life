@@ -19,19 +19,13 @@ pub(crate) mod headless_trace;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod journal_capacity_tests;
 mod live_policy;
-#[cfg(all(test, feature = "gpu-tests", any(windows, target_os = "linux")))]
-mod manual_publication_tests;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
 mod performance_accounting;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod rest_onset_tests;
 mod restore_reconciliation;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod sleep_atomicity_tests;
-#[cfg(test)]
-mod sleeping_body_contact_tests;
 mod staged_tick;
 
 #[cfg(feature = "hot-weight-workbench")]

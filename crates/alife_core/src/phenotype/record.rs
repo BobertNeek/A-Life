@@ -43,9 +43,6 @@ impl CognitiveArchitecturePlan {
         plan.validate_against(capacity)?;
         Ok(plan)
     }
-    pub(super) const fn parameters(&self) -> CognitiveArchitectureGenomeParameters {
-        self.parameters
-    }
     pub fn inherited_wiring(&self) -> Option<&crate::dendritic::InheritedNeuralWiring> {
         self.inherited_wiring.as_deref()
     }
@@ -312,47 +309,6 @@ impl BrainPhenotype {
         &self.budgets
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_new(
-        inputs: &PhenotypeCompilerInputs,
-        capacity: &BrainCapacityClass,
-        neuron_count: u32,
-        microstep_count: u8,
-        lobe_layout: LobeLayout,
-        projections: Vec<CompiledProjection>,
-        synapses: Vec<CompiledSynapse>,
-        neuron_dynamics: Vec<NeuronDynamics>,
-        sensor_encoder: SensorEncoderPlan,
-        decoder: CandidateDecoderPlan,
-        speech_decoder: Option<AuxiliaryDecoderPlan>,
-        memory_decoder: Option<AuxiliaryDecoderPlan>,
-        plasticity_receptors: Vec<PlasticityReceptorPlan>,
-        replay_capture_plan: ReplayCapturePlan,
-        sleep_consolidation_plan: SleepConsolidationPlan,
-        plasticity_plan_digest: [u64; 4],
-        budgets: CompiledBudgets,
-    ) -> Result<Self, ScaffoldContractError> {
-        let mut value = Self::try_new_assembled(
-            inputs,
-            capacity,
-            neuron_count,
-            microstep_count,
-            lobe_layout,
-            projections,
-            synapses,
-            neuron_dynamics,
-            sensor_encoder,
-            decoder,
-            speech_decoder,
-            memory_decoder,
-            plasticity_receptors,
-            replay_capture_plan,
-            sleep_consolidation_plan,
-            plasticity_plan_digest,
-            budgets,
-        )?;
-        value.finalize_and_validate(capacity)?;
-        Ok(value)
-    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_assembled(
         inputs: &PhenotypeCompilerInputs,

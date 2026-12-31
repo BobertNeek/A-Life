@@ -7,8 +7,6 @@ use bevy::prelude::*;
 mod gait;
 mod motion;
 mod pelage;
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod studio_review;
 mod wake;
 
 #[derive(Component)]

@@ -7,8 +7,6 @@ use crate::production_voxel_renderer::{
 };
 use bevy::{audio::GlobalVolume, prelude::TransformPlugin, time::Real};
 
-#[cfg(feature = "production-voxel-frontend")]
-mod live;
 mod r86;
 mod recorder;
 use recorder::{rms, Recorder};

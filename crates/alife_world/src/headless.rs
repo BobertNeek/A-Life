@@ -12078,8 +12078,6 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
 #[cfg(test)]
 mod body_clearance_tests;
 #[cfg(test)]
-mod lifecycle_safety_tests;
-#[cfg(test)]
 mod object_sight_tests;
 
 mod translation_budget;

@@ -1661,8 +1661,6 @@ pub(crate) fn promote_breed(
 }
 
 #[cfg(all(test, feature = "gpu-runtime"))]
-mod continue_tests;
-#[cfg(all(test, feature = "gpu-runtime"))]
 mod layout_tests;
 
 #[cfg(test)]

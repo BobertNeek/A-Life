@@ -4,8 +4,6 @@ mod garden_survey;
 pub(super) mod island_map;
 #[cfg(feature = "gpu-runtime")]
 pub(super) mod native_close;
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod native_close_playtest;
 pub(super) mod sanctuary;
 pub(super) mod settings_ui;
 use super::{

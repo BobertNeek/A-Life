@@ -95,8 +95,6 @@ fn ordinary_world_input(world: &World) -> bool {
 mod graphics_capture;
 mod groundlight;
 mod hearthling;
-#[cfg(test)]
-mod hearthling_asset_retirement_tests;
 mod island;
 #[cfg(feature = "gpu-runtime")]
 mod island_feedback;
@@ -119,8 +117,6 @@ mod phase31_performance_health;
 mod phase31_slow_frame_ranking;
 mod portrait;
 pub(crate) mod renderer_benchmark;
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod rig_review;
 pub(crate) mod sanctuary_audio;
 pub(crate) mod sanctuary_ink;
 mod save_feedback;

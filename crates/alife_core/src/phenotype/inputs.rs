@@ -127,24 +127,6 @@ impl PhenotypeCompilerInputs {
             None,
         )
     }
-    pub(crate) fn try_new_with_foundation_selection_and_cognitive_extension(
-        genome: BrainGenome,
-        capacity: &BrainCapacityClass,
-        development: DevelopmentState,
-        sensor_profile: SensorProfile,
-        foundation_abi_selection: FoundationAbiSelection,
-        cognitive_channel_extension: crate::CognitiveChannelExtensionV1,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::try_new_with_foundation_selection_and_application_and_cognitive_extension(
-            genome,
-            capacity,
-            development,
-            sensor_profile,
-            foundation_abi_selection,
-            None,
-            Some(cognitive_channel_extension),
-        )
-    }
     fn try_new_with_foundation_selection_and_application(
         genome: BrainGenome,
         capacity: &BrainCapacityClass,

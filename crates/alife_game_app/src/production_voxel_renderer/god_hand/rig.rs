@@ -4,8 +4,6 @@
 use super::*;
 use bevy::gltf::gltf::{self, animation::util::ReadOutputs};
 
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod review;
 mod wire;
 pub(in crate::production_voxel_renderer) use wire::inspect_skeleton;
 

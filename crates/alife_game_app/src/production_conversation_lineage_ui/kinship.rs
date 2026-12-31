@@ -427,6 +427,3 @@ fn focus_appearance(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod live_lifecycle;

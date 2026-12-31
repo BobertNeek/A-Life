@@ -1635,8 +1635,7 @@ fn preflight_source_inner(
                 crate::NewGameFounderSelection::CertifiedStandard2048
                 | crate::NewGameFounderSelection::CertifiedStandard2048Breed(_)
                 | crate::NewGameFounderSelection::BuiltinStandard2048
-                | crate::NewGameFounderSelection::N2048Candidate { .. }
-                | crate::NewGameFounderSelection::N2048ExperimentalCandidate { .. } => {
+                | crate::NewGameFounderSelection::N2048Candidate { .. } => {
                     alife_core::BrainScaleTier::Standard2048
                 }
                 #[cfg(feature = "gpu-runtime")]

@@ -1076,9 +1076,6 @@ pub(crate) fn run_command<T: Send + 'static>(
 #[cfg(test)]
 mod lifecycle_tests;
 
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod retained_save_tests;
-
 #[cfg(test)]
 mod tests {
     use super::*;

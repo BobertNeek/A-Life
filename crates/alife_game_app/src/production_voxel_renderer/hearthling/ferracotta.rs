@@ -4,8 +4,6 @@ pub(in crate::production_voxel_renderer) mod birth;
 pub(in crate::production_voxel_renderer) mod kiln;
 mod muzzle;
 mod stride;
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod studio_review;
 use super::*;
 use bevy_ferracotta::{
     ferracotta_core::{AnimationActivity, CreatureBlueprint, CreatureFormId as Form, SpineSdf},

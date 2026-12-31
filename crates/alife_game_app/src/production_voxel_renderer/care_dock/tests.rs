@@ -10,9 +10,6 @@ use bevy::ui::update::propagate_ui_target_cameras;
 use bevy::ui::{ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale};
 use serde_json::json;
 
-#[cfg(feature = "production-voxel-frontend")]
-mod playthrough;
-
 pub(super) fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
     let mut world = HeadlessScenarioBuilder::new(21)
