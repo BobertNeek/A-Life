@@ -1257,8 +1257,7 @@ enum V11TopologyUpdate<'a> {
 /// separate Vulkan/WDDM device from starving neural compute dispatches.
 #[derive(Clone, Default)]
 pub struct GpuComputePriorityGate {
-    active: Arc<AtomicBool>,
-    wait: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    wait: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
     starvation_cooldown: Arc<AtomicU8>,
     consecutive_slow_submits: Arc<AtomicU8>,
 }
@@ -1274,7 +1273,7 @@ const COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS: u8 = 6;
 impl std::fmt::Debug for GpuComputePriorityGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuComputePriorityGate")
-            .field("active", &self.active.load(Ordering::Relaxed))
+            .field("active", &self.wait.0)
             .field("starvation_cooldown", &self.starvation_cooldown.load(Ordering::Relaxed))
             .field("consecutive_slow_submits", &self.consecutive_slow_submits.load(Ordering::Relaxed))
             .finish()
@@ -1287,11 +1286,12 @@ pub(crate) struct GpuComputePriorityGuard<'a> {
 
 impl Drop for GpuComputePriorityGuard<'_> {
     fn drop(&mut self) {
-        self.gate.active.store(false, Ordering::Release);
         let (lock, cv) = &*self.gate.wait;
         if let Ok(mut active) = lock.lock() {
-            *active = false;
-            cv.notify_all();
+            *active -= 1;
+            if *active == 0 {
+                cv.notify_all();
+            }
         }
     }
 }
@@ -1299,10 +1299,15 @@ impl Drop for GpuComputePriorityGuard<'_> {
 impl GpuComputePriorityGate {
     pub(crate) fn enter(&self) -> GpuComputePriorityGuard<'_> {
         if let Ok(mut active) = self.wait.0.lock() {
-            *active = true;
+            *active += 1;
         }
-        self.active.store(true, Ordering::Release);
         GpuComputePriorityGuard { gate: self }
+    }
+
+    /// Large ticks prepare inputs while the previous frame is still being queued.
+    /// Hold priority across the nested submit so rendering can overlap world updates.
+    pub fn reserve_inference(&self, residents: usize) -> Option<impl Drop + '_> {
+        (residents >= COMPUTE_PRIORITY_MIN_BATCH_ROWS).then(|| self.enter())
     }
 
     pub(crate) fn enter_for_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
@@ -1346,19 +1351,9 @@ impl GpuComputePriorityGate {
     }
 
     pub fn yield_if_compute_active(&self, max_wait: Duration) {
-        if !self.active.load(Ordering::Acquire) {
-            return;
-        }
-        let deadline = Instant::now() + max_wait;
         let (lock, cv) = &*self.wait;
-        let Ok(mut active) = lock.lock() else { return };
-        while *active {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let Ok((next, _)) = cv.wait_timeout(active, deadline.saturating_duration_since(now)) else { break };
-            active = next;
+        if let Ok(active) = lock.lock() {
+            drop(cv.wait_timeout_while(active, max_wait, |count| *count != 0));
         }
     }
 }

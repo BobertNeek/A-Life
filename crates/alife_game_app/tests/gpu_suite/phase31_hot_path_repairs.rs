@@ -315,10 +315,13 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
             Err(error) => break error,
         }
     };
-    assert!(matches!(
-        publication_error,
-        GameAppShellError::GpuRuntime(alife_game_app::GpuRuntimeError::GpuCheckpointManifestConflict { .. })
-    ));
+    assert!(
+        matches!(
+            publication_error,
+            GameAppShellError::GpuRuntime(alife_game_app::GpuRuntimeError::GpuCheckpointManifestConflict { .. })
+        ),
+        "{publication_error:?}"
+    );
     assert!(matches!(
         runtime.manual_checkpoint_status(),
         GpuManualCheckpointStatus::Failed { destination, message }

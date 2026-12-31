@@ -79,6 +79,10 @@ fn journal_generations_advance_while_exact_save_stays_stable_and_tampering_fails
     assert_eq!((first.authority_generation(), second.authority_generation()), (Some(1), Some(2)));
     assert_eq!(second.save, first.save);
     assert_ne!(second.digest, first.digest);
+    assert!(matches!(
+        durable.load_sleep_transaction_journal(&first),
+        Err(GpuRuntimeError::GpuCheckpointManifestConflict { .. })
+    ));
     assert_eq!(fs::read(&save_path).unwrap(), save_bytes_before);
     assert!(matches!(
         durable.publish_sleep_transaction_journal(&first, &journal_one),

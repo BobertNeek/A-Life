@@ -778,13 +778,24 @@ impl GpuDurableSaveManifest {
         if let Some((parsed, disp, _)) =
             self.read_journal_file(&base.save, &base.exact_save_anchor_digest()?.0, false)?
         {
+            if let Some(generation) = parsed.publication_generation {
+                let observed = GpuSaveManifestDigest::for_generation(
+                    base.digest.save_content.clone(),
+                    generation,
+                    parsed.journal.journal_digest,
+                );
+                if disp != SleepJournalAnchorDisposition::Current || observed != base.digest {
+                    // A newer, valid publication is a writer conflict. Validate the pair on disk
+                    // before distinguishing it from a damaged or mismatched journal.
+                    base.digest.verify_current(&self.load()?.digest)?;
+                    return Err(invalid("GPU checkpoint sleep journal does not match its save"));
+                }
+            }
             if disp == SleepJournalAnchorDisposition::Current {
                 return Ok(parsed.journal);
             }
-            bail_if!(
-                parsed.publication_generation.is_some() && base.generation.is_some(),
-                invalid("GPU checkpoint sleep journal does not match its save")
-            );
+        } else if base.generation.is_some() {
+            return Err(invalid("GPU checkpoint sleep journal is missing"));
         }
         Ok(GpuSleepTransactionJournalV2::empty(base)?)
     }

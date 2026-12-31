@@ -226,6 +226,13 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
     let recentered = app.world().get::<bevy::prelude::Transform>(camera_entity).unwrap();
     assert!(recentered.translation.distance(snapped.translation) < 0.001);
     assert!(recentered.rotation.dot(snapped.rotation).abs() > 0.99999 && recentered.scale == snapped.scale);
+    // Keyboard panning disarms edge scrolling until the cursor returns inside.
+    {
+        let mut window = app.world_mut().get_mut::<bevy::window::Window>(window_entity).unwrap();
+        let center = window.size() * 0.5;
+        window.set_cursor_position(Some(center));
+    }
+    app.update();
     {
         let mut window = app.world_mut().get_mut::<bevy::window::Window>(window_entity).unwrap();
         let edge = bevy::math::Vec2::new(window.width() - 1.0, window.height() / 2.0);

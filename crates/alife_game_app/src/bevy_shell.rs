@@ -340,9 +340,8 @@ pub(crate) struct BrainAuthority {
 struct ComputeGpuPriorityGateResource(alife_gpu_backend::GpuComputePriorityGate);
 
 fn yield_render_for_compute_gpu(gate: Res<ComputeGpuPriorityGateResource>) {
-    // Cap render-thread deferral to half a 60 Hz frame so compute priority
-    // protects inference headroom without turning a single overlap into a long stall.
-    gate.0.yield_if_compute_active(Duration::from_millis(8));
+    // Leave the rest of the 50 ms simulation tick for rendering and learning.
+    gate.0.yield_if_compute_active(Duration::from_millis(22));
 }
 
 pub(crate) struct BrainRuntime {

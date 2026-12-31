@@ -90,6 +90,10 @@ impl GpuLiveBrainRuntime {
             return Ok(Vec::new());
         }
 
+        #[cfg(feature = "bevy-app")]
+        let gate = self.gpu_compute_priority_gate();
+        #[cfg(feature = "bevy-app")]
+        let inference = gate.reserve_inference(self.handles.len());
         let tick_before = self.world.tick();
         let tick_after = Tick::new(tick_before.raw().saturating_add(1));
         let checkpoint_active = self.exact_checkpoint_coordinator.is_active();
@@ -626,6 +630,8 @@ impl GpuLiveBrainRuntime {
         bump(&mut self.performance_metrics.sleep_promotion_wall_ns, sleep_promo_t0.map_or(0, elapsed_ns));
 
         let awake_summaries = if batch.is_empty() {
+            #[cfg(feature = "bevy-app")]
+            drop(inference);
             self.record_gpu_tick_metrics(&[])?;
             Vec::new()
         } else {
@@ -668,6 +674,8 @@ impl GpuLiveBrainRuntime {
             } else {
                 self.backend.tick_memory_batch(&memory_batch)?
             };
+            #[cfg(feature = "bevy-app")]
+            drop(inference);
             self.performance_metrics.inference_batches = self.performance_metrics.inference_batches.saturating_add(1);
             bump(&mut self.performance_metrics.inference_rows, inference_rows);
             bump(&mut self.performance_metrics.inference_transaction_wall_ns, inf_t0.map_or(0, elapsed_ns));
