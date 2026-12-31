@@ -4,7 +4,6 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use alife_core::{OrganismId, Tick, Vec3f, WorldEntityId};
 use alife_game_app::bevy_shell::{LiveBrainPresentationFrame, LiveBrainPresentationFrameResource};
-#[cfg(not(feature = "vfx-hanabi"))]
 use alife_game_app::Fvr07ProductionVfxKind;
 use alife_game_app::{
     run_production_voxel_frontend_dry_run, Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelMaterialKind,
@@ -303,14 +302,9 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     assert!(scene.production_visuals_display_only);
     assert!(scene.production_dressing_count >= 8);
     assert!(scene.production_dressing_count <= 64);
-    if cfg!(feature = "vfx-hanabi") {
-        assert_eq!(scene.production_vfx_marker_count, 0);
-        assert!(scene.production_gpu_vfx_emitter_count > 0);
-    } else {
-        assert!(scene.production_vfx_marker_count > 0);
-        assert!(scene.production_vfx_marker_count <= 32);
-        assert_eq!(scene.production_gpu_vfx_emitter_count, 0);
-    }
+    assert!(scene.production_vfx_marker_count > 0);
+    assert!(scene.production_vfx_marker_count <= 32);
+    assert_eq!(scene.production_gpu_vfx_emitter_count, 0);
 
     for required in [
         Fvr03ProductionVoxelMaterialKind::SafeGrass,
@@ -341,7 +335,6 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     let vfx = vfx_query.iter(app.world()).copied().collect::<Vec<_>>();
     assert_eq!(vfx.len(), scene.production_vfx_marker_count);
     assert!(vfx.iter().all(|entry| entry.display_only && entry.budget_state == "conservative"));
-    #[cfg(not(feature = "vfx-hanabi"))]
     {
         let vfx_kinds = vfx.iter().map(|entry| entry.kind).collect::<BTreeSet<_>>();
         assert_eq!(

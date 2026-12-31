@@ -452,23 +452,6 @@ pub(crate) struct ProductionTickProfile {
 }
 
 #[cfg(feature = "gpu-runtime")]
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-pub(crate) enum ProductionCuratedFounderResetCommand {}
-
-#[cfg(feature = "gpu-runtime")]
-#[derive(Debug, Clone, PartialEq, Eq, Resource)]
-pub(crate) struct ProductionCuratedFounderResetResultResource {
-    pub(crate) outcome: crate::gpu_live_runtime::CuratedFounderResetDispatchResult,
-}
-
-#[cfg(feature = "gpu-runtime")]
-impl Default for ProductionCuratedFounderResetResultResource {
-    fn default() -> Self {
-        Self { outcome: crate::gpu_live_runtime::CuratedFounderResetDispatchResult::Idle }
-    }
-}
-
-#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, PartialEq, Resource)]
 pub(crate) struct ProductionGpuBrainTickScheduleResource {
     startup_render_frames_remaining: u8,
@@ -1328,8 +1311,6 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
             .add_message::<bevy::input::mouse::MouseWheel>()
             .add_message::<bevy::window::WindowEvent>()
             .add_message::<bevy::window::WindowFocused>();
-        #[cfg(feature = "vfx-hanabi")]
-        app.init_resource::<Assets<bevy_hanabi::prelude::EffectAsset>>();
     } else {
         let available_threads = bevy::tasks::available_parallelism();
         bevy::tasks::IoTaskPool::get_or_init(|| {
@@ -1375,16 +1356,11 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
         if launch.record_performance {
             wgpu_settings.instance_flags = bevy::render::settings::InstanceFlags::empty();
         }
-        #[cfg(windows)]
-        if wgpu_settings.backends.is_some_and(|apis| apis.contains(bevy::render::settings::Backends::DX12)) {
-            use bevy::render::settings::InstanceFlags;
-            // DXC treats Hanabi labels such as "hanabi:shader:utils" as input
-            // file names. Keep validation and omit only the native debug labels.
-            wgpu_settings.instance_flags |= InstanceFlags::DISCARD_HAL_LABELS | InstanceFlags::VALIDATION_INDIRECT_CALL;
-            #[cfg(feature = "gpu-runtime")]
-            if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
-                wgpu_settings.dx12_shader_compiler = alife_gpu_backend::installed_dx12_compiler().unwrap_or_default();
-            }
+        #[cfg(all(windows, feature = "gpu-runtime"))]
+        if wgpu_settings.backends.is_some_and(|apis| apis.contains(bevy::render::settings::Backends::DX12))
+            && std::env::var_os("WGPU_DX12_COMPILER").is_none()
+        {
+            wgpu_settings.dx12_shader_compiler = alife_gpu_backend::installed_dx12_compiler().unwrap_or_default();
         }
         let plugins = DefaultPlugins
             .set(AssetPlugin {
@@ -1443,8 +1419,6 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
             crate::ShadowQuality::Ultra => 4096,
         };
         app.insert_resource(bevy::light::DirectionalLightShadowMap { size: shadow_size });
-        #[cfg(feature = "vfx-hanabi")]
-        app.add_plugins(bevy_hanabi::prelude::HanabiPlugin);
     }
     crate::production_voxel_renderer::sanctuary_audio::install(&mut app, launch.dry_run);
     app.init_resource::<BevyEntityMap>()
@@ -1471,8 +1445,6 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
     };
     #[cfg(feature = "gpu-runtime")]
     {
-        app.add_message::<ProductionCuratedFounderResetCommand>()
-            .insert_resource(ProductionCuratedFounderResetResultResource::default());
         runtime.set_performance_measurement_enabled(
             launch.record_performance || crate::production_voxel_renderer::renderer_benchmark::enabled(),
         );

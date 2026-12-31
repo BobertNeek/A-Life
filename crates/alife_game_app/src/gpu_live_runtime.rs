@@ -2962,12 +2962,6 @@ fn record_optional_elapsed_ns(field: &mut u64, started: Option<Instant>) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) enum CuratedFounderResetDispatchResult {
-    Idle,
-}
-
 /// Measured manipulation evidence bound to one sealed patch. App-only and
 /// transient: it changes neither the core patch ABI nor neural inputs.
 #[cfg(feature = "hot-weight-workbench")]

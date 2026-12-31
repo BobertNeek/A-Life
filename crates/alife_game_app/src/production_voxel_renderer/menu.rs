@@ -308,10 +308,6 @@ impl OpeningWorld {
             && world
                 .get_resource::<ProductionGpuBrainTickScheduleResource>()
                 .is_some_and(|s| s.is_paused() && !s.performance_failed() && s.run_mode() == self.mode)
-            && world.get_resource::<Messages<ProductionCuratedFounderResetCommand>>().is_none_or(Messages::is_empty)
-            && world.get_resource::<ProductionCuratedFounderResetResultResource>().is_none_or(|reset| {
-                matches!(reset.outcome, crate::gpu_live_runtime::CuratedFounderResetDispatchResult::Idle)
-            })
             && runtime
                 .world()
                 .canonical_signature_digest()

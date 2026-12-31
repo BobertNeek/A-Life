@@ -677,7 +677,6 @@ pub struct Fvr03ProductionVoxelSceneResource {
     pub production_gpu_vfx_emitter_count: usize,
     pub production_vfx_budget_state: &'static str,
     pub production_visuals_display_only: bool,
-    pub production_vfx_uses_hanabi_gpu_particles: bool,
     pub mesh_stats: Fvr09TerrainMeshStats,
     visible_tiles: BTreeSet<VoxelTileCoord>,
     visible_chunks: BTreeSet<VoxelChunkCoord>,
@@ -1166,7 +1165,6 @@ impl Fvr07ProductionVfxKind {
             Self::WaterDecayAmbient => "water-decay-ambient",
         }
     }
-    #[cfg(not(feature = "vfx-hanabi"))]
     const fn pulse_speed(self) -> f32 {
         match self {
             Self::SporeDrift => 0.9,
@@ -1174,7 +1172,6 @@ impl Fvr07ProductionVfxKind {
             Self::WaterDecayAmbient => 0.8,
         }
     }
-    #[cfg(not(feature = "vfx-hanabi"))]
     const fn bob_height(self) -> f32 {
         if matches!(self, Self::DangerHazardParticles) {
             0.16
@@ -1200,14 +1197,6 @@ pub struct Fvr07ProductionGpuVfxMarker {
     pub base_translation: Vec3,
     pub base_scale: Vec3,
     pub phase: f32,
-}
-#[cfg(feature = "vfx-hanabi")]
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr07ProductionHanabiVfxEmitter {
-    pub kind: Fvr07ProductionVfxKind,
-    pub stable_id: Option<WorldEntityId>,
-    pub display_only: bool,
-    pub budget_state: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
@@ -1377,7 +1366,6 @@ struct Fvr07VfxSpawn {
     stable_id: Option<WorldEntityId>,
     translation: Vec3,
     scale: Vec3,
-    color: [f32; 4],
     phase: f32,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1387,7 +1375,6 @@ struct Fvr07ProductionPolishSummary {
     gpu_vfx_emitter_count: usize,
     vfx_budget_state: &'static str,
     display_only: bool,
-    uses_hanabi_gpu_particles: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
@@ -2280,7 +2267,6 @@ fn spawn_production_scene_from_save_inner(
         bevy::prelude::PostUpdate,
         status_hud::isolate_portrait.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
     );
-    #[cfg(not(feature = "vfx-hanabi"))]
     app.add_systems(Update, animate_fvr07_production_vfx.in_set(ProductionVoxelPresentationSet::ProceduralAnimation));
     #[cfg(feature = "gpu-runtime")]
     {
@@ -2839,13 +2825,9 @@ fn create_fvr04_runtime_scene_assets(
     let dressing_library = create_terrain_dressing_library(app);
     let (vfx_unit_mesh, selection_mesh) = {
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
-        (
-            (!cfg!(feature = "vfx-hanabi")).then(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0))),
-            meshes.add(Torus::new(0.66, 0.68)),
-        )
+        (Some(meshes.add(Cuboid::new(1.0, 1.0, 1.0))), meshes.add(Torus::new(0.66, 0.68)))
     };
-    let vfx_materials =
-        if cfg!(feature = "vfx-hanabi") { BTreeMap::new() } else { fvr07_vfx_materials(app.world_mut()) };
+    let vfx_materials = fvr07_vfx_materials(app.world_mut());
     let overlay_materials = Fvr05ProductionOverlayKind::all()
         .iter()
         .copied()
@@ -2989,7 +2971,6 @@ fn spawn_fvr04_runtime_scene_candidate(
         production_gpu_vfx_emitter_count: polish.gpu_vfx_emitter_count,
         production_vfx_budget_state: polish.vfx_budget_state,
         production_visuals_display_only: polish.display_only,
-        production_vfx_uses_hanabi_gpu_particles: polish.uses_hanabi_gpu_particles,
         mesh_stats: terrain_receipt.mesh_stats,
         visible_tiles,
         visible_chunks,
@@ -3340,10 +3321,9 @@ fn spawn_fvr07_production_visual_polish(
     Fvr07ProductionPolishSummary {
         dressing_count: dressing_spawns.len(),
         vfx_marker_count,
-        gpu_vfx_emitter_count: spawn_fvr07_hanabi_gpu_vfx_emitters(world, settings, &vfx_spawns),
+        gpu_vfx_emitter_count: 0,
         vfx_budget_state: settings.production_vfx_budget_state,
         display_only: true,
-        uses_hanabi_gpu_particles: cfg!(feature = "vfx-hanabi"),
     }
 }
 
@@ -3415,100 +3395,11 @@ fn fvr07_vfx_spawns(
                 stable_id: tile.stable_ref.stable_id,
                 translation: Vec3::new(tile.tile.x as f32 + 0.5, tile.height_units + y_off, tile.tile.z as f32 + 0.5),
                 scale: base_scale * ps,
-                color: fvr07_vfx_color(kind),
                 phase: (fvr07_tile_hash(tile.tile) % 10_000) as f32 / 10_000.0,
             });
         }
     }
     spawns
-}
-
-#[cfg(feature = "vfx-hanabi")]
-fn spawn_fvr07_hanabi_gpu_vfx_emitters(
-    world: &mut World,
-    settings: &Fvr03ProductionVoxelRendererSettings,
-    vfx_spawns: &[Fvr07VfxSpawn],
-) -> usize {
-    use bevy_hanabi::prelude::*;
-    use ProductionFrontendProfileId::*;
-    let (emitter_cap, capacity, rate, alpha_scale, particle_size) = match settings.profile_id {
-        MinimumSettings30x30 => (2, 64, 2.5, 0.42, 0.085),
-        MinSpecComfort1080p => (4, 128, 5.0, 0.45, 0.10),
-        Balanced1080p => (6, 192, 8.0, 0.48, 0.11),
-        HighSpecScaleUp => (8, 256, 12.0, 0.50, 0.12),
-        ResearchScale => (4, 128, 4.0, 0.44, 0.095),
-    };
-    let mut effects = BTreeMap::new();
-    let mut emitted = 0_usize;
-    for spawn in vfx_spawns.iter().take(emitter_cap) {
-        let effect = effects
-            .entry(spawn.kind)
-            .or_insert_with(|| {
-                let w = ExprWriter::new();
-                let mut grad = bevy_hanabi::Gradient::new();
-                grad.add_key(
-                    0.0,
-                    bevy::prelude::Vec4::new(
-                        spawn.color[0],
-                        spawn.color[1],
-                        spawn.color[2],
-                        spawn.color[3] * alpha_scale,
-                    ),
-                );
-                grad.add_key(
-                    0.72,
-                    bevy::prelude::Vec4::new(
-                        spawn.color[0],
-                        spawn.color[1],
-                        spawn.color[2],
-                        spawn.color[3] * alpha_scale * 0.62,
-                    ),
-                );
-                grad.add_key(1.0, bevy::prelude::Vec4::splat(0.0));
-                let center = w.lit(Vec3::ZERO).expr();
-                let radius = w.lit(0.32).expr();
-                let speed = w.lit(0.38).expr();
-                let age = w.lit(0.0).expr();
-                let lifetime = w.lit(1.85).expr();
-                world.resource_mut::<Assets<EffectAsset>>().add(
-                    EffectAsset::new(capacity, SpawnerSettings::rate(rate.into()), w.finish())
-                        .with_name(format!("fvr07-{}", spawn.kind.label()))
-                        .init(SetPositionSphereModifier { center, radius, dimension: ShapeDimension::Surface })
-                        .init(SetVelocitySphereModifier { center, speed })
-                        .init(SetAttributeModifier::new(Attribute::AGE, age))
-                        .init(SetAttributeModifier::new(Attribute::LIFETIME, lifetime))
-                        .render(ColorOverLifetimeModifier::new(grad))
-                        .render(SizeOverLifetimeModifier {
-                            gradient: bevy_hanabi::Gradient::constant(Vec3::splat(particle_size)),
-                            screen_space_size: false,
-                        }),
-                )
-            })
-            .clone();
-        world.spawn((
-            Name::new(format!("A-Life FVR07 Hanabi GPU VFX {}", spawn.kind.label())),
-            ParticleEffect::new(effect),
-            Transform::from_translation(spawn.translation),
-            Fvr07ProductionHanabiVfxEmitter {
-                kind: spawn.kind,
-                stable_id: spawn.stable_id,
-                display_only: true,
-                budget_state: settings.production_vfx_budget_state,
-            },
-            Fvr04ProductionRuntimeSceneRoot,
-        ));
-        emitted += 1;
-    }
-    emitted
-}
-
-#[cfg(not(feature = "vfx-hanabi"))]
-fn spawn_fvr07_hanabi_gpu_vfx_emitters(
-    _: &mut World,
-    _: &Fvr03ProductionVoxelRendererSettings,
-    _: &[Fvr07VfxSpawn],
-) -> usize {
-    0
 }
 
 fn fvr10_terrain_variation_bucket(
@@ -3807,7 +3698,6 @@ fn sync_fvr11_creature_contact_shadows(
     }
 }
 
-#[cfg(not(feature = "vfx-hanabi"))]
 fn animate_fvr07_production_vfx(
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
@@ -6222,7 +6112,7 @@ fn write_fvr03_performance_artifact(
         "creature_shared_mesh_handle_count": scene.creature_shared_mesh_handle_count,
         "production_dressing_count": scene.production_dressing_count, "production_vfx_marker_count": scene.production_vfx_marker_count,
         "production_gpu_vfx_emitter_count": scene.production_gpu_vfx_emitter_count, "production_vfx_budget_state": scene.production_vfx_budget_state,
-        "production_visuals_display_only": scene.production_visuals_display_only, "production_vfx_uses_hanabi_gpu_particles": scene.production_vfx_uses_hanabi_gpu_particles,
+        "production_visuals_display_only": scene.production_visuals_display_only,
         "estimated_resident_bytes": scene.estimated_resident_bytes, "measured_fps": measured_fps,
         "measured_frame_count": measured_frame_count, "measured_seconds": measured_seconds, "performance_claim_status": status
     });

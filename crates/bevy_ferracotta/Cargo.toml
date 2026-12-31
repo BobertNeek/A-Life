@@ -27,7 +27,7 @@ editor = [
     "window", "dep:tiny-skia", "dep:rfd", "dep:serde", "dep:serde_json",
     "bevy/bevy_post_process", "bevy/bevy_gizmos", "bevy/bevy_gizmos_render",
     "bevy/bevy_ui", "bevy/bevy_ui_render", "bevy/bevy_text",
-    "bevy/bevy_sprite", "bevy/bevy_sprite_render", "bevy/bevy_picking",
+    "bevy/bevy_picking",
     "bevy/ui_picking", "bevy/mesh_picking", "bevy/default_font",
 ]
 

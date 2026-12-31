@@ -8,11 +8,9 @@ use alife_core::{
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "local-llamacpp")]
-use crate::{
-    local_llamacpp::{validate_llamacpp_base, LlamaCppServerClient},
-    local_slm_prior::{
-        parse_llamacpp_chat_response, CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS, CA27_DEFAULT_LLAMA_CPP_SLM_PORT,
-    },
+use crate::local_llamacpp::{
+    parse_llamacpp_chat_response, validate_llamacpp_base, LlamaCppServerClient, CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS,
+    CA27_DEFAULT_LLAMA_CPP_SLM_PORT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

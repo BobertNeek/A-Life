@@ -36,7 +36,6 @@ alife_world = { path = "../alife_world" }
 blake3.workspace = true
 bevy = { workspace = true, optional = true }
 bevy_ferracotta = { workspace = true, optional = true }
-bevy_hanabi = { version = "=0.20.0", default-features = false, optional = true }
 image = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -104,8 +103,6 @@ bevy-app = [
     "bevy/morph_animation",
     "bevy/bevy_mikktspace",
     "bevy/bevy_picking",
-    "bevy/bevy_sprite",
-    "bevy/bevy_sprite_render",
     "bevy/bevy_text",
     "bevy/bevy_ui",
     "bevy/bevy_input_focus",
@@ -124,13 +121,11 @@ gpu-tests = [
     "alife_gpu_backend/gpu-tests",
     "alife_runtime/gpu-tests",
 ]
-vfx-hanabi = ["bevy-app", "dep:bevy_hanabi", "bevy_hanabi/3d"]
 production-voxel-frontend = [
     "bevy_ferracotta/editor",
     "bevy-app",
     "bevy/jpeg",
     "gpu-runtime",
-    "vfx-hanabi",
 ]
 hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
 # Keep existing development commands working. Bevy's combined DLL exceeds

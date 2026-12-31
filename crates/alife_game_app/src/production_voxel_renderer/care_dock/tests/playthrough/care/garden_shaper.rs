@@ -2280,7 +2280,6 @@ fn pickup_aim_cancels_active_hand_focus_framing_and_keeps_fruit_stable() {
             production_gpu_vfx_emitter_count: 0,
             production_vfx_budget_state: "CPU fixture",
             production_visuals_display_only: true,
-            production_vfx_uses_hanabi_gpu_particles: false,
             mesh_stats: Fvr09TerrainMeshStats {
                 mode: Fvr09MesherMode::LayeredGridQuads,
                 visible_voxels: 0,

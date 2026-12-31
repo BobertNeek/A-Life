@@ -31,7 +31,7 @@ use bevy::{
     prelude::{
         default, App, BackgroundColor, ButtonInput, ChildOf, Color, Component, DetectChanges, DetectChangesMut, Entity,
         FlexDirection, FlexWrap, GlobalZIndex, KeyCode, MessageReader, Name, Node, NonSend, NonSendMut, ParamSet,
-        PositionType, Query, Res, ResMut, Resource, Text, Text2d, TextColor, TextFont, Transform, UiRect, Update, Val,
+        PositionType, Query, Res, ResMut, Resource, Text, TextColor, TextFont, Transform, UiRect, Update, Val,
         Vec2, Vec3, Visibility, With, Without, World,
     },
 };
@@ -836,8 +836,6 @@ struct ProductionSpeechControlsPanel;
 #[derive(Component)]
 struct ProductionSpeechDeveloperPanel;
 #[derive(Component)]
-struct ProductionCreatureSpeechBubble;
-#[derive(Component)]
 struct ProductionLineageLibraryPanel;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum LineageLabTextRole {
@@ -949,15 +947,6 @@ fn spawn_ui(world: &mut World, layout: LineageLabLayout) {
         GlobalZIndex(90),
         Visibility::Hidden,
         ProductionSpeechDeveloperPanel,
-    ));
-    world.spawn((
-        Name::new("A-Life literal creature speech bubble"),
-        Text2d::new(""),
-        TextFont::from_font_size(18.0),
-        TextColor(Color::srgb(0.18, 0.15, 0.09)),
-        Transform::from_xyz(0.0, 3.0, 0.0),
-        Visibility::Hidden,
-        ProductionCreatureSpeechBubble,
     ));
     let root = world
         .spawn((
@@ -1998,88 +1987,43 @@ pub(crate) fn adapt_speech_composer(world: &mut World) {
 #[allow(clippy::type_complexity)]
 fn sync_production_conversation_lineage_ui(
     state: Res<ProductionConversationLineageUiState>,
-    map: Option<Res<BevyEntityMap>>,
-    roots: Query<(&ProductionCreatureAssemblyRoot, &Transform), Without<ProductionCreatureSpeechBubble>>,
-    creatures: Res<Fvr04ProductionCreatureSceneResource>,
     mut panels: ParamSet<(
         Query<(&mut Text, &mut Visibility), With<ProductionSpeechControlsPanel>>,
         Query<(&mut Text, &mut Visibility), With<ProductionSpeechDeveloperPanel>>,
-        Query<(&mut Text2d, &mut Transform, &mut Visibility), With<ProductionCreatureSpeechBubble>>,
     )>,
 ) {
-    let changed = state.is_changed();
-    if !changed && !state.creature_utterance_active {
+    if !state.is_changed() {
         return;
     }
-    if changed {
-        for (mut text, mut vis) in &mut panels.p0() {
-            if !state.developer_overlay {
-                vis.set_if_neq(Visibility::Hidden);
-                continue;
-            }
-            vis.set_if_neq(Visibility::Visible);
-            let next = format!(
-                "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
-                on_off(!state.muted), state.narration.label(), on_off(state.rendered_translation_visible),
-                on_off(state.raw_tokens_visible), if state.slm_off { "off" } else { "assisted" }, state.status,
-            );
-            set_text_if_changed(&mut text, &next);
-        }
-        for (mut text, mut vis) in &mut panels.p1() {
-            if !state.developer_overlay {
-                vis.set_if_neq(Visibility::Hidden);
-                continue;
-            }
-            let receipt = state.last_creature_receipt.as_ref().or(state.last_player_receipt.as_ref());
-            let next = receipt.map_or_else(|| "Speech Inspector [DEV ONLY]\nNo utterance receipt".into(), |r| {
-                let raw = if state.raw_tokens_visible { r.literal_tokens.iter().map(|t| t.raw().to_string()).collect::<Vec<_>>().join(" ") } else { "hidden".into() };
-                format!(
-                    "Speech Inspector [DEV ONLY]\nutterance {} | addressee {}\nraw tokens: {}\nliteral: {}\nrendered: {}\nconfidence {:.2} | SLM-assisted {} | uncertain {}",
-                    r.utterance_id.raw(), r.addressee.map_or_else(|| "broadcast".into(), |id| id.raw().to_string()),
-                    raw, r.literal_text, r.rendered_text, r.confidence.raw(), r.assisted, r.uncertain,
-                )
-            });
-            set_text_if_changed(&mut text, &next);
-            vis.set_if_neq(if receipt.is_some() { Visibility::Visible } else { Visibility::Hidden });
-        }
-    }
-    for (mut text, mut xf, mut vis) in &mut panels.p2() {
-        let Some((speaker, r)) = state.active_subtitle_receipt() else {
+    for (mut text, mut vis) in &mut panels.p0() {
+        if !state.developer_overlay {
             vis.set_if_neq(Visibility::Hidden);
             continue;
-        };
-        let pos = speaker
-            .and_then(|sp| creatures.expression_buffer.iter().find(|s| s.organism_id == sp).map(|s| s.stable_id))
-            .and_then(|id| {
-                let (r, p) = roots.get(map.as_ref()?.bevy_entity(id)?).ok()?;
-                (r.stable_id == id).then_some(p.translation)
-            });
-        let Some(pos) = pos else {
-            vis.set_if_neq(Visibility::Hidden);
-            continue;
-        };
-        if changed || text.0.is_empty() || *vis == Visibility::Hidden {
-            let mut next = if state.rendered_translation_visible {
-                format!("{}\n{}", r.literal_text, r.rendered_text)
-            } else {
-                r.literal_text.clone()
-            };
-            if state.developer_overlay && state.raw_tokens_visible {
-                let cb = LanguageCodebookV1::canonical();
-                next.push_str(&format!(
-                    "\n[{}]",
-                    r.literal_tokens.iter().map(|t| cb.pronounceable_symbol(*t)).collect::<Vec<_>>().join(" ")
-                ));
-            }
-            if text.0 != next {
-                text.0 = next;
-            }
-        }
-        let next_pos = pos + Vec3::Y * 1.95;
-        if xf.translation != next_pos {
-            xf.translation = next_pos;
         }
         vis.set_if_neq(Visibility::Visible);
+        let next = format!(
+            "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
+            on_off(!state.muted), state.narration.label(), on_off(state.rendered_translation_visible),
+            on_off(state.raw_tokens_visible), if state.slm_off { "off" } else { "assisted" }, state.status,
+        );
+        set_text_if_changed(&mut text, &next);
+    }
+    for (mut text, mut vis) in &mut panels.p1() {
+        if !state.developer_overlay {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        let receipt = state.last_creature_receipt.as_ref().or(state.last_player_receipt.as_ref());
+        let next = receipt.map_or_else(|| "Speech Inspector [DEV ONLY]\nNo utterance receipt".into(), |r| {
+            let raw = if state.raw_tokens_visible { r.literal_tokens.iter().map(|t| t.raw().to_string()).collect::<Vec<_>>().join(" ") } else { "hidden".into() };
+            format!(
+                "Speech Inspector [DEV ONLY]\nutterance {} | addressee {}\nraw tokens: {}\nliteral: {}\nrendered: {}\nconfidence {:.2} | SLM-assisted {} | uncertain {}",
+                r.utterance_id.raw(), r.addressee.map_or_else(|| "broadcast".into(), |id| id.raw().to_string()),
+                raw, r.literal_text, r.rendered_text, r.confidence.raw(), r.assisted, r.uncertain,
+            )
+        });
+        set_text_if_changed(&mut text, &next);
+        vis.set_if_neq(if receipt.is_some() { Visibility::Visible } else { Visibility::Hidden });
     }
 }
 

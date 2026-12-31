@@ -241,7 +241,6 @@ fn care_receipt_validation_display_expiry_and_replacement_work() {
         for entity in [child, rim] {
             assert!(app.world().get::<bevy::light::NotShadowCaster>(entity).is_some());
         }
-        assert!(app.world().get::<bevy::prelude::Text2d>(child).is_none());
         app.world().get::<CareGlyph>(child).unwrap().icon()
     };
 

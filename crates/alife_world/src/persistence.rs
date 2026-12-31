@@ -1449,9 +1449,9 @@ impl PortableSaveFile {
                 voxel_backend.validate().map_err(PersistenceError::Contract)?;
                 Ok(voxel_backend)
             }
-            None => Err(PersistenceError::MigrationUnsupported {
-                from_schema_version: self.schema_version,
-                to_schema_version: self.schema_version,
+            None => Err(PersistenceError::InvalidConfig {
+                field: "world.voxel_backend",
+                message: "save is missing required voxel_backend",
             }),
         }
     }

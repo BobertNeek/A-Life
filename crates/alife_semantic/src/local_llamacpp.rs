@@ -11,6 +11,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const CA26_DEFAULT_LLAMA_CPP_HOST: &str = "127.0.0.1";
+pub const CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS: &str = "alife-qwen3-4b-prior";
+pub const CA27_DEFAULT_LLAMA_CPP_SLM_PORT: u16 = 18_081;
 const MAX_LLAMA_CPP_HTTP_RESPONSE_BYTES: u64 = 1_048_576;
 
 pub fn validate_local_llamacpp_host(host: &str) -> Result<(), ScaffoldContractError> {
@@ -124,6 +126,47 @@ pub(crate) fn llamacpp_response_body(
         return Err(format!("{request_error_prefix}: {msg}"));
     }
     Ok(body)
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppChatResponse {
+    choices: Vec<LlamaCppChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppChatChoice {
+    message: LlamaCppChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppChatMessage {
+    content: String,
+}
+
+pub(crate) fn parse_llamacpp_chat_response(response: &str) -> Result<String, String> {
+    let body = llamacpp_response_body(
+        response,
+        "local llama.cpp generation response missing HTTP body",
+        "USER_ACTION_REQUIRED: local llama.cpp request failed",
+    )?;
+    let resp: LlamaCppChatResponse = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let content = resp
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content)
+        .ok_or_else(|| "local llama.cpp returned no chat choices".to_string())?;
+    let trimmed = content.trim();
+    let start = trimmed.find('{').ok_or_else(|| "local llama.cpp output did not contain a JSON object".to_string())?;
+    let end = trimmed.rfind('}').ok_or_else(|| "local llama.cpp output JSON object was incomplete".to_string())?;
+    if end < start {
+        return Err("local llama.cpp output JSON bounds are invalid".to_string());
+    }
+    let json_text = &trimmed[start..=end];
+    if json_text.trim().is_empty() {
+        return Err("local llama.cpp returned empty output".to_string());
+    }
+    Ok(json_text.to_string())
 }
 
 pub(crate) fn decode_chunked_http_body(body: &str) -> Result<String, String> {

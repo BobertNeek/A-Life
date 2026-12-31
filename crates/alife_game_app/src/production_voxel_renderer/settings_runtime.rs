@@ -38,8 +38,6 @@ use bevy::{
 
 #[cfg(feature = "gpu-runtime")]
 use crate::production_conversation_lineage_ui::ProductionConversationLineageUiState;
-#[cfg(feature = "vfx-hanabi")]
-use crate::production_voxel_renderer::Fvr07ProductionHanabiVfxEmitter;
 use crate::{
     player_settings::{
         auto_detect_graphics_preset, transform_color_rgb, AnisotropicLevel, AntiAliasingMode, AspectRatioMode,
@@ -967,10 +965,6 @@ fn apply_graphics_settings(
         With<Fvr03ProductionVoxelCamera>,
     >,
     mut gpu_vfx: Query<&mut Visibility, With<Fvr07ProductionGpuVfxMarker>>,
-    #[cfg(feature = "vfx-hanabi")] mut hanabi_vfx: Query<
-        &mut Visibility,
-        (With<Fvr07ProductionHanabiVfxEmitter>, Without<Fvr07ProductionGpuVfxMarker>),
-    >,
 ) {
     let dirty = std::mem::take(&mut settings.dirty_graphics_apply);
     let applied_gfx = &settings.applied.graphics;
@@ -1113,13 +1107,6 @@ fn apply_graphics_settings(
             QualityLevelWithOff::Medium | QualityLevelWithOff::High => true,
         };
         set_vis_if_changed(&mut vis, show);
-    }
-    #[cfg(feature = "vfx-hanabi")]
-    {
-        let show = matches!(applied_gfx.effects_quality, QualityLevelWithOff::Medium | QualityLevelWithOff::High);
-        for mut vis in &mut hanabi_vfx {
-            set_vis_if_changed(&mut vis, show);
-        }
     }
 }
 
