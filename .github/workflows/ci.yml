@@ -157,8 +157,6 @@ jobs:
             'crates/alife_game_app/assets/landscape/island-v2/first-light.png',
             'crates/alife_game_app/assets/landscape/island-v2/props/studio.glb',
             'crates/alife_game_app/assets/landscape/island-v2/props/egg_incubator_cradle.glb',
-            'crates/alife_game_app/assets/creatures/hearthling/hearthling.glb',
-            'crates/alife_game_app/assets/shaders/hearthling_fur.wesl',
             'crates/alife_game_app/assets/shaders/living_clay.wesl',
             'crates/bevy_ferracotta/src/editor/fonts/FiraSans-License.txt',
             'crates/ferracotta/assets/creatures/Nova.png',

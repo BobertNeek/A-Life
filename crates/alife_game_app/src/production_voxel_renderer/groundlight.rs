@@ -19,7 +19,6 @@ impl ContactArea {
 
 #[derive(Component)]
 struct Pool {
-    model: Option<Entity>,
     posts: Option<(Entity, f32)>,
     last: Option<(Transform, f32)>,
 }
@@ -36,16 +35,11 @@ fn attach(
     mut commands: Commands,
     areas: Query<(Entity, Option<&Children>), Added<ContactArea>>,
     art: Query<&WorldAssetRoot, With<live_food_projection::CareArt>>,
-    models: Query<(Entity, &ChildOf), Added<hearthling::HearthlingModel>>,
-    island: Option<Res<island::IslandActive>>,
-    fallback: Query<(), With<crate::Fvr11ProductionContactShadow>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut print: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
 ) {
-    // The low shadow profile already supplies its own creature discs.
-    let paws = island.is_some() && !models.is_empty() && fallback.is_empty();
-    if areas.is_empty() && !paws {
+    if areas.is_empty() {
         return;
     }
     let (Some(mut meshes), Some(mut materials)) = (meshes, materials) else {
@@ -57,20 +51,6 @@ fn attach(
             materials.add(StandardMaterial { alpha_mode: AlphaMode::Blend, depth_bias: 2.0, unlit: true, ..default() }),
         )
     });
-    let mut spawn = |source, model, posts: Option<(Entity, f32)>| {
-        let shape = posts.map_or_else(|| mesh.clone(), |(_, span)| meshes.add(penumbra(Some(span))));
-        commands.spawn((
-            Name::new("Ground contact"),
-            Pool { model, posts, last: None },
-            ChildOf(source),
-            Mesh3d(shape),
-            MeshMaterial3d(material.clone()),
-            Visibility::Hidden,
-            NotShadowCaster,
-            NotShadowReceiver,
-            bevy::picking::Pickable::IGNORE,
-        ));
-    };
     for (source, children) in &areas {
         let posts = children.into_iter().flatten().find_map(|&id| {
             let path = art.get(id).ok()?.0.path()?;
@@ -81,12 +61,18 @@ fn attach(
                 _ => None,
             }
         });
-        spawn(source, None, posts);
-    }
-    if paws {
-        for (model, root) in &models {
-            spawn(root.parent(), Some(model), None);
-        }
+        let shape = posts.map_or_else(|| mesh.clone(), |(_, span)| meshes.add(penumbra(Some(span))));
+        commands.spawn((
+            Name::new("Ground contact"),
+            Pool { posts, last: None },
+            ChildOf(source),
+            Mesh3d(shape),
+            MeshMaterial3d(material.clone()),
+            Visibility::Hidden,
+            NotShadowCaster,
+            NotShadowReceiver,
+            bevy::picking::Pickable::IGNORE,
+        ));
     }
 }
 
@@ -179,17 +165,8 @@ fn seat(
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     art: Query<Ref<Transform>, (With<live_food_projection::CareArt>, Without<Pool>)>,
-    models: Query<
-        &Transform,
-        (With<hearthling::HearthlingModel>, With<bevy::world_serialization::WorldInstance>, Without<Pool>),
-    >,
     sources: Query<
-        (
-            Option<&ContactArea>,
-            &Transform,
-            Option<&live_food_projection::LiveCareObject>,
-            Option<&ProductionCreatureAssemblyRoot>,
-        ),
+        (Option<&ContactArea>, &Transform, Option<&live_food_projection::LiveCareObject>),
         Without<Pool>,
     >,
     mut pools: Query<(&ChildOf, &mut Pool, &mut Transform, &mut Visibility)>,
@@ -206,17 +183,10 @@ fn seat(
     };
     let held = hand.as_ref().and_then(|h| h.held);
     for (child, mut pool, mut local, mut visible) in &mut pools {
-        let Ok((area, source, care, actor)) = sources.get(child.parent()) else {
+        let Ok((area, source, care)) = sources.get(child.parent()) else {
             continue;
         };
-        let radius = if let Some(model) = pool.model {
-            // Follow the actual stage/LOD scene, including while it streams.
-            if actor.is_some_and(|a| Some(a.stable_id) == held) {
-                0.0
-            } else {
-                models.get(model).map_or(0.0, |pose| 0.34 * source.scale.x * pose.scale.x)
-            }
-        } else if care.is_some_and(|id| {
+        let radius = if care.is_some_and(|id| {
             Some(id.0) == held
                 || frame.as_ref().and_then(|f| f.current.object(id.0)).is_some_and(|body| !can_cast(body))
         }) {
@@ -246,7 +216,7 @@ fn seat(
         let pose = match posts {
             Some((pose, span)) if radius > 0. => post_pose(source, &pose, span, &surface),
             Some(_) => None,
-            None => foot_pose(*source, radius, &surface, pool.model.is_some()),
+            None => foot_pose(*source, radius, &surface, false),
         };
         if let Some(pose) = pose {
             local.set_if_neq(pose);

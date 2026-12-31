@@ -212,7 +212,6 @@ pub(super) struct CaptureView<'w, 's> {
     selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
     #[cfg(feature = "gpu-runtime")]
     view_climate: Option<Res<'w, crate::bevy_shell::LastCommittedIslandClimate>>,
-    models: Query<'w, 's, (&'static ChildOf, &'static hearthling::HearthlingModel)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -222,12 +221,10 @@ pub(super) fn capture_player_view(
     mut session: Local<CaptureSession>,
     ux: Res<Fvr05ProductionUxStateResource>,
     roots: bevy::prelude::Query<(
-        Entity,
         &Fvr04ProductionCreatureVisualMarker,
         &Transform,
         Option<&hearthling::HearthlingVisual>,
     )>,
-    bones: Query<(&hearthling::HearthlingPoseBone, &Name, &Transform, &GlobalTransform)>,
     players: bevy::prelude::Query<&bevy::prelude::AnimationPlayer>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
@@ -247,7 +244,6 @@ pub(super) fn capture_player_view(
         hand_pose,
         hand_player,
         selection,
-        models,
         #[cfg(feature = "gpu-runtime")]
         view_climate,
     } = view;
@@ -420,7 +416,7 @@ pub(super) fn capture_player_view(
             "follow_focus": island.as_deref().and_then(|a| a.follow_focus).map(|v| v.to_array()),
         })),
         "selected_object": selection.selected.and_then(|s| s.stable_id).map(WorldEntityId::raw),
-        "hearthling_lod_counts": models.iter().fold([0_u32; 3], |mut c, (_, m)| { c[m.lod()] += 1; c }),
+        "hearthling_lod_counts": [0_u32; 3],
         "hand": hand.as_ref().map(|h| serde_json::json!({
             "review_pointer": review_pointer.as_ref().map(|p| p.0.to_array()),
             "ground": h.ground.map(|p| p.to_array()),
@@ -438,7 +434,7 @@ pub(super) fn capture_player_view(
         "hand_rigs": hand_player.iter().count(),
         "animation_players": players.iter().count(),
         "clip_times": players.iter().map(|p| p.playing_animations().map(|(_, a)| a.seek_time()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        "creatures": roots.iter().map(|(root, v, t, visual)| serde_json::json!({
+        "creatures": roots.iter().map(|(v, t, visual)| serde_json::json!({
             "stable_id": v.stable_id.raw(), "organism_id": v.organism_id.raw(),
             "state": format!("{:?}", v.animation), "expression": v.expression.label(),
             "physiology": frame.as_ref().and_then(|f| f.current.organism(v.stable_id)).filter(|o| o.organism_id == v.organism_id).map(|o| {
@@ -454,11 +450,6 @@ pub(super) fn capture_player_view(
             }),
             "outcome_feedback": visual.map(hearthling::HearthlingVisual::capture_feedback),
             "body_yaw": v.body_yaw, "head_yaw": v.head_yaw,
-            "articulated_pose": bones.iter().filter(|(b, _, _, _)| b.capture_root() == root).map(|(b, n, l, g)| serde_json::json!({
-                "name": n.as_str(), "bind_rotation": b.capture_bind_rotation(),
-                "local_translation": l.translation.to_array(), "local_rotation": l.rotation.to_array(),
-                "local_scale": l.scale.to_array(), "world_matrix": g.to_matrix().to_cols_array_2d(),
-            })).collect::<Vec<_>>(),
             "position": t.translation.to_array(), "rotation": t.rotation.to_array(),
             "authoritative_position": frame.as_ref().and_then(|f| f.current.object(v.stable_id)).map(|o| [o.position.x, o.position.y, o.position.z]),
             "ground_height": surface.height(t.translation),

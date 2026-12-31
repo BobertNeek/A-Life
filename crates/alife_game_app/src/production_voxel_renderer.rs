@@ -2128,7 +2128,6 @@ fn spawn_production_scene_from_save_inner(
         (
             animate_fvr04_creatures,
             hearthling::animate,
-            hearthling::update_models.after(hearthling::animate),
             creature_grounding::ground_creatures.after(hearthling::animate).after(animate_fvr04_creatures),
             sync_fvr11_creature_contact_shadows.after(creature_grounding::ground_creatures),
             sync_fvr04_creature_label.after(creature_grounding::ground_creatures),
@@ -2139,12 +2138,6 @@ fn spawn_production_scene_from_save_inner(
     );
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(bevy::prelude::PostUpdate, wildlife::present.before(bevy::transform::TransformSystems::Propagate));
-    app.add_systems(
-        bevy::prelude::PostUpdate,
-        (hearthling::apply_inherited_proportions, hearthling::apply_head_direction)
-            .after(bevy::app::AnimationSystems)
-            .before(bevy::transform::TransformSystems::Propagate),
-    );
     graphics_capture::install(app);
     renderer_benchmark::install(app);
     #[cfg(feature = "gpu-runtime")]

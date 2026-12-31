@@ -81,21 +81,6 @@
       "required": true
     },
     {
-      "id": "hearthling-fur",
-      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_fur.wesl",
-      "required": true
-    },
-    {
-      "id": "hearthling-shell",
-      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_shell.wesl",
-      "required": true
-    },
-    {
-      "id": "hearthling-whisker",
-      "relative_path": "crates/alife_game_app/assets/shaders/hearthling_whisker.wesl",
-      "required": true
-    },
-    {
       "id": "island-falls",
       "relative_path": "crates/alife_game_app/assets/shaders/island_falls.wesl",
       "required": true

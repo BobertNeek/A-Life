@@ -100,7 +100,6 @@ bevy-app = [
     "bevy/bevy_post_process",
     "bevy/bevy_gltf",
     "bevy/gltf_animation",
-    "bevy/morph_animation",
     "bevy/bevy_mikktspace",
     "bevy/bevy_picking",
     "bevy/bevy_text",

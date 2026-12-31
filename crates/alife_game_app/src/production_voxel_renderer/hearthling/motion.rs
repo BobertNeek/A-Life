@@ -5,11 +5,9 @@ use crate::production_voxel_renderer::motion_clock::MotionStep;
 const WALK: usize = 1;
 const RUN: usize = 15;
 const CARRY_WALK: usize = 16;
-pub(super) const HOLD: usize = 17;
 const WALK_STRIDE: f32 = 0.36;
 const RUN_STRIDE: f32 = 0.704;
 const PIVOT_RADIUS: f32 = 0.136;
-const FADE_SECONDS: f32 = 0.12;
 const TURN_RATE: f32 = 2.7;
 const GAZE_RATE: f32 = 4.5;
 
@@ -186,52 +184,6 @@ impl Locomotion {
             self.stop();
         }
     }
-
-    fn sample(&self, clip: usize) -> Option<f32> {
-        let frames = match clip {
-            WALK => 28.,
-            RUN => 18.,
-            CARRY_WALK => 34.,
-            HOLD => return Some(66. / 24.),
-            _ => return None,
-        };
-        Some(self.phase * frames / 24.)
-    }
-
-    pub(super) fn play(
-        &self,
-        player: &mut AnimationPlayer,
-        model: &mut HearthlingPlayer,
-        next: usize,
-        dt: f32,
-        idle_phase: f32,
-    ) -> f32 {
-        let desired = model.clips[next];
-        if !player.is_playing_animation(desired) {
-            player.play(desired).repeat().set_weight(0.).set_seek_time(if next == 0 { idle_phase % 3.0 } else { 0.0 });
-        }
-        model.state = next;
-        let mut remaining = 0.;
-        for (&node, active) in player.playing_animations_mut() {
-            let clip = model.clips.iter().position(|&id| id == node).unwrap();
-            if let Some(t) = self.sample(clip) {
-                active.set_speed(0.).set_seek_time(t);
-            } else {
-                active.set_speed(if dt > 0. { 1. } else { 0. });
-            }
-            if node != desired {
-                let w = (active.weight() - dt / FADE_SECONDS).max(0.);
-                active.set_weight(w);
-                remaining += w;
-            }
-        }
-        for &node in &model.clips {
-            if node != desired && player.animation(node).is_some_and(|a| a.weight() == 0.) {
-                player.stop(node);
-            }
-        }
-        player.play(desired).set_weight((1.0 - remaining).max(0.)).seek_time()
-    }
 }
 
 #[cfg(test)]
@@ -275,7 +227,7 @@ fn locomotion_gait_pivots_backing_turns_and_fade_lock_work() {
         }
         assert!(r.translation.x > 0.5 && v.motion.running);
     }
-    for stage in stage_art().stages.keys() {
+    for stage in ["Baby", "Child", "Adolescent", "Adult", "Elder"] {
         for fps in [30, 60, 120] {
             let (mut v, mut m, mut r, mut c, dt) = (
                 HearthlingVisual::new(default()),
@@ -284,7 +236,7 @@ fn locomotion_gait_pivots_backing_turns_and_fade_lock_work() {
                 motion_clock::MotionClock::default(),
                 1. / fps as f32,
             );
-            v.stage = stage.as_str();
+            v.stage = stage;
             let scale = v.stage_scale();
             assert!((v.contact_radius(&r) - 0.25 * scale).abs() < 1e-6);
             v.present(&m, &mut r, c.advance(1, dt, false), dt, false);
@@ -352,27 +304,4 @@ fn locomotion_gait_pivots_backing_turns_and_fade_lock_work() {
     m.body_yaw += 0.4;
     v.present(&m, &mut r, c.advance(8, dt, false), dt, false);
     assert!(v.motion.phase == ph && v.motion.gait.is_none());
-
-    let (_, clips) = AnimationGraph::from_clips(CLIP_NAMES.map(|_| Handle::default()));
-    let (mut model, mut player, motion) = (
-        HearthlingPlayer { root: Entity::PLACEHOLDER, clips, state: WALK },
-        AnimationPlayer::default(),
-        Locomotion { phase: 0.25, ..default() },
-    );
-    player.play(model.clips[WALK]).repeat();
-    for (next, dt, w) in [(RUN, 0.06, 0.5), (RUN, 0., 0.5), (WALK, 0.03, 0.75)] {
-        motion.play(&mut player, &mut model, next, dt, 0.);
-        for (clip, f) in [(WALK, 28.), (RUN, 18.)] {
-            let a = player.animation(model.clips[clip]).unwrap();
-            assert!(
-                a.speed() == 0.
-                    && (a.seek_time() - 0.25 * f / 24.).abs() < 1e-6
-                    && (a.weight() - if clip == next { w } else { 1. - w }).abs() < 1e-6
-            );
-        }
-    }
-    motion.play(&mut player, &mut model, HOLD, FADE_SECONDS, 0.);
-    assert!(
-        player.playing_animations().count() == 1 && player.animation(model.clips[HOLD]).unwrap().seek_time() == 2.75
-    );
 }
