@@ -111,9 +111,6 @@ pub use terrain_materials::Fvr11ProductionTerrainMaterialContract;
 mod terrain_water;
 
 #[cfg(feature = "bevy-app")]
-mod terrain_dressing;
-
-#[cfg(feature = "bevy-app")]
 mod terrain_lighting;
 #[cfg(feature = "bevy-app")]
 pub use terrain_lighting::{Fvr11ProductionContactShadow, Fvr11ProductionTerrainLightingMarker};

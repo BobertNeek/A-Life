@@ -58,7 +58,7 @@ fn synthetic_context(
             authority: crate::gpu_live_runtime::LiveRuntimeSaveAuthorityView {
                 save_id: save_id.into(),
                 deterministic_seed: 20_261_013,
-                sensor_profile: SensorProfile::PrivilegedAffordanceV1,
+                sensor_profile: alife_core::SensorProfile::PrivilegedAffordanceV1,
                 organism_ids: vec![OrganismId(1), OrganismId(2), OrganismId(3)],
             },
             started_at_tick: Tick::new(0),

@@ -154,11 +154,6 @@ fn camera_scene(profile_id: ProductionFrontendProfileId) -> Fvr03ProductionVoxel
         material_counts: BTreeMap::new(),
         average_resource_bias: 0.,
         average_hazard_pressure: 0.,
-        production_dressing_count: 0,
-        production_vfx_marker_count: 0,
-        production_gpu_vfx_emitter_count: 0,
-        production_vfx_budget_state: "CPU fixture",
-        production_visuals_display_only: true,
         mesh_stats: Fvr09TerrainMeshStats {
             mode: Fvr09MesherMode::LayeredGridQuads,
             visible_voxels: 0,

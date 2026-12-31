@@ -96,51 +96,6 @@ pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(Quantit
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-pub(super) fn debug_care_line(care: &PresentationEvidence<PlayerCareReceipt>) -> String {
-    match care {
-        PresentationEvidence::Unknown => "care: unknown (no receipt recorded)".into(),
-        PresentationEvidence::Observed { value, .. } => {
-            let label = value
-                .kinds
-                .iter()
-                .map(|k| match k {
-                    PlayerCareKind::Pet => "Petted",
-                    PlayerCareKind::Praise => "Praised",
-                    PlayerCareKind::Scold => "Scolded",
-                    PlayerCareKind::Slap => "Slapped",
-                })
-                .collect::<Vec<_>>()
-                .join(" and ");
-            let mut ch = Vec::new();
-            if value.kinds.contains(PlayerCareKind::Praise) {
-                ch.push(format!("praise {:.2} to {:.2}", value.praise_signal_before, value.praise_signal_after));
-            }
-            if value.kinds.contains(PlayerCareKind::Pet) {
-                ch.push(format!("loneliness {:.2} to {:.2}", value.loneliness_before, value.loneliness_after));
-            }
-            let applied = format!("{label}, applied at tick {}", value.applied_tick.raw());
-            if ch.is_empty() {
-                applied
-            } else {
-                format!("{applied}, whole-tick snapshots: {}", ch.join(", "))
-            }
-        }
-    }
-}
-
-pub(super) fn debug_familiarity_line(f: &PresentationEvidence<PlayerFamiliarity>) -> String {
-    match f {
-        PresentationEvidence::Unknown => "familiarity: unknown (no interaction history)".into(),
-        PresentationEvidence::Observed { value, .. } => format!(
-            "familiarity: {} ({:.2}, {} interactions, last at tick {})",
-            value.band().label(),
-            value.value,
-            value.interactions,
-            value.last_interaction_tick.raw()
-        ),
-    }
-}
-
 pub(super) fn valid_row(stable_id: WorldEntityId, organism_id: OrganismId, row: &WorldOrganismPresentationRow) -> bool {
     stable_id.is_valid()
         && organism_id.is_valid()

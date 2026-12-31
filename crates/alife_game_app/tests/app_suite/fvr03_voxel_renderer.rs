@@ -4,12 +4,10 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use alife_core::{OrganismId, Tick, Vec3f, WorldEntityId};
 use alife_game_app::bevy_shell::{LiveBrainPresentationFrame, LiveBrainPresentationFrameResource};
-use alife_game_app::Fvr07ProductionVfxKind;
 use alife_game_app::{
     run_production_voxel_frontend_dry_run, Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelMaterialKind,
     Fvr03ProductionVoxelSceneResource, Fvr03ProductionVoxelSelectionResource, Fvr03ProductionVoxelTerrainBatch,
     Fvr04ProductionCreatureFollowResource, Fvr04ProductionCreatureVisualMarker, Fvr05ProductionUxStateResource,
-    Fvr07ProductionDressingKind, Fvr07ProductionGpuVfxMarker, Fvr07ProductionVisualDressing,
     Fvr11ProductionTerrainMaterialContract, ProductionCreatureAssemblyRoot, ProductionFrontendProfileId,
     ProductionVoxelLaunchConfig, FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
 };
@@ -143,13 +141,6 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
     assert!(scene.tile_mesh_count >= scene.resident_chunk_count);
     assert!(scene.selection_ref_count >= summary.save_metadata.creature_count);
     assert!(scene.estimated_resident_bytes > 0);
-    assert_eq!(scene.production_vfx_budget_state, "conservative");
-    assert!(scene.production_visuals_display_only);
-    assert!(scene.production_dressing_count >= 8);
-    assert!(scene.production_dressing_count <= 64);
-    assert!(scene.production_vfx_marker_count > 0);
-    assert!(scene.production_vfx_marker_count <= 32);
-    assert_eq!(scene.production_gpu_vfx_emitter_count, 0);
 
     for required in [
         Fvr03ProductionVoxelMaterialKind::SafeGrass,
@@ -159,37 +150,6 @@ fn fvr03_voxel_app_spawns_real_persistent_chunks_by_default() {
         Fvr03ProductionVoxelMaterialKind::Decay,
     ] {
         assert!(scene.material_counts.contains_key(&required), "missing material {required:?}");
-    }
-
-    let mut dressing_query = app.world_mut().query::<&Fvr07ProductionVisualDressing>();
-    let dressing = dressing_query.iter(app.world()).copied().collect::<Vec<_>>();
-    assert_eq!(dressing.len(), scene.production_dressing_count);
-    assert!(dressing.iter().all(|entry| entry.display_only));
-    let dressing_kinds = dressing.iter().map(|entry| entry.kind).collect::<BTreeSet<_>>();
-    for required in [
-        Fvr07ProductionDressingKind::LeafPatch,
-        Fvr07ProductionDressingKind::MushroomCluster,
-        Fvr07ProductionDressingKind::PebbleCluster,
-        Fvr07ProductionDressingKind::NestMarker,
-        Fvr07ProductionDressingKind::FoodResource,
-    ] {
-        assert!(dressing_kinds.contains(&required), "missing dressing {required:?}");
-    }
-
-    let mut vfx_query = app.world_mut().query::<&Fvr07ProductionGpuVfxMarker>();
-    let vfx = vfx_query.iter(app.world()).copied().collect::<Vec<_>>();
-    assert_eq!(vfx.len(), scene.production_vfx_marker_count);
-    assert!(vfx.iter().all(|entry| entry.display_only && entry.budget_state == "conservative"));
-    {
-        let vfx_kinds = vfx.iter().map(|entry| entry.kind).collect::<BTreeSet<_>>();
-        assert_eq!(
-            vfx_kinds,
-            BTreeSet::from([
-                Fvr07ProductionVfxKind::SporeDrift,
-                Fvr07ProductionVfxKind::DangerHazardParticles,
-                Fvr07ProductionVfxKind::WaterDecayAmbient,
-            ])
-        );
     }
 
     let mut batch_query = app.world_mut().query::<&Fvr03ProductionVoxelTerrainBatch>();

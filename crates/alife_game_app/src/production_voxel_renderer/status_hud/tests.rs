@@ -85,24 +85,6 @@ fn need_meters_urgent_alert_pregnancy_and_debug_lines_preserve_truth() {
     assert_eq!(urgent_need(&row), Some((Quantity::Health, 0.92)));
     row.object.consumed = true;
     assert_eq!(urgent_need(&row), None);
-
-    assert_eq!(debug_care_line(&PresentationEvidence::Unknown), "care: unknown (no receipt recorded)");
-    let mut mixed = PlayerCareKindSet::empty();
-    mixed.insert(PlayerCareKind::Pet);
-    mixed.insert(PlayerCareKind::Praise);
-    assert!(debug_care_line(&PresentationEvidence::Observed {
-        value: PlayerCareReceipt {
-            kinds: mixed,
-            applied_tick: Tick::new(7),
-            praise_signal_before: 0.1,
-            praise_signal_after: 0.4,
-            loneliness_before: 0.6,
-            loneliness_after: 0.5
-        },
-        tick: Tick::new(7),
-    })
-    .contains("Petted and Praised"));
-    assert_eq!(debug_familiarity_line(&PresentationEvidence::Unknown), "familiarity: unknown (no interaction history)");
 }
 
 fn sleep_first_resident(world: &mut HeadlessWorld) {

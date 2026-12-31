@@ -90,7 +90,7 @@ fn collect_opening(world: &mut World) -> Option<bool> {
         return None;
     }
     let st = world.resource::<ProductionConversationLineageUiState>();
-    if blocked || !focused || st.input_open || st.lineage_open || st.input_capture_held {
+    if blocked || !focused || st.input_open || st.input_capture_held {
         return None;
     }
     let keys = world.resource::<ButtonInput<KeyCode>>();

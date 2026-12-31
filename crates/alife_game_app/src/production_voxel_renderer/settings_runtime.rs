@@ -50,7 +50,7 @@ use crate::{
         island::TerrainSun,
         menu, sanctuary_ink, status_hud,
         ui_kit::{set_text_if_changed, set_vis_if_changed},
-        Fvr03ProductionVoxelCamera, Fvr07ProductionGpuVfxMarker, LiveBrainPresentationFrameResource,
+        Fvr03ProductionVoxelCamera, LiveBrainPresentationFrameResource,
         ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
     },
     Fvr05ProductionUxStateResource, GameAppShellError, ProductionFrontendProfileId, ProductionVoxelLaunchSummary,
@@ -964,7 +964,6 @@ fn apply_graphics_settings(
         ),
         With<Fvr03ProductionVoxelCamera>,
     >,
-    mut gpu_vfx: Query<&mut Visibility, With<Fvr07ProductionGpuVfxMarker>>,
 ) {
     let dirty = std::mem::take(&mut settings.dirty_graphics_apply);
     let applied_gfx = &settings.applied.graphics;
@@ -1099,15 +1098,6 @@ fn apply_graphics_settings(
     gfx_runtime.atmospheric_fog = applied_gfx.atmospheric_fog;
     gfx_runtime.water_quality = applied_gfx.water_shader_quality;
     gfx_runtime.anisotropy_clamp = target_clamp;
-
-    for (idx, mut vis) in gpu_vfx.iter_mut().enumerate() {
-        let show = match applied_gfx.effects_quality {
-            QualityLevelWithOff::Off => false,
-            QualityLevelWithOff::Low => idx % 2 == 0,
-            QualityLevelWithOff::Medium | QualityLevelWithOff::High => true,
-        };
-        set_vis_if_changed(&mut vis, show);
-    }
 }
 
 #[cfg(feature = "gpu-runtime")]

@@ -35,7 +35,7 @@ fn draft(w: &HeadlessWorld, opening: Option<bool>) -> Draft {
             authority: crate::gpu_live_runtime::LiveRuntimeSaveAuthorityView {
                 save_id: "synthetic-naming".into(),
                 deterministic_seed: 21,
-                sensor_profile: SensorProfile::GroundedObjectSlotsV1,
+                sensor_profile: alife_core::SensorProfile::GroundedObjectSlotsV1,
                 organism_ids: vec![OrganismId(1), OrganismId(2)],
             },
             started_at_tick: Tick::ZERO,

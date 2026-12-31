@@ -1545,21 +1545,6 @@ pub(crate) fn preflight_resume_with_durable(
     Ok((summary, production_save, resume))
 }
 
-#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
-pub(crate) fn preflight_confirmed_world(
-    launch: &ProductionVoxelLaunchConfig,
-    loaded: GpuLoadedSaveManifest,
-) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
-    if launch.world_source != ProductionWorldSource::LoadExisting
-        || !managed_world_slot(&launch.world_data_directory(), &launch.app_launch.save_path)
-    {
-        return Err(invalid("Recovery requires a confirmed managed World"));
-    }
-    let resolved_asset_root =
-        crate::resolve_save_asset_root(&launch.app_launch.save_path, &launch.app_launch.asset_root);
-    preflight_source_inner(launch, &resolved_asset_root, true, false, || Ok(loaded.into_save()))
-}
-
 /// Set `save_already_validated` only for the exact save verified with its asset root
 /// by durable open or New Game publication. Renderer inputs use independent validation.
 fn preflight_source_inner(

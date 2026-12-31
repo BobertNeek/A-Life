@@ -460,6 +460,11 @@ impl DispatchValidationCache {
     fn mark_validated(&self, max_neurons: u32) {
         self.0.store(max_neurons, std::sync::atomic::Ordering::Relaxed);
     }
+
+    #[cfg(feature = "training-rollout")]
+    fn invalidate(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

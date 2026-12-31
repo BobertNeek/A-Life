@@ -100,7 +100,6 @@ fn sync_bubbles(
     let blocked = state.muted
         || state.narration == NarrationDisplayFrequency::Off
         || state.family_open
-        || state.lineage_open
         || menu_state.as_deref().is_some_and(menu::captures_input_state);
     let mut entries: Vec<(Vec2, String, Option<&str>)> = Vec::new();
     if !blocked {
@@ -195,7 +194,7 @@ mod tests {
             addressee: None,
             literal_tokens: vec![bound],
             novel_tokens: vec![],
-            literal_text: LanguageCodebookV1::canonical().pronounceable_symbol(bound),
+            literal_text: alife_core::LanguageCodebookV1::canonical().pronounceable_symbol(bound),
             rendered_text: "food".into(),
             confidence: alife_core::Confidence::new(0.8).unwrap(),
             model_identity: "test-slm".into(),

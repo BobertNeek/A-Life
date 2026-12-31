@@ -99,7 +99,6 @@ mod island;
 #[cfg(feature = "gpu-runtime")]
 mod island_feedback;
 mod landmarks;
-mod landscape;
 mod live_care_feedback;
 mod live_creature_projection;
 mod live_food_projection;
@@ -136,10 +135,6 @@ use crate::{
     creature_visual_snapshot_from_parts_with_appearance,
     production_terrain::{ProductionTerrainSample, ProductionTerrainSampleMap},
     production_voxel_save_with_population,
-    terrain_dressing::{
-        create_terrain_dressing_library, plan_production_terrain_dressing, ProductionTerrainDressingSpawn,
-        TerrainDressingLibrary, TerrainDressingTile,
-    },
     terrain_lighting::{
         production_camera_extent, production_camera_transform, production_follow_camera_transform,
         production_shadow_cascade_count, production_shadow_maximum_distance, spawn_production_terrain_camera,
@@ -333,9 +328,6 @@ pub struct Fvr03ProductionVoxelRendererSettings {
     pub internal_render_scale: f32,
     pub shadow_quality: &'static str,
     pub label_density: &'static str,
-    pub production_dressing_cap: usize,
-    pub production_vfx_marker_cap: usize,
-    pub production_vfx_budget_state: &'static str,
     pub minimum_floor: bool,
     pub min_spec_comfort_default: bool,
     pub research_scale: bool,
@@ -351,14 +343,13 @@ impl Fvr03ProductionVoxelRendererSettings {
         let budget = profile_id.budget();
         let draw_radius_chunks = budget.chunk_activation_radius;
         let resident_chunk_budget = budget.active_chunk_cap;
-        let (tile_stride, production_dressing_cap, production_vfx_marker_cap, remesh_budget_chunks_per_frame) =
-            match profile_id {
-                MinimumSettings30x30 => (2, 64, 32, 4),
-                MinSpecComfort1080p => (2, 224, 96, 8),
-                Balanced1080p => (2, 288, 192, 12),
-                HighSpecScaleUp => (2, 384, 320, 24),
-                ResearchScale => (4, 160, 128, 8),
-            };
+        let (tile_stride, remesh_budget_chunks_per_frame) = match profile_id {
+            MinimumSettings30x30 => (2, 4),
+            MinSpecComfort1080p => (2, 8),
+            Balanced1080p => (2, 12),
+            HighSpecScaleUp => (2, 24),
+            ResearchScale => (4, 8),
+        };
         let visible_chunks = (usize::from(draw_radius_chunks) * 2 + 1).pow(2).min(usize::from(resident_chunk_budget));
         let sampled_per_chunk = usize::from(budget.chunk_tile_size).div_ceil(usize::from(tile_stride)).pow(2);
         Self {
@@ -373,9 +364,6 @@ impl Fvr03ProductionVoxelRendererSettings {
             internal_render_scale: budget.default_internal_render_scale,
             shadow_quality: budget.shadow_quality,
             label_density: budget.label_density,
-            production_dressing_cap,
-            production_vfx_marker_cap,
-            production_vfx_budget_state: budget.vfx_budget,
             minimum_floor: budget.hard_floor,
             min_spec_comfort_default: budget.comfort_default,
             research_scale: budget.research_mode,
@@ -619,22 +607,6 @@ impl Fvr04ProductionCreatureSceneResource {
     pub fn sample_for_stable_id(&self, stable_id: WorldEntityId) -> Option<&Fvr04CreatureExpressionSample> {
         self.stable_lookup_by_raw_id.get(&stable_id.raw()).and_then(|&i| self.expression_buffer.get(i))
     }
-
-    pub fn panel_text(&self, selection: Option<StableVoxelObjectRef>) -> String {
-        let Some(sel) = selection else { return "Creature\nselection: none".into() };
-        if sel.kind != StableVoxelRefKind::Creature {
-            return "Creature\nselection: terrain".into();
-        }
-        let Some(id) = sel.stable_id else { return "Creature\nselection: missing stable id".into() };
-        let Some(s) = self.sample_for_stable_id(id) else {
-            return format!("Creature\nstable: {}\nstate: unavailable", id.raw());
-        };
-        format!(
-            "Creature {}\norg: {}\nPRESENTATION METADATA (launch/save)\nexpression/body: {} / {}\nhunger {:.2} fatigue {:.2} fear {:.2}\ndopamine {:.2} cortisol {:.2} repro {:.2}\nsleep {:.2} social {:.2}",
-            s.stable_id.raw(), s.organism_id.raw(), s.expression.label(), s.animation.label(),
-            s.hunger, s.fatigue, s.fear, s.dopamine, s.cortisol, s.reproductive_drive, s.sleep_pressure, s.social
-        )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
@@ -668,11 +640,6 @@ pub struct Fvr03ProductionVoxelSceneResource {
     pub material_counts: BTreeMap<Fvr03ProductionVoxelMaterialKind, usize>,
     pub average_resource_bias: f32,
     pub average_hazard_pressure: f32,
-    pub production_dressing_count: usize,
-    pub production_vfx_marker_count: usize,
-    pub production_gpu_vfx_emitter_count: usize,
-    pub production_vfx_budget_state: &'static str,
-    pub production_visuals_display_only: bool,
     pub mesh_stats: Fvr09TerrainMeshStats,
     visible_tiles: BTreeSet<VoxelTileCoord>,
     visible_chunks: BTreeSet<VoxelChunkCoord>,
@@ -713,51 +680,6 @@ impl Fvr03ProductionVoxelSceneResource {
             chunk: VoxelChunkCoord::for_tile(16, tile),
             tile: Some(tile),
         })
-    }
-    fn stable_sim_signature(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}",
-            self.schema,
-            self.schema_version,
-            self.profile_id.label(),
-            self.population,
-            self.visible_chunk_count,
-            self.tile_mesh_count,
-            self.creature_render_count,
-            self.selection_ref_count,
-            self.dirty_chunk_count
-        )
-    }
-    fn tile_panel_text(&self, selection: Option<StableVoxelObjectRef>) -> String {
-        let Some(t) = selection.and_then(|s| s.tile).and_then(|t| self.tile_summaries_by_tile.get(&t)) else {
-            return "Tile\nselection: none".into();
-        };
-        format!(
-            "Tile\nx={} z={} | chunk {}:{}\nmaterial: {}\nheight {:.2}\nresource {:.2} | hazard {:.2}\nstable ref: {}",
-            t.tile.x,
-            t.tile.z,
-            t.chunk.x,
-            t.chunk.z,
-            t.material.label(),
-            t.height_units,
-            t.resource_bias,
-            t.hazard_pressure,
-            self.selection_label(&t.stable_ref)
-        )
-    }
-    fn world_panel_text(&self) -> String {
-        let mats = self.material_counts.iter().map(|(k, c)| format!("{}={c}", k.label())).collect::<Vec<_>>().join(" ");
-        format!(
-            "World / Ecology\nstartup chunks visible {} resident {} dirty {}\nstartup tiles sampled {} | live creatures {}\nstartup mesher {} | quads {} | face reduction {:.2}x | configured remesh budget {}/frame, snapshot dirty {} estimated cached {} deferred {}\nmaterial atlas {}\nresource avg {:.2} | hazard avg {:.2}\nmaterials {mats}\nproduction polish: dressing {} vfx {} gpu_emitters {} budget {} display_only {}\ncore authority: world/action legality only",
-            self.visible_chunk_count, self.resident_chunk_count, self.dirty_chunk_count,
-            self.tile_mesh_count, self.creature_render_count, self.mesh_stats.mode.label(),
-            self.mesh_stats.emitted_quads, self.mesh_stats.face_reduction_ratio,
-            self.mesh_stats.remesh_budget_chunks_per_frame, self.mesh_stats.dirty_chunks,
-            self.mesh_stats.cached_chunks, self.mesh_stats.skipped_chunks, self.mesh_stats.material_palette_version,
-            self.average_resource_bias, self.average_hazard_pressure, self.production_dressing_count,
-            self.production_vfx_marker_count, self.production_gpu_vfx_emitter_count,
-            self.production_vfx_budget_state, self.production_visuals_display_only
-        )
     }
 }
 
@@ -1111,100 +1033,6 @@ pub struct Fvr05ProductionOverlayBatch {
     pub cell_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Fvr07ProductionDressingKind {
-    LeafPatch,
-    MushroomCluster,
-    PebbleCluster,
-    NestMarker,
-    FoodResource,
-    FlowerPatch,
-    ReedCluster,
-    LichenRock,
-    HazardFungus,
-    DeadLeafPatch,
-    AlienFern,
-    CrimsonSpire,
-    GlowBulbCluster,
-}
-impl Fvr07ProductionDressingKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::LeafPatch => "leaf-patch",
-            Self::MushroomCluster => "mushroom-cluster",
-            Self::PebbleCluster => "pebble-cluster",
-            Self::NestMarker => "nest-marker",
-            Self::FoodResource => "food-resource",
-            Self::FlowerPatch => "flower-patch",
-            Self::ReedCluster => "reed-cluster",
-            Self::LichenRock => "lichen-rock",
-            Self::HazardFungus => "hazard-fungus",
-            Self::DeadLeafPatch => "dead-leaf-patch",
-            Self::AlienFern => "alien-fern",
-            Self::CrimsonSpire => "crimson-spire",
-            Self::GlowBulbCluster => "glow-bulb-cluster",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Fvr07ProductionVfxKind {
-    SporeDrift,
-    DangerHazardParticles,
-    WaterDecayAmbient,
-}
-impl Fvr07ProductionVfxKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SporeDrift => "spore-drift",
-            Self::DangerHazardParticles => "danger-hazard-particles",
-            Self::WaterDecayAmbient => "water-decay-ambient",
-        }
-    }
-    const fn pulse_speed(self) -> f32 {
-        match self {
-            Self::SporeDrift => 0.9,
-            Self::DangerHazardParticles => 3.4,
-            Self::WaterDecayAmbient => 0.8,
-        }
-    }
-    const fn bob_height(self) -> f32 {
-        if matches!(self, Self::DangerHazardParticles) {
-            0.16
-        } else {
-            0.08
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr07ProductionVisualDressing {
-    pub kind: Fvr07ProductionDressingKind,
-    pub tile: VoxelTileCoord,
-    pub display_only: bool,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr07ProductionGpuVfxMarker {
-    pub kind: Fvr07ProductionVfxKind,
-    pub tile: Option<VoxelTileCoord>,
-    pub stable_id: Option<WorldEntityId>,
-    pub display_only: bool,
-    pub budget_state: &'static str,
-    pub base_translation: Vec3,
-    pub base_scale: Vec3,
-    pub phase: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr05ProductionTopRuntimeBar;
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr05ProductionLeftControlPanel;
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr05ProductionRightInspectorPanel;
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr05ProductionBottomOverlayToolbar;
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr05ProductionFooterStatusBar;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
 pub struct V0PlayerStatusChip;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
@@ -1276,9 +1104,6 @@ struct Fvr04RuntimeSceneState {
 struct Fvr04RuntimeSceneAssets {
     selection_material: Handle<StandardMaterial>,
     terrain_materials: TerrainMaterialLibrary,
-    dressing_library: TerrainDressingLibrary,
-    vfx_unit_mesh: Option<Handle<Mesh>>,
-    vfx_materials: BTreeMap<Fvr07ProductionVfxKind, Handle<StandardMaterial>>,
     overlay_materials: BTreeMap<Fvr05ProductionOverlayKind, Handle<StandardMaterial>>,
     selection_mesh: Handle<Mesh>,
 }
@@ -1303,8 +1128,6 @@ struct Fvr04RuntimeSceneCandidate {
     terrain_build: TerrainMeshBuild,
     tile_mesh_count: usize,
     overlay_spawns: Vec<Fvr04OverlaySpawnPlan>,
-    dressing_spawns: Vec<ProductionTerrainDressingSpawn>,
-    vfx_spawns: Vec<Fvr07VfxSpawn>,
 }
 struct Fvr04PreparedCreature {
     record: Fvr04CreatureVisualRecord,
@@ -1354,23 +1177,6 @@ impl ProductionRuntimeLoadRequest {
     fn take(&mut self) -> bool {
         std::mem::replace(&mut self.pending, false)
     }
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Fvr07VfxSpawn {
-    kind: Fvr07ProductionVfxKind,
-    tile: Option<VoxelTileCoord>,
-    stable_id: Option<WorldEntityId>,
-    translation: Vec3,
-    scale: Vec3,
-    phase: f32,
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Fvr07ProductionPolishSummary {
-    dressing_count: usize,
-    vfx_marker_count: usize,
-    gpu_vfx_emitter_count: usize,
-    vfx_budget_state: &'static str,
-    display_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
@@ -2220,20 +2026,11 @@ fn spawn_production_scene_from_save_inner(
         )
             .in_set(ProductionVoxelPresentationSet::Input),
     )
-    .add_systems(Update, landscape::reveal_creatures.in_set(ProductionVoxelPresentationSet::ProceduralAnimation))
-    .add_systems(
-        Update,
         (
             god_hand::highlight,
             live_sleep_feedback::sync,
             live_care_feedback::sync,
-            sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
-            sync_fvr05_top_runtime_bar,
-            sync_fvr05_left_control_panel,
-            sync_fvr05_right_inspector_panel,
-            sync_fvr05_bottom_overlay_toolbar,
-            sync_fvr05_footer_status_bar,
         )
             .in_set(ProductionVoxelPresentationSet::RootReaders),
     )
@@ -2256,7 +2053,6 @@ fn spawn_production_scene_from_save_inner(
         bevy::prelude::PostUpdate,
         status_hud::isolate_portrait.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
     );
-    app.add_systems(Update, animate_fvr07_production_vfx.in_set(ProductionVoxelPresentationSet::ProceduralAnimation));
     #[cfg(feature = "gpu-runtime")]
     {
         app.add_systems(
@@ -2337,7 +2133,6 @@ fn spawn_production_scene_from_save_inner(
     }
     settings_runtime::install(app, summary);
     menu::install(app, summary);
-    spawn_fvr05_production_ux_ui(app);
     spawn_v0_player_experience_ui(app);
     spawn_creature_focus_lantern(app);
     Ok(())
@@ -2552,35 +2347,6 @@ fn prepare_fvr04_runtime_scene_candidate(
             visible: ux_settings.show_overlays && ux_settings.enabled_overlays.contains(&kind),
         })
         .collect();
-    let dressing_spawns = if runtime_state.terrain.is_some() {
-        Vec::new()
-    } else {
-        let dressing_tiles: BTreeMap<_, _> = tile_summaries_by_tile
-            .values()
-            .map(|t| {
-                (
-                    t.tile,
-                    TerrainDressingTile {
-                        tile: t.tile,
-                        material: t.material,
-                        height: t.height_units,
-                        resource_bias: t.resource_bias,
-                        hazard_pressure: t.hazard_pressure,
-                    },
-                )
-            })
-            .collect();
-        let occupied: BTreeSet<_> = runtime_state.creatures.iter().map(|c| c.tile).collect();
-        plan_production_terrain_dressing(
-            &dressing_tiles,
-            &occupied,
-            settings.production_dressing_cap,
-            settings.tile_stride,
-            settings.minimum_floor,
-        )
-    };
-    let vfx_spawns =
-        if runtime_state.terrain.is_some() { Vec::new() } else { fvr07_vfx_spawns(&settings, &tile_summaries_by_tile) };
     Ok(Fvr04RuntimeSceneCandidate {
         selected: fvr04_runtime_scene_selection(&runtime_state, &visible_tiles),
         runtime_state,
@@ -2593,8 +2359,6 @@ fn prepare_fvr04_runtime_scene_candidate(
         terrain_build,
         tile_mesh_count,
         overlay_spawns,
-        dressing_spawns,
-        vfx_spawns,
     })
 }
 
@@ -2677,7 +2441,7 @@ fn prepare_fvr04_lighting(
         ..default()
     });
     let height_for = |tile| candidate.tile_summaries_by_tile.get(&tile).map_or(0.0, |s| s.height_units) + 0.018;
-    let mut contact_shadows: Vec<_> = creatures
+    let contact_shadows: Vec<_> = creatures
         .creatures
         .iter()
         .map(|c| Fvr04PreparedContactShadow {
@@ -2692,15 +2456,6 @@ fn prepare_fvr04_lighting(
             stable_id: Some(c.record.visual.stable_id),
         })
         .collect();
-    contact_shadows.extend(candidate.dressing_spawns.iter().filter(|s| s.scale.y >= 1.0).map(|s| {
-        Fvr04PreparedContactShadow {
-            tile: s.tile,
-            translation: Vec3::new(s.translation.x, height_for(s.tile), s.translation.z),
-            scale: 0.78,
-            source_kind: "dressing",
-            stable_id: None,
-        }
-    }));
     Fvr04PreparedLighting {
         directional_shadows,
         shadow_cascades,
@@ -2811,12 +2566,7 @@ fn create_fvr04_runtime_scene_assets(
     let selection_material = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(sel_mat);
     let terrain_materials = create_production_terrain_material_library(app);
     install_animated_water_material(app, terrain_materials.water.clone());
-    let dressing_library = create_terrain_dressing_library(app);
-    let (vfx_unit_mesh, selection_mesh) = {
-        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
-        (Some(meshes.add(Cuboid::new(1.0, 1.0, 1.0))), meshes.add(Torus::new(0.66, 0.68)))
-    };
-    let vfx_materials = fvr07_vfx_materials(app.world_mut());
+    let selection_mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Torus::new(0.66, 0.68));
     let overlay_materials = Fvr05ProductionOverlayKind::all()
         .iter()
         .copied()
@@ -2825,15 +2575,7 @@ fn create_fvr04_runtime_scene_assets(
             (kind, h)
         })
         .collect();
-    Fvr04RuntimeSceneAssets {
-        selection_material,
-        terrain_materials,
-        dressing_library,
-        vfx_unit_mesh,
-        vfx_materials,
-        overlay_materials,
-        selection_mesh,
-    }
+    Fvr04RuntimeSceneAssets { selection_material, terrain_materials, overlay_materials, selection_mesh }
 }
 
 fn spawn_fvr04_runtime_scene_candidate(
@@ -2854,8 +2596,6 @@ fn spawn_fvr04_runtime_scene_candidate(
         terrain_build,
         tile_mesh_count,
         overlay_spawns,
-        dressing_spawns,
-        vfx_spawns,
     } = candidate;
     let snapshot = &runtime_state.snapshot;
     spawn_fvr04_prepared_lighting(world, lighting);
@@ -2892,15 +2632,6 @@ fn spawn_fvr04_runtime_scene_candidate(
     let creature_scene = spawn_fvr04_prepared_creature_batch(world, creatures);
     god_hand::spawn(world);
     spawn_fvr05_overlay_batches(world, overlay_spawns, &assets.overlay_materials);
-    let polish = spawn_fvr07_production_visual_polish(
-        world,
-        &settings,
-        dressing_spawns,
-        vfx_spawns,
-        &assets.dressing_library,
-        &assets.vfx_unit_mesh,
-        &assets.vfx_materials,
-    );
     if let Some(sel) = selected {
         if let Some(tile) = sel.tile {
             world.spawn((
@@ -2955,11 +2686,6 @@ fn spawn_fvr04_runtime_scene_candidate(
         material_counts,
         average_resource_bias: avg(|t| t.resource_bias),
         average_hazard_pressure: avg(|t| t.hazard_pressure),
-        production_dressing_count: polish.dressing_count,
-        production_vfx_marker_count: polish.vfx_marker_count,
-        production_gpu_vfx_emitter_count: polish.gpu_vfx_emitter_count,
-        production_vfx_budget_state: polish.vfx_budget_state,
-        production_visuals_display_only: polish.display_only,
         mesh_stats: terrain_receipt.mesh_stats,
         visible_tiles,
         visible_chunks,
@@ -3055,9 +2781,6 @@ fn spawn_fvr11_layered_terrain_meshes(
     let selected = world.get_resource::<creature_grounding::SelectedTerrain>().map(|t| t.0.surface().clone());
     world.resource_mut::<creature_grounding::RenderedTerrainSurface>().set_surface(selected);
     let terrain_stats = build.stats.clone();
-    if !world.contains_resource::<creature_grounding::SelectedTerrain>() {
-        landscape::spawn(world, terrain_samples, snapshot, f32::from(settings.tile_stride.max(1)));
-    }
     let (mut top_layer_count, mut cliff_layer_count, mut water_layer_count) = (0, 0, 0);
     for layer in build.layers {
         match layer.role {
@@ -3260,135 +2983,6 @@ fn fvr05_batched_overlay_mesh(cells: &[Fvr05OverlayCell]) -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
     mesh.insert_indices(Indices::U32(idx));
     mesh
-}
-
-fn spawn_fvr07_production_visual_polish(
-    world: &mut World,
-    settings: &Fvr03ProductionVoxelRendererSettings,
-    dressing_spawns: Vec<ProductionTerrainDressingSpawn>,
-    vfx_spawns: Vec<Fvr07VfxSpawn>,
-    dressing_library: &TerrainDressingLibrary,
-    unit_mesh: &Option<Handle<Mesh>>,
-    vfx_materials: &BTreeMap<Fvr07ProductionVfxKind, Handle<StandardMaterial>>,
-) -> Fvr07ProductionPolishSummary {
-    for s in &dressing_spawns {
-        world.spawn((
-            Name::new(format!("A-Life FVR07 production dressing {} {}:{}", s.kind.label(), s.tile.x, s.tile.z)),
-            Mesh3d(dressing_library.mesh(s.kind)),
-            MeshMaterial3d(dressing_library.material(s.kind)),
-            Transform { translation: s.translation, rotation: Quat::from_rotation_y(s.yaw_radians), scale: s.scale },
-            Fvr07ProductionVisualDressing { kind: s.kind, tile: s.tile, display_only: s.display_only },
-            Fvr04ProductionRuntimeSceneRoot,
-        ));
-    }
-    let vfx_marker_count = unit_mesh.as_ref().map_or(0, |mesh| {
-        vfx_spawns
-            .iter()
-            .filter_map(|s| vfx_materials.get(&s.kind).map(|m| (s, m.clone())))
-            .map(|(s, mat)| {
-                world.spawn((
-                    Name::new(format!("A-Life FVR07 display-only VFX {}", s.kind.label())),
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(mat),
-                    Transform::from_translation(s.translation).with_scale(s.scale),
-                    bevy::light::NotShadowCaster,
-                    Fvr07ProductionGpuVfxMarker {
-                        kind: s.kind,
-                        tile: s.tile,
-                        stable_id: s.stable_id,
-                        display_only: true,
-                        budget_state: settings.production_vfx_budget_state,
-                        base_translation: s.translation,
-                        base_scale: s.scale,
-                        phase: s.phase,
-                    },
-                    Fvr04ProductionRuntimeSceneRoot,
-                ));
-            })
-            .count()
-    });
-    Fvr07ProductionPolishSummary {
-        dressing_count: dressing_spawns.len(),
-        vfx_marker_count,
-        gpu_vfx_emitter_count: 0,
-        vfx_budget_state: settings.production_vfx_budget_state,
-        display_only: true,
-    }
-}
-
-fn fvr07_vfx_color(kind: Fvr07ProductionVfxKind) -> [f32; 4] {
-    match kind {
-        Fvr07ProductionVfxKind::SporeDrift => [0.62, 0.95, 0.70, 0.54],
-        Fvr07ProductionVfxKind::DangerHazardParticles => [1.00, 0.10, 0.24, 0.68],
-        Fvr07ProductionVfxKind::WaterDecayAmbient => [0.18, 0.70, 0.92, 0.48],
-    }
-}
-
-fn fvr07_vfx_materials(world: &mut World) -> BTreeMap<Fvr07ProductionVfxKind, Handle<StandardMaterial>> {
-    use Fvr07ProductionVfxKind::*;
-    [SporeDrift, DangerHazardParticles, WaterDecayAmbient]
-        .into_iter()
-        .map(|kind| {
-            let [r, g, b, a] = fvr07_vfx_color(kind);
-            let h = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
-                base_color: Color::srgba(r, g, b, a),
-                alpha_mode: AlphaMode::Blend,
-                perceptual_roughness: 0.42,
-                cull_mode: None,
-                unlit: true,
-                ..default()
-            });
-            (kind, h)
-        })
-        .collect()
-}
-
-fn fvr07_tile_hash(tile: VoxelTileCoord) -> u32 {
-    (tile.x as i64 as u64)
-        .wrapping_mul(0x9E37_79B1_85EB_CA87)
-        .wrapping_add((tile.z as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
-        .rotate_left(17) as u32
-}
-
-fn fvr07_vfx_spawns(
-    settings: &Fvr03ProductionVoxelRendererSettings,
-    tiles: &BTreeMap<VoxelTileCoord, Fvr05ProductionTileSummary>,
-) -> Vec<Fvr07VfxSpawn> {
-    use Fvr03ProductionVoxelMaterialKind as Mat;
-    use Fvr07ProductionVfxKind::*;
-    let mut spawns = Vec::with_capacity(settings.production_vfx_marker_cap);
-    let per_kind = (settings.production_vfx_marker_cap / 8).clamp(1, 12);
-    let ps = if settings.minimum_floor { 0.96 } else { 1.08 };
-    for (kind, y_off, base_scale) in [
-        (SporeDrift, 0.72, Vec3::splat(0.36)),
-        (DangerHazardParticles, 0.62, Vec3::new(0.46, 0.52, 0.46)),
-        (WaterDecayAmbient, 0.34, Vec3::new(0.64, 0.07, 0.64)),
-    ] {
-        for tile in tiles
-            .values()
-            .filter(|t| match kind {
-                SporeDrift => {
-                    matches!(t.material, Mat::Decay | Mat::Resource) && fvr07_tile_hash(t.tile).is_multiple_of(3)
-                }
-                DangerHazardParticles => t.hazard_pressure >= 0.30 || matches!(t.material, Mat::Hazard | Mat::Decay),
-                WaterDecayAmbient => matches!(t.material, Mat::Water | Mat::Decay),
-            })
-            .take(per_kind)
-        {
-            if spawns.len() >= settings.production_vfx_marker_cap {
-                break;
-            }
-            spawns.push(Fvr07VfxSpawn {
-                kind,
-                tile: Some(tile.tile),
-                stable_id: tile.stable_ref.stable_id,
-                translation: Vec3::new(tile.tile.x as f32 + 0.5, tile.height_units + y_off, tile.tile.z as f32 + 0.5),
-                scale: base_scale * ps,
-                phase: (fvr07_tile_hash(tile.tile) % 10_000) as f32 / 10_000.0,
-            });
-        }
-    }
-    spawns
 }
 
 fn fvr10_terrain_variation_bucket(
@@ -3687,122 +3281,6 @@ fn sync_fvr11_creature_contact_shadows(
     }
 }
 
-fn animate_fvr07_production_vfx(
-    time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    mut seconds: Local<f32>,
-    mut markers: bevy::prelude::Query<(&mut Transform, &Fvr07ProductionGpuVfxMarker, &bevy::prelude::ViewVisibility)>,
-) {
-    if ux.as_ref().is_some_and(|u| u.settings.paused) {
-        return;
-    }
-    *seconds += time.delta_secs().max(0.0) * ux.as_ref().map_or(1.0, |u| u.animation_speed).max(0.0);
-    for (mut tf, m, vis) in &mut markers {
-        if !vis.get() {
-            continue;
-        }
-        let wave = (*seconds * m.kind.pulse_speed() + m.phase).sin();
-        let pulse = (1.0 + wave * 0.10).max(0.84);
-        tf.translation = m.base_translation + Vec3::Y * (wave.abs() * m.kind.bob_height());
-        tf.scale =
-            Vec3::new(m.base_scale.x * pulse, m.base_scale.y * (1.0 + wave.abs() * 0.18), m.base_scale.z * pulse);
-    }
-}
-
-fn selected_live_creature_object(
-    selection: Option<StableVoxelObjectRef>,
-    frame: Option<&LiveBrainPresentationFrameResource>,
-) -> Option<(WorldEntityId, OrganismId, u64, Vec3f)> {
-    let id = selection.filter(|s| s.kind == StableVoxelRefKind::Creature)?.stable_id?;
-    let frame = frame?;
-    let obj = frame.current.object(id).filter(|o| o.kind == WorldObjectKind::Agent)?;
-    Some((id, obj.organism_id?, frame.current.authoritative_world_tick.raw(), obj.position))
-}
-
-fn fvr04_live_creature_inspector_text(
-    selection: Option<StableVoxelObjectRef>,
-    creatures: &Fvr04ProductionCreatureSceneResource,
-    live_state: Option<(u64, Vec3f)>,
-    frame: Option<&LiveBrainPresentationFrameResource>,
-) -> String {
-    let live_text = selection.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id).map_or_else(
-        || "LIVE AUTHORITATIVE WORLD\nstate: unavailable".into(),
-        |id| match live_state {
-            Some((tick, p)) => format!(
-                "LIVE AUTHORITATIVE WORLD\nworld tick: {tick}\nworld position: x={:.2} y={:.2} z={:.2}",
-                p.x, p.y, p.z
-            ),
-            None => format!("LIVE AUTHORITATIVE WORLD\nlive state: unavailable for selected stable {}", id.raw()),
-        },
-    );
-    format!(
-        "{live_text}\n\n{}\n\n{}",
-        fvr04_live_learning_explanation(selection, frame),
-        creatures.panel_text(selection)
-    )
-}
-
-fn fvr04_live_learning_explanation(
-    selection: Option<StableVoxelObjectRef>,
-    frame: Option<&LiveBrainPresentationFrameResource>,
-) -> String {
-    let (Some(id), Some(frame)) =
-        (selection.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id), frame)
-    else {
-        return "LEARNING EXPLANATION\nstate: unavailable".into();
-    };
-    let Some(cur) = frame.current.organism(id) else {
-        return format!("LEARNING EXPLANATION\nstable {}: unavailable", id.raw());
-    };
-    let org = cur.organism_id;
-    let cur_sum = frame.current.tick_summaries.iter().find(|s| s.organism_id == org);
-    let prev = frame.previous.organism(id).filter(|r| r.organism_id == org);
-    let prev_sum = prev.and_then(|_| frame.previous.tick_summaries.iter().find(|s| s.organism_id == org));
-    let action_txt = |row: Option<&WorldOrganismPresentationRow>, sum: Option<&LiveBrainTickSummary>| {
-        let act = sum
-            .map(|s| (s.selected_action_kind, s.selected_action_id))
-            .or_else(|| row.and_then(|r| r.motor.as_ref().map(|m| (m.action_kind, m.action_id))));
-        match act {
-            None => "unavailable".into(),
-            Some((Some(k), Some(aid))) => format!("{k:?} (id {})", aid.raw()),
-            Some((Some(k), None)) => format!("{k:?} (id unavailable)"),
-            Some((None, Some(aid))) => format!("kind unavailable (id {})", aid.raw()),
-            Some((None, None)) => "none".into(),
-        }
-    };
-    let counts = |sum: Option<&LiveBrainTickSummary>| {
-        sum.map_or_else(
-            || "memory=unavailable learning=unavailable topology=unavailable".into(),
-            |s| format!("memory={} learning={} topology={}", s.memory_updates, s.learning_updates, s.topology_updates),
-        )
-    };
-    let outcome = match (prev.and_then(|r| r.outcome.as_ref()), cur.outcome.as_ref()) {
-        (Some(p), Some(c)) if p.patch_sealed && c.patch_sealed => {
-            if p.patch_success == c.patch_success
-                && p.physical_contact == c.physical_contact
-                && p.action_failure == c.action_failure
-            {
-                "unchanged"
-            } else {
-                "changed"
-            }
-        }
-        _ => "unavailable",
-    };
-    let sleep = match cur.sleep_phase {
-        alife_core::SleepPhase::Awake => "awake",
-        alife_core::SleepPhase::EnteringSleep => "entering sleep",
-        alife_core::SleepPhase::Consolidating => "consolidating",
-        alife_core::SleepPhase::Waking => "waking",
-        alife_core::SleepPhase::ForcedRecoverySleep => "recovery sleep",
-    };
-    format!(
-        "LEARNING EXPLANATION\norganism {} | stable world {}\nbody heading: {:.0} deg | head offset: {:.0} deg\naction: previous {} -> current {}\nmeasured joint outcome: {outcome}\nsleep current: {sleep} | work units: {}\nupdates previous: {}\nupdates current: {}",
-        org.raw(), id.raw(), cur.object.body_yaw.to_degrees(), cur.object.head_yaw.to_degrees(),
-        action_txt(prev, prev_sum), action_txt(Some(cur), cur_sum), cur.sleep_work_units, counts(prev_sum), counts(cur_sum),
-    )
-}
-
 fn spawn_creature_focus_lantern(app: &mut App) {
     let world = app.world_mut();
     let ring = world.resource_mut::<Assets<Mesh>>().add(bevy::shape::Annulus::new(0.43, 0.48));
@@ -3833,117 +3311,6 @@ fn spawn_creature_focus_lantern(app: &mut App) {
                 crate::terrain_lighting::player_guide_layer(),
             ));
         });
-}
-
-fn spawn_debug_panel(
-    world: &mut World,
-    name: &'static str,
-    text: &'static str,
-    size: f32,
-    (fg, bg): (Color, Color),
-    node: Node,
-    marker: impl Component,
-) {
-    world.spawn((
-        Name::new(name),
-        Text::new(text),
-        TextFont::from_font_size(size),
-        TextColor(fg),
-        node,
-        BackgroundColor(bg),
-        Visibility::Hidden,
-        marker,
-    ));
-}
-
-fn spawn_fvr05_production_ux_ui(app: &mut App) {
-    let w = app.world_mut();
-    let pad = |x, y| bevy::ui::UiRect::axes(Val::Px(x), Val::Px(y));
-    spawn_debug_panel(
-        w,
-        "A-Life FVR05 top runtime bar",
-        "A-Life",
-        15.0,
-        (Color::srgb(0.78, 0.98, 0.88), Color::srgba(0.010, 0.018, 0.018, 0.92)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(0.0),
-            left: Val::Px(0.0),
-            right: Val::Px(0.0),
-            height: Val::Px(38.0),
-            padding: pad(16.0, 8.0),
-            ..default()
-        },
-        Fvr05ProductionTopRuntimeBar,
-    );
-    spawn_debug_panel(
-        w,
-        "A-Life FVR05 left production control rail",
-        "Simulation",
-        12.0,
-        (Color::srgb(0.88, 0.94, 0.90), Color::srgba(0.015, 0.030, 0.032, 0.88)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(46.0),
-            left: Val::Px(12.0),
-            width: Val::Px(270.0),
-            max_width: Val::Px(270.0),
-            padding: pad(12.0, 12.0),
-            ..default()
-        },
-        Fvr05ProductionLeftControlPanel,
-    );
-    spawn_debug_panel(
-        w,
-        "A-Life FVR05 right inspector panel",
-        "Inspector",
-        13.0,
-        (Color::srgb(0.90, 0.98, 0.90), Color::srgba(0.012, 0.026, 0.028, 0.90)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(46.0),
-            right: Val::Px(12.0),
-            width: Val::Px(360.0),
-            max_width: Val::Px(360.0),
-            padding: pad(12.0, 12.0),
-            ..default()
-        },
-        Fvr05ProductionRightInspectorPanel,
-    );
-    spawn_debug_panel(
-        w,
-        "A-Life FVR05 bottom overlay toolbar",
-        "Overlays",
-        12.0,
-        (Color::srgb(0.86, 0.96, 0.92), Color::srgba(0.012, 0.024, 0.028, 0.88)),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(300.0),
-            right: Val::Px(280.0),
-            bottom: Val::Px(42.0),
-            min_height: Val::Px(86.0),
-            padding: pad(12.0, 12.0),
-            ..default()
-        },
-        Fvr05ProductionBottomOverlayToolbar,
-    );
-    spawn_debug_panel(
-        w,
-        "A-Life FVR05 footer status bar",
-        "Status",
-        13.0,
-        (Color::srgb(0.76, 0.90, 0.92), Color::srgba(0.010, 0.018, 0.020, 0.92)),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            right: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            height: Val::Px(34.0),
-            padding: pad(16.0, 8.0),
-            ..default()
-        },
-        Fvr05ProductionFooterStatusBar,
-    );
 }
 
 fn spawn_v0_player_experience_ui(app: &mut App) {
@@ -4097,48 +3464,6 @@ fn sync_v0_player_control_strip(
         set_text_if_changed(&mut strip, &text);
         vis.set_if_neq(if ux.show_help || ux.debug_mode { Visibility::Inherited } else { Visibility::Hidden });
     }
-}
-
-fn v0_selected_creature_text(s: &Fvr04CreatureExpressionSample) -> String {
-    let trimmed = s.display_label.trim();
-    let name = if trimmed.is_empty() || trimmed.starts_with("production-creature-") {
-        format!("Creature #{}", s.stable_id.raw())
-    } else {
-        let words: Vec<_> = trimmed
-            .split(['-', '_', ' '])
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let mut cs = w.chars();
-                cs.next().map(|f| f.to_uppercase().collect::<String>() + cs.as_str()).unwrap_or_default()
-            })
-            .collect();
-        if words.is_empty() {
-            "Creature".into()
-        } else {
-            words.join(" ")
-        }
-    };
-    let bar = |v: f32| {
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            "unavailable".into()
-        } else {
-            let n = (v.clamp(0.0, 1.0) * 8.0).round() as usize;
-            format!("[{}{}]", "=".repeat(n), "-".repeat(8 - n))
-        }
-    };
-    let mut text = format!(
-        "{name}\n{} | {}\n\nHunger drive  {}\nBody-energy reserve  {}\nFatigue drive  {}\nCalm (1-fear)  {}\nSleep pressure  {}\nPraise hormone  {}",
-        s.animation.label(), s.expression.label(), bar(s.hunger), s.body_energy.map_or_else(|| "unavailable".into(), bar),
-        bar(s.fatigue), bar(1.0 - s.fear), bar(s.sleep_pressure), bar(s.praise_signal),
-    );
-    if s.last_attempt_blocked {
-        text.push_str("\nCurrent attempt blocked");
-    }
-    if let Some(r) = s.last_response {
-        text.push_str("\n\nLast response: ");
-        text.push_str(r);
-    }
-    text
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -4747,40 +4072,6 @@ fn fvr05_overlay_modifier_pressed(keyboard: &ButtonInput<KeyCode>) -> bool {
     keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight)
 }
 
-type Fvr05PanelVisibilityQueries<'w, 's> = (
-    bevy::prelude::Query<'w, 's, &'static mut Visibility, With<Fvr05ProductionTopRuntimeBar>>,
-    bevy::prelude::Query<'w, 's, &'static mut Visibility, With<Fvr05ProductionLeftControlPanel>>,
-    bevy::prelude::Query<'w, 's, &'static mut Visibility, With<Fvr05ProductionRightInspectorPanel>>,
-    bevy::prelude::Query<'w, 's, &'static mut Visibility, With<Fvr05ProductionBottomOverlayToolbar>>,
-    bevy::prelude::Query<'w, 's, &'static mut Visibility, With<Fvr05ProductionFooterStatusBar>>,
-);
-
-fn sync_fvr05_panel_visibility(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    mut panels: ParamSet<Fvr05PanelVisibilityQueries>,
-) {
-    if !ux.is_changed() {
-        return;
-    }
-    let menu_chrome = ux.debug_mode && (ux.settings.show_menu || ux.settings.show_settings);
-    let overlay_chrome = ux.debug_mode && ux.settings.show_overlays;
-    for mut v in &mut panels.p0() {
-        set_vis_if_changed(&mut v, ux.debug_mode);
-    }
-    for mut v in &mut panels.p1() {
-        set_vis_if_changed(&mut v, menu_chrome);
-    }
-    for mut v in &mut panels.p2() {
-        set_vis_if_changed(&mut v, menu_chrome);
-    }
-    for mut v in &mut panels.p3() {
-        set_vis_if_changed(&mut v, overlay_chrome);
-    }
-    for mut v in &mut panels.p4() {
-        set_vis_if_changed(&mut v, menu_chrome || overlay_chrome);
-    }
-}
-
 fn sync_fvr05_overlay_visibility(
     mut commands: Commands,
     ux: Res<Fvr05ProductionUxStateResource>,
@@ -4813,197 +4104,6 @@ fn sync_fvr05_overlay_visibility(
             Fvr05ProductionOverlayBatch { kind, cell_count: cells.len() },
             Fvr04ProductionRuntimeSceneRoot,
         ));
-    }
-}
-
-#[derive(Default)]
-struct DebugFrameRate {
-    seconds: f64,
-    frames: u32,
-    fps: f64,
-}
-
-fn sync_fvr05_top_runtime_bar(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    time: Res<Time<bevy::time::Real>>,
-    mut rate: Local<DebugFrameRate>,
-    mut bars: bevy::prelude::Query<&mut Text, With<Fvr05ProductionTopRuntimeBar>>,
-) {
-    if !ux.debug_mode {
-        *rate = DebugFrameRate::default();
-        return;
-    }
-    rate.seconds += time.delta_secs_f64();
-    rate.frames += 1;
-    let sampled = rate.seconds >= 0.5;
-    if sampled {
-        rate.fps = f64::from(rate.frames) / rate.seconds;
-        rate.seconds = 0.0;
-        rate.frames = 0;
-    }
-    if !ux.is_changed() && !sampled {
-        return;
-    }
-    let text = format!(
-        "A-Life | FPS: {:.1} | GPU: {} | {}",
-        rate.fps,
-        ux.adapter_name,
-        if ux.settings.paused { "Paused" } else { "Running" }
-    );
-    for mut bar in &mut bars {
-        set_text_if_changed(&mut bar, &text);
-    }
-}
-
-fn sync_fvr05_left_control_panel(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    mut panels: bevy::prelude::Query<&mut Text, With<Fvr05ProductionLeftControlPanel>>,
-) {
-    if !ux.debug_mode
-        || !(ux.settings.show_menu || ux.settings.show_settings)
-        || (!ux.is_changed() && !scene.is_changed())
-    {
-        return;
-    }
-    let settings = if ux.settings.show_settings {
-        format!(
-            "QUALITY PROFILE\nactive: {}\npreferred: {}\nrender scale {:.2}\nchunks radius {}\nlabels {}\n\n",
-            ux.profile_id.label(),
-            ux.settings.preferred_profile_for_next_launch.label(),
-            ux.profile_budget.default_internal_render_scale,
-            scene.draw_radius_chunks,
-            ux.profile_budget.label_density
-        )
-    } else {
-        String::new()
-    };
-    let error = ux.last_error.as_deref().map_or_else(String::new, |e| format!("\nERROR\n{e}\n"));
-    let text = format!(
-        "SIMULATION ({})\nSpace/P play-pause: {}\nN step once | 1 1x | 2 Max | 3 Headless max\nHeadless closes the window; stop file path prints in launch log\nS save world + UX | L load\nM menu | G settings | H overlays\nTab inspector | Q next profile\nShift+1-3 or C terrain overlays\n\nQUICK CONTROLS\nfollow selection: {}\npause on focus loss: {}\noverlays: {}\n\nRUN MODE\n{}\n\nLIVE / STARTUP ESTIMATES\nlive creatures {}\nstartup chunks loaded {}\nstartup chunks resident {}\nstartup tiles sampled {}\nstartup mesher {} quads {} face reduction {:.2}x\nconfigured remesh budget {} snapshot dirty {} estimated cached {} deferred {}\nmaterial atlas {}\ncreature visual {}\nbackend {}\n{settings}LAST ACTION\n{}{error}",
-        if ux.settings.show_menu { "open" } else { "closed" },
-        if ux.settings.paused { "paused" } else { "running" },
-        ux.settings.follow_selection, ux.settings.pause_on_focus_loss, ux.settings.show_overlays,
-        ux.settings.playback_mode().label(), scene.creature_render_count, scene.visible_chunk_count,
-        scene.resident_chunk_count, scene.tile_mesh_count, scene.mesh_stats.mode.label(),
-        scene.mesh_stats.emitted_quads, scene.mesh_stats.face_reduction_ratio,
-        scene.mesh_stats.remesh_budget_chunks_per_frame, scene.mesh_stats.dirty_chunks,
-        scene.mesh_stats.cached_chunks, scene.mesh_stats.skipped_chunks,
-        scene.mesh_stats.material_palette_version, FVR10_CUTE_BIPED_VISUAL_PROFILE, ux.selected_backend, ux.last_action
-    );
-    for mut panel in &mut panels {
-        set_text_if_changed(&mut panel, &text);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_fvr05_right_inspector_panel(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    creatures: Res<Fvr04ProductionCreatureSceneResource>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    entity_map: Res<BevyEntityMap>,
-    roots: bevy::prelude::Query<(&ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker)>,
-    authority: Option<Res<crate::bevy_shell::ProductionGpuBrainAuthorityResource>>,
-    mut panels: bevy::prelude::Query<&mut Text, With<Fvr05ProductionRightInspectorPanel>>,
-) {
-    if !ux.debug_mode || !(ux.settings.show_menu || ux.settings.show_settings) {
-        return;
-    }
-    if !ux.is_changed()
-        && !scene.is_changed()
-        && !selection.is_changed()
-        && !creatures.is_changed()
-        && !frame.as_ref().is_some_and(|f| f.is_changed())
-        && !authority.as_ref().is_some_and(|a| a.is_changed())
-    {
-        return;
-    }
-    let tabs = Fvr05ProductionInspectorTab::all()
-        .iter()
-        .map(|t| if *t == ux.settings.active_inspector_tab { format!("[{}]", t.label()) } else { t.label().into() })
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let live_state =
-        selected_live_creature_object(selection.selected, frame.as_deref()).and_then(|(id, org, tick, pos)| {
-            entity_map
-                .bevy_entity(id)
-                .and_then(|e| roots.get(e).ok())
-                .is_some_and(|(r, v)| r.stable_id == id && v.stable_id == id && v.organism_id == org)
-                .then_some((tick, pos))
-        });
-    let body = match ux.settings.active_inspector_tab {
-        Fvr05ProductionInspectorTab::Creature => {
-            let row = live_state.and_then(|_| frame.as_ref()?.current.organism(selection.selected?.stable_id?));
-            use alife_world::PresentationEvidence::Unknown;
-            format!(
-                "{}\n\nPRESENTATION DETAIL\n{}\n{}\n{}",
-                fvr04_live_creature_inspector_text(selection.selected, &creatures, live_state, frame.as_deref()),
-                selection
-                    .selected
-                    .and_then(|r| r.stable_id)
-                    .and_then(|id| creatures.sample_for_stable_id(id))
-                    .map(v0_selected_creature_text)
-                    .unwrap_or_else(|| "unavailable".into()),
-                status_hud::debug_care_line(row.map_or(&Unknown, |r| &r.last_player_care)),
-                status_hud::debug_familiarity_line(row.map_or(&Unknown, |r| &r.familiarity)),
-            )
-        }
-        Fvr05ProductionInspectorTab::Tile => scene.tile_panel_text(selection.selected.or(selection.hovered)),
-        Fvr05ProductionInspectorTab::World => scene.world_panel_text(),
-        Fvr05ProductionInspectorTab::GpuRuntime => authority.as_ref().map_or_else(
-            || "GPU neural: unavailable\nFailure policy: stop learned actions".into(),
-            |a| a.telemetry.overlay_text(),
-        ),
-    };
-    let text = format!("{tabs}\n\n{body}");
-    for mut panel in &mut panels {
-        set_text_if_changed(&mut panel, &text);
-    }
-}
-
-fn sync_fvr05_bottom_overlay_toolbar(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    mut panels: bevy::prelude::Query<&mut Text, With<Fvr05ProductionBottomOverlayToolbar>>,
-) {
-    if !ux.debug_mode || !ux.settings.show_overlays || !ux.is_changed() {
-        return;
-    }
-    let labels: Vec<_> = Fvr05ProductionOverlayKind::all()
-        .iter()
-        .map(|k| format!("{}={}", k.label(), if ux.settings.enabled_overlays.contains(k) { "on" } else { "off" }))
-        .collect();
-    let split = labels.len().min(7);
-    let text = format!(
-        "OVERLAYS\n{}\n{}\nkeys: Shift+1 terrain resources, Shift+2 terrain danger, Shift+3 or C chunk boundaries",
-        labels[..split].join(" | "),
-        labels[split..].join(" | ")
-    );
-    for mut panel in &mut panels {
-        set_text_if_changed(&mut panel, &text);
-    }
-}
-
-fn sync_fvr05_footer_status_bar(
-    ux: Res<Fvr05ProductionUxStateResource>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    mut bars: bevy::prelude::Query<&mut Text, With<Fvr05ProductionFooterStatusBar>>,
-) {
-    if !ux.debug_mode
-        || !(ux.settings.show_menu || ux.settings.show_settings || ux.settings.show_overlays)
-        || (!ux.is_changed() && !scene.is_changed())
-    {
-        return;
-    }
-    let text = format!(
-        "Select LMB | Camera O orbit / I iso / F follow | startup chunks {} | LOD {} | mesher {} {:.2}x | estimated resident bytes {} | backend {} | config {} | sim signature {}",
-        scene.visible_chunk_count, scene.creature_lod.label(), scene.mesh_stats.mode.label(),
-        scene.mesh_stats.face_reduction_ratio, scene.estimated_resident_bytes, ux.selected_backend,
-        ux.ui_settings_path.display(), scene.stable_sim_signature()
-    );
-    for mut bar in &mut bars {
-        set_text_if_changed(&mut bar, &text);
     }
 }
 
@@ -5991,7 +5091,6 @@ fn request_fvr03_recorded_screenshot(
     if let Some(c) = conversation.as_mut() {
         match capture.fvr05_capture_index {
             4 => c.prepare_recorded_speech_capture(),
-            5 => c.prepare_recorded_lineage_capture(),
             _ => c.clear_recorded_capture(),
         }
     }
@@ -6023,16 +5122,7 @@ fn save_recorded_screenshot(
 }
 
 fn fvr05_screenshot_step(index: usize) -> Option<(&'static str, Fvr05ProductionInspectorTab)> {
-    use Fvr05ProductionInspectorTab::*;
-    match index {
-        0 => Some(("fvr05_gpu_panel", GpuRuntime)),
-        1 => Some(("fvr05_menu_settings_creature", Creature)),
-        2 => Some(("fvr05_tile_inspector", Tile)),
-        3 => Some(("fvr05_world_inspector", World)),
-        4 => Some(("m14_player_speech", Creature)),
-        5 => Some(("m14_lineage_library", Creature)),
-        _ => None,
-    }
+    (index == 4).then_some(("m14_player_speech", Fvr05ProductionInspectorTab::Creature))
 }
 
 fn fvr03_material_kind(material: ProceduralTerrainMaterial, tile: VoxelTileCoord) -> Fvr03ProductionVoxelMaterialKind {
@@ -6099,9 +5189,6 @@ fn write_fvr03_performance_artifact(
         "creature_part_entity_count": scene.creature_part_entity_count, "creature_join_cover_count": scene.creature_join_cover_count,
         "creature_part_family_count": scene.creature_part_family_count, "creature_mixed_assembly_count": scene.creature_mixed_assembly_count,
         "creature_shared_mesh_handle_count": scene.creature_shared_mesh_handle_count,
-        "production_dressing_count": scene.production_dressing_count, "production_vfx_marker_count": scene.production_vfx_marker_count,
-        "production_gpu_vfx_emitter_count": scene.production_gpu_vfx_emitter_count, "production_vfx_budget_state": scene.production_vfx_budget_state,
-        "production_visuals_display_only": scene.production_visuals_display_only,
         "estimated_resident_bytes": scene.estimated_resident_bytes, "measured_fps": measured_fps,
         "measured_frame_count": measured_frame_count, "measured_seconds": measured_seconds, "performance_claim_status": status
     });
@@ -6321,22 +5408,8 @@ mod tests {
                 },
                 Fvr04ProductionRuntimeSceneRoot,
             ));
-            w.spawn((
-                Fvr07ProductionGpuVfxMarker {
-                    kind: Fvr07ProductionVfxKind::SporeDrift,
-                    tile: None,
-                    stable_id: None,
-                    display_only: true,
-                    budget_state: "t",
-                    base_translation: Vec3::ZERO,
-                    base_scale: Vec3::ONE,
-                    phase: 0.0,
-                },
-                Fvr04ProductionRuntimeSceneRoot,
-            ));
             despawn_fvr04_runtime_scene(&mut w);
             assert_eq!(w.query::<&ProductionCreatureAssemblyRoot>().iter(&w).count(), 0);
-            assert_eq!(w.query::<&Fvr07ProductionGpuVfxMarker>().iter(&w).count(), 0);
         }
     }
 

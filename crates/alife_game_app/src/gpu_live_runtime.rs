@@ -1809,16 +1809,6 @@ impl GpuLiveRuntimeConstructionOptions {
         }
     }
 
-    const fn benchmark(homeostatic_parameters: HomeostaticParameters) -> Self {
-        Self {
-            homeostatic_parameters,
-            schedule_sleep: false,
-            observe_sidecars: false,
-            cognitive_work_cost_policy: CognitiveWorkCostPolicy::disabled(),
-            ..Self::production()
-        }
-    }
-
     const fn causal_acceptance() -> Self {
         Self {
             audited_cognition: true,
@@ -1996,26 +1986,6 @@ impl GpuLiveCheckpointDurability {
             self.durable_manifest.reclaim_owned_after_publish(&self.store, &prior, &self.published);
         }
         self.durable_reference().map(Some)
-    }
-
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    fn refresh_published(&mut self, expected_digest: &str) -> Result<DurableGpuCheckpointRef, GameAppShellError> {
-        let published = self.durable_manifest.load()?;
-        if published.digest.as_str() != expected_digest {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: format!(
-                    "curated founder publication reload digest differs from verified result: expected {expected_digest}, actual {}",
-                    published.digest.as_str()
-                ),
-            });
-        }
-        let count = self.durable_manifest.published_journal_len(&published)?;
-        if published.digest != self.published.digest {
-            self.pending_restore = Default::default();
-        }
-        self.published = published;
-        self.sleep_journal_entry_count = count;
-        self.durable_reference()
     }
 }
 
@@ -4222,35 +4192,6 @@ impl GpuLiveBrainRuntime {
         )
     }
 
-    /// Explicit training host over the same world, admission and archival path.
-    #[cfg(feature = "hot-weight-workbench")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_profiled_foundation_training(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        sensor_profile: SensorProfile,
-        archive_config: LineageLibraryConfig,
-        source_run_id: impl Into<String>,
-        learned_capture_policy: ArchiveLearnedCapturePolicy,
-        sampling: alife_gpu_backend::GpuTrainingSamplingConfig,
-    ) -> Result<Self, GameAppShellError> {
-        sampling.validate()?;
-        let mut options = GpuLiveRuntimeConstructionOptions::production();
-        options.training_sampling = Some(sampling);
-        let library = LineageLibrary::open(archive_config)?;
-        Self::new_profiled_with_parameters_and_archive(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            sensor_profile,
-            options,
-            Some((library, source_run_id.into(), learned_capture_policy)),
-        )
-    }
-
     /// Only complete successful staged world ticks are exposed. Drain between ticks.
     #[cfg(feature = "hot-weight-workbench")]
     pub fn take_foundation_training_steps(&mut self) -> Vec<FoundationTrainingStep> {
@@ -4326,57 +4267,6 @@ impl GpuLiveBrainRuntime {
     #[cfg(feature = "hot-weight-workbench")]
     pub fn clear_foundation_demonstrator(&mut self) {
         self.training.demonstrator = None;
-    }
-
-    pub(crate) fn new_benchmark_profiled(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        sensor_profile: SensorProfile,
-    ) -> Result<Self, GameAppShellError> {
-        let mut parameters = HomeostaticParameters::reference();
-        parameters.hunger_drift_per_update = 0.0;
-        parameters.fatigue_drift_per_update = 0.0;
-        parameters.loneliness_drift_per_update = 0.0;
-        parameters.curiosity_drift_per_update = 0.0;
-        parameters.reproductive_drift_per_update = 0.0;
-        parameters.brain_atp_drain_per_update = 0.0;
-        parameters.sleep_pressure_drift_per_update = 0.0;
-        parameters.catatonia_brain_atp_threshold = 0.0;
-        parameters.fatigue_sleep_threshold = 1.0;
-        parameters.sleep_pressure_threshold = 1.0;
-        parameters.pain_frustration_threshold = 1.0;
-        parameters.validate_contract()?;
-        Self::new_profiled_with_parameters(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            sensor_profile,
-            GpuLiveRuntimeConstructionOptions::benchmark(parameters),
-        )
-    }
-
-    /// Runs the production neural, memory, action, learning, and work-cost path
-    /// as one fixed continuous-wake lab protocol. Natural ATP/sleep behavior is
-    /// proven separately by Slice D; this profile prevents sleep from
-    /// interrupting an acceptance run's exact sealed causal transactions.
-    pub(crate) fn new_causal_acceptance_profiled(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        sensor_profile: SensorProfile,
-    ) -> Result<Self, GameAppShellError> {
-        Self::new_profiled_with_parameters(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            sensor_profile,
-            GpuLiveRuntimeConstructionOptions::causal_acceptance(),
-        )
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -4588,72 +4478,6 @@ impl GpuLiveBrainRuntime {
         options.audited_cognition = true;
         options.preserve_disabled_prior_resume = true;
         Self::restore_loaded_save_with_options(backend, manifest, loaded, seed, BrainScaleTier::Standard2048, options)
-    }
-
-    /// Restores a sealed simulator branch for new on-policy training attempts.
-    /// All cognitive/biological state follows the ordinary exact restore path.
-    #[cfg(feature = "hot-weight-workbench")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn restore_foundation_rehearsal(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        store: &GpuCheckpointAssetStore,
-        manifest: &AssetManifest,
-        checkpoints: &[GpuBrainSaveState],
-        sampling: alife_gpu_backend::GpuTrainingSamplingConfig,
-    ) -> Result<Self, GameAppShellError> {
-        sampling.validate()?;
-        if sampling.demonstrator.is_some() || checkpoints.iter().any(|state| state.pending_eligibility.is_some()) {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-        }
-        let mut options = GpuLiveRuntimeConstructionOptions::production();
-        options.training_sampling = Some(sampling);
-        options.audited_cognition = true;
-        Self::restore_with_checkpoint_options(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            store,
-            manifest,
-            checkpoints,
-            options,
-        )
-    }
-
-    /// Frozen-head observation preserves disabled provider history without delivering it.
-    #[cfg(feature = "hot-weight-workbench")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn restore_foundation_observation(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        store: &GpuCheckpointAssetStore,
-        manifest: &AssetManifest,
-        checkpoints: &[GpuBrainSaveState],
-        sampling: alife_gpu_backend::GpuTrainingSamplingConfig,
-    ) -> Result<Self, GameAppShellError> {
-        sampling.validate()?;
-        if sampling.demonstrator.is_some() || checkpoints.iter().any(|state| state.pending_eligibility.is_some()) {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-        }
-        let mut options = GpuLiveRuntimeConstructionOptions::production();
-        options.training_sampling = Some(sampling);
-        options.audited_cognition = true;
-        options.preserve_disabled_prior_resume = true;
-        Self::restore_with_checkpoint_options(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            store,
-            manifest,
-            checkpoints,
-            options,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6498,57 +6322,6 @@ impl GpuLiveBrainRuntime {
 
     pub(crate) fn last_sealed_patches(&self) -> &[ExperiencePatch] {
         &self.last_sealed_patches
-    }
-
-    /// Switches an explicit no-sleep benchmark fixture from its populated
-    /// stimulus phase to an isolated phase. The world still owns the resulting
-    /// unscored candidate set; this method never supplies a score or action.
-    pub(crate) fn enter_isolated_benchmark_phase(&mut self) -> Result<(), GameAppShellError> {
-        if self.schedule_sleep {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame.into());
-        }
-        let mut agent_ordinal = 0_u32;
-        let mut stimulus_ordinal = 0_u32;
-        for object in self.world.object_snapshots() {
-            let position = if object.organism_id.is_some() {
-                let position = Vec3f::new(agent_ordinal as f32 * 1_024.0, 0.0, 0.0);
-                agent_ordinal = agent_ordinal.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                position
-            } else {
-                let position = Vec3f::new(-1_000_000.0 - stimulus_ordinal as f32 * 1_024.0, 0.0, 0.0);
-                stimulus_ordinal = stimulus_ordinal.checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                position
-            };
-            self.world.editor_move_object(object.id, position)?;
-        }
-        Ok(())
-    }
-
-    /// Resets the one populated benchmark observer after warmup and creates a
-    /// fresh ordinary food object, so measured causal work cannot depend on a
-    /// stimulus consumed during the unmeasured phase.
-    pub(crate) fn prepare_measured_benchmark_phase(&mut self) -> Result<(), GameAppShellError> {
-        if self.schedule_sleep {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame.into());
-        }
-        let observer_entity = self
-            .world
-            .organism_entity_ids()
-            .into_iter()
-            .find_map(|(organism_id, entity_id)| (organism_id == OrganismId(1)).then_some(entity_id))
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        self.world.editor_move_object(observer_entity, Vec3f::ZERO)?;
-        self.world.editor_spawn_object(WorldEditorSpawnSpec {
-            label: "benchmark-measured-food".to_string(),
-            kind: WorldObjectKind::Food,
-            organism_id: None,
-            position: Vec3f::new(1.5, 0.0, 0.0),
-            nutrition: 0.2,
-            hazard_pain: 0.0,
-            radius: 0.2,
-            token_id: None,
-        })?;
-        Ok(())
     }
 
     /// Engine-neutral world snapshot paired with an explicit GPU checkpoint.
@@ -8530,40 +8303,6 @@ impl GpuLiveBrainRuntime {
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)
     }
 
-    /// The soak and timestamp benchmark rotate test objects without a food
-    /// supply. Refill low reserves outside the measured dispatch. Brain ATP,
-    /// sleep, and each protocol's work accounting stay under runtime control.
-    pub(crate) fn replenish_lab_energy(&mut self) -> Result<(), ScaffoldContractError> {
-        for &raw in self.handles.keys() {
-            let id = OrganismId(raw);
-            let record = self.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            if record.biochemistry().body.energy < 0.25 {
-                self.world.apply_organism_chemical_overrides(
-                    id,
-                    &alife_core::ChemicalOverrides { energy: Some(0.75), ..Default::default() },
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Slice A holds the organism awake to compare sealed neural transactions.
-    /// Supply energy between ticks, leaving each tick's work and debit intact.
-    /// Gameplay and the natural sleep protocol never use this intervention.
-    pub(crate) fn prepare_fixed_waking_probe(
-        &mut self,
-        organism_id: OrganismId,
-        birth_energy: f32,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.world.tick() != Tick::ZERO {
-            self.world.apply_organism_chemical_overrides(
-                organism_id,
-                &alife_core::ChemicalOverrides { energy: Some(birth_energy), ..Default::default() },
-            )?;
-        }
-        self.evidence_set_homeostasis(organism_id, HomeostaticSnapshot::baseline(self.world.tick()))
-    }
-
     pub(crate) fn evidence_set_homeostasis(
         &mut self,
         organism_id: OrganismId,
@@ -8579,19 +8318,6 @@ impl GpuLiveBrainRuntime {
         self.world.apply_homeostasis_for_evidence(organism_id, homeostasis)?;
         resident.homeostasis = homeostasis;
         Ok(())
-    }
-
-    /// Offline acceptance access to the exact world owned by this runtime.
-    /// Production gameplay never routes neural scores through this boundary.
-    pub(crate) const fn evidence_world(&self) -> &HeadlessWorld {
-        &self.world
-    }
-
-    /// Offline challenge-world mutation between sealed ticks. This cannot
-    /// mutate candidates or outcomes during an active neural transaction.
-    #[cfg(feature = "gpu-tests")]
-    pub(crate) fn evidence_world_mut(&mut self) -> &mut HeadlessWorld {
-        &mut self.world
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -9042,25 +8768,6 @@ pub(crate) fn compile_gpu_components_from_genome(
         }
     }
     Ok((phenotype, compiler_inputs))
-}
-
-/// Derive evidence from the same world record and compiler used at admission.
-pub(crate) fn registered_birth_components(
-    world: &HeadlessWorld,
-    organism_id: OrganismId,
-    brain_class: BrainScaleTier,
-    sensor_profile: SensorProfile,
-) -> Result<(alife_core::BrainPhenotype, BrainGenome, DevelopmentState), ScaffoldContractError> {
-    let record = world.organism_registry().get(organism_id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-    let plan = resident_authority_plan_from_record(
-        record,
-        organism_id,
-        record.world_entity_id(),
-        world.tick(),
-        brain_class,
-        sensor_profile,
-    )?;
-    Ok((plan.phenotype, plan.genome, plan.development))
 }
 
 // Only low-level compiler and legacy migration probes use a standalone scaffold.

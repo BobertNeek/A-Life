@@ -2156,11 +2156,6 @@ impl HeadlessWorld {
         self.try_advance_tick_with_body_events(&BTreeMap::new())
     }
 
-    #[cfg(test)]
-    fn tick_needs_rollback_guard(&self) -> bool {
-        self.tick_needs_rollback_guard_for_events(&BTreeMap::new())
-    }
-
     fn tick_needs_rollback_guard_for_events(&self, body_events: &BTreeMap<u64, BodyEventDelta>) -> bool {
         let next_tick = Tick::new(self.tick.raw().saturating_add(1));
         let due_birth = self.organism_registry.iter().any(|record| {
