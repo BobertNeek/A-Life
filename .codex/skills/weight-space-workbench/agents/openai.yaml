@@ -1,0 +1,4 @@
+interface:
+  display_name: "Trace and Edit N2048 Brain Circuits"
+  short_description: "Diagnose behavior, test weight edits and verify cold exports"
+  default_prompt: "Use $weight-space-workbench to trace this behavior, test a minimal circuit change and compare it with the original checkpoint."

@@ -11,6 +11,14 @@ Use the lab's `lab_gpu_access.lab_gpu()` when sharing the Windows adapter. Respe
 - Check capabilities and actual admitted slots. For R rooms fitting the device, pack at most `floor(admitted_slots / R)` candidates per wave, 256 per call. Allow for the second backend opened by PPO. Measure memory before adding workers.
 - Budget **128 MiB per complete JSON response**, including all waves. Measure serialized bytes for representative full-length single pairs with identical flags. A starting cap for rooms times candidates is `floor(96 * 1024**2 / largest_sample_bytes)`. Recheck after changing traces, rooms or horizons. On response capacity errors split read-only evaluations from the same cut, retaining IDs. If one pair exceeds the limit, reduce optional traces or report the limit. Never retry a mutation blindly.
 
+### Verify reuse and size a wave
+
+Capture the room families before changing revision. A reset restores weights but advances the revision. Check `pinned_same_slot`, `reused_source_slots_across_cuts` and the submission telemetry on the calls that should reuse state. If they disagree with expectations, inspect the cut, genetic changes and scratchpad settings before adding workers.
+
+For example, 64 admitted slots and six rooms allow ten candidates in one wave. With a largest sampled response of 2 MiB per room and candidate, the 96 MiB target allows only 48 pairs across the entire call. Send eight candidates, retain their IDs, then send the rest from the same cut. If the room set itself exceeds the admitted slots, split it into compatible groups. Keep the same controls in comparisons and account for any repeated rooms.
+
+Run previously failing cases early to reject regressions cheaply. Include the long horizons and held-out rooms before claiming a gain. Keep fast rejection separate from the full qualification run.
+
 ## Parallel work
 
 Reuse captured traces for CPU fitting. Isolate outputs, bound CPU threads and verify combined edits on GPU. Use additional agents or paid runtimes only within scope.

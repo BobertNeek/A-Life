@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build and Query Knowledge Graphs"
+  short_description: "Map dependencies and concepts across code and documents"
+  default_prompt: "Use $graphify to trace this path, check the graph against source and flag inferred links."

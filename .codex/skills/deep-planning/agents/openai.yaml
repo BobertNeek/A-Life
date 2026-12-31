@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deep Planning with Cross-Domain Metaphors"
+  short_description: "Break design fixation with an isolated expert from another field"
+  default_prompt: "Use $deep-planning to reframe this bottleneck in another field, question it in fresh context, and translate the best mechanism into a testable plan."
