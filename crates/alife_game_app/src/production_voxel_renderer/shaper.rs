@@ -5,6 +5,7 @@ use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use landing::Landing;
 use std::{collections::VecDeque, sync::Arc};
 
+mod impacts;
 mod landing;
 mod models;
 pub(super) mod notice;
@@ -297,6 +298,7 @@ impl Default for Tray {
 
 pub(super) fn install(app: &mut App) {
     models::install(app);
+    app.init_resource::<impacts::Bursts>().add_systems(PostUpdate, impacts::animate);
     app.init_resource::<Tray>()
         .add_systems(Update, notice::fade.after(edit))
         .add_systems(Update, interrupt.after(notice::fade).before(PresentationSet::RootReaders).run_if(station_open))
@@ -1527,6 +1529,7 @@ fn path_noop(reason: &str) -> bool {
 fn edit(
     mut commands: Commands,
     mut t: ResMut<Tray>,
+    mut impacts: ResMut<impacts::Bursts>,
     schedule: Option<Res<BrainTickSchedule>>,
     runtime: Option<NonSendMut<BrainRuntime>>,
     mut frame: Option<ResMut<PresentationFrames>>,
@@ -1559,9 +1562,13 @@ fn edit(
         );
         let planting =
             if let Shape::Grow { center, radius, erase: false, .. } = &a { Some((*center, *radius)) } else { None };
+        let contact = impacts::contact(&a);
         match rt.shape_island(a) {
             Ok(old) => {
                 t.status.clear();
+                if let Some(hit) = contact {
+                    impacts.commit(hit, rt.world());
+                }
                 if let Some(area) = planting {
                     let v = rt.world().village_snapshot();
                     let tending = t.tending.get_or_insert_default();
@@ -1635,4 +1642,98 @@ fn edit(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Isolated hidden Vulkan window. Set ALIFE_BACKGROUND_RENDER=1 and ALIFE_RENDER_BENCHMARK_PATH."]
+fn render_sculpt_and_construction() {
+    use crate::{default_environment_manifest_path, FrontendProfileId, ProductionWorldSource, VoxelLaunchConfig};
+    assert_eq!(std::env::var("ALIFE_BACKGROUND_RENDER").as_deref(), Ok("1"));
+    assert!(renderer_benchmark::enabled());
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(scratch.path().join("profile")).unwrap();
+    let mut launch =
+        VoxelLaunchConfig::from_manifest(default_environment_manifest_path(), None, FrontendProfileId::Balanced1080p)
+            .unwrap();
+    launch.ui_settings_path = Some(scratch.path().join("profile/ui.json"));
+    launch.world_source = ProductionWorldSource::NewGame { seed: 240826 };
+    assert!(launch.canonical_new_game_save_path().unwrap().starts_with(scratch.path()));
+    launch.smoke_seconds = Some(55);
+    launch.require_gpu = true;
+    launch.record_performance = true;
+    launch.run_mode = Some(crate::ProductionRunMode::OneX);
+    launch.resolution = (1280, 720);
+    let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    app.world_mut().resource_mut::<super::CreatureFollow>().enabled = false;
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut start, mut step) = (None, 0);
+    let (mut wet, mut particles, mut building) = (false, false, false);
+    let complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = complete.clone();
+    app.add_systems(
+        Update,
+        (move |ecs: &mut World| {
+            if !ecs.contains_resource::<renderer_benchmark::WorldVisible>()
+                || flag.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return;
+            }
+            let now = ecs.resource::<Time<Real>>().elapsed_secs();
+            let elapsed = now - *start.get_or_insert(now);
+            particles |= ecs.query::<&impacts::Chip>().iter(ecs).next().is_some();
+            let world = ecs.get_non_send::<BrainRuntime>().unwrap().runtime.world();
+            let village = world.village_snapshot();
+            wet |= !village.water.depth.is_empty();
+            building |= !village.forming.is_empty();
+            if wet && particles && building {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            if step >= 3 || elapsed < step as f32 * 1.4 + 0.4 {
+                return;
+            }
+            let center = [97., 195.];
+            let level = world.terrain().unwrap().surface().bed_height(center[0], center[1]).unwrap();
+            let paint =
+                |tool, strength, target| Shape::Paint { tool, center, radius: 2.7, strength, softness: 0.65, target };
+            let action = match step {
+                0 => paint(Brush::Level, 1., level - 1.45),
+                1 => paint(Brush::Water, 1.25, 0.),
+                2 => {
+                    let piece = (0..80)
+                        .find_map(|i| {
+                            let q = Piece {
+                                kind: "woven_nest_bed".into(),
+                                x: 101. + (i % 8) as f32,
+                                z: 193. + (i / 8) as f32,
+                                yaw: 0.,
+                                scale: 1.,
+                                born: 0,
+                            };
+                            world.preview_piece(&q, None).is_ok().then_some(q)
+                        })
+                        .unwrap();
+                    Shape::Place(piece, None)
+                }
+                _ => unreachable!(),
+            };
+            // Hidden windows have no focus. Submit the brush through the real
+            // edit system after the input systems have cleared desktop gestures.
+            ecs.resource_mut::<Tray>().pending = Some(action);
+            ecs.run_system_once(edit).unwrap();
+            let after = ecs.get_non_send::<BrainRuntime>().unwrap().runtime.world().village_snapshot();
+            assert_ne!(after.revision, village.revision, "edit {step} rejected: {}", ecs.resource::<Tray>().status);
+            eprintln!(
+                "edit {step} water={} forming={} chips={particles}",
+                after.water.depth.len(),
+                after.forming.len()
+            );
+            step += 1;
+        })
+        .after(PresentationSet::Input)
+        .before(PresentationSet::LiveGpuTick),
+    );
+    assert_eq!(app.run(), bevy::app::AppExit::Success);
+    assert!(complete.load(std::sync::atomic::Ordering::Relaxed), "missing water, particles or construction");
 }

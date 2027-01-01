@@ -73,7 +73,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let heat = 1.0-smoothstep(0.03,0.20,abs(kiln));
     let pull = 1.0-smoothstep(0.5,0.70,t);
     let ridge = 0.074*sin(q.x*2.65+q.y*2.27+13.0*t) + 0.049*cos(q.y*3.85-q.x*2.12-17.0*t);
-    let below = 1.36*t+0.026-(y+ridge*pull);
+    // Stagger neighbouring blocks within a course. The small reveal
+    // offsets die out before the firing front reaches the finished roof.
+    let course = floor(max(p.y,0.0)*3.4);
+    let block = floor((p.x+p.z)*1.55+0.5*course);
+    let order = fract(sin(block*31.27+course*11.39)*4375.17);
+    let joint = 1.0-smoothstep(0.0,0.08,fract(max(p.y,0.0)*3.4));
+    let below = 1.47*t+0.026-(y+0.48*ridge*pull+0.082*order*pull);
     let lip = 1.0-smoothstep(0.01,0.108,below);
     let raw = p.y*32.0+2.7*sin(2.2*p.x+1.74*p.z-t*7.4)+1.36*cos(p.z*4.3-t*5.2);
     let detail = 1.0-smoothstep(0.7,3.1,fwidth(raw));
@@ -81,7 +87,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let dust = sin(p.z*75.0+p.y*58.0)*sin(p.x*102.0-p.y*87.0)*detail;
     let variegation = 0.50+0.13*stroke+0.26*sin(y*8.1+3.7*q.x+1.7*q.y);
     let clay = mix(vec3(0.148,0.032,0.016),vec3(0.405,0.108,0.042),variegation);
-    let wet = clay*(1.0+0.092*dust)*mix(0.62,1.0,smoothstep(0.0,0.23,y));
+    let wet = clay*(1.0-0.22*joint*pull)*(1.0+0.092*dust)*mix(0.62,1.0,smoothstep(0.0,0.23,y));
     let tint = mix(wet,surface.material.base_color.rgb,dry);
     surface.material.base_color = vec4(tint,surface.material.base_color.a);
     surface.material.perceptual_roughness = mix(0.47+0.057*stroke,surface.material.perceptual_roughness,dry);

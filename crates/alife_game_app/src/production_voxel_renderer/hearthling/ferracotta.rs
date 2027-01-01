@@ -1,6 +1,7 @@
 //! Saved visual families follow the authoritative organism and movement state.
 use std::sync::Arc;
 pub(in crate::production_voxel_renderer) mod birth;
+mod gestures;
 pub(in crate::production_voxel_renderer) mod kiln;
 mod muzzle;
 mod stride;
@@ -143,6 +144,13 @@ pub(super) fn install(app: &mut App) {
     kiln::install(app);
     birth::install(app);
     muzzle::install(app);
+    app.add_systems(
+        PostUpdate,
+        gestures::hold
+            .after(hand_contact)
+            .after(live_food_projection::align_carried_care_objects)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
     app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation))
         .add_systems(
             PostUpdate,
@@ -588,7 +596,8 @@ fn project(
             v.motion.authored_stride = stride::authored_stride(&skin.blueprint).map(|d| d * next.visual_scale);
         }
         next.expression = expression(marker.expression);
-        next.gaze = Vec2::new(v.motion.head_yaw().clamp(-1., 1.), 0.);
+        next.gaze = Vec2::ZERO;
+        next.head_turn = gestures::eye_joint(&skin.blueprint).map(|joint| (joint, v.motion.glance() * 0.24));
         let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
         next.target = rig.filter(|_| led).and_then(|r| r.last_pose.as_ref()).and_then(raised_wrist);
         next.grip = if v.carrying || led { 1. } else { 0. };
@@ -619,6 +628,7 @@ fn project(
         next.yawn = v.body_language.yawn_arc_for(marker.animation);
         next.body_offset = body_offset;
         next.body_rotation = body_rotation;
+        gestures::apply(&v, &mut next, rig.filter(|_| !swapped).and_then(|r| r.last_pose.as_ref()), led);
         driver.set_if_neq(next);
         tier.set_if_neq(match marker.lod {
             CreatureLod::FullVoxel => RenderTier::Auto,

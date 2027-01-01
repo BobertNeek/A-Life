@@ -16,6 +16,8 @@ struct WindUniform {
     sunlight: vec4<f32>,
     garden: vec4<f32>,
     edits: vec4<f32>,
+    trail: vec4<f32>,
+    season: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> wind: WindUniform;
@@ -25,6 +27,7 @@ struct WindUniform {
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var pigment_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var garden_cover: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var garden_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var tracks: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var edit_mask: texture_2d<f32>;
 
 // Both representations use the planted root, even for an overhanging crown.
@@ -134,7 +137,14 @@ fn vertex(raw: Vertex) -> VertexOutput {
         }
         let tuft = sin(dot(root, vec2(1.68, 0.74))) * sin(dot(root, vec2(-0.54, 2.34)));
         let density = smoothstep(0.65, 0.98, bed.b) * growth * smoothstep(0.06, 0.64, openness);
-        height = density * fade * (vigor.x + vigor.y * tuft);
+        let contact_uv = (root - wind.trail.xy)*wind.trail.z;
+        var pressure = vec4(0.0);
+        if wind.trail.z > 0.0 && all(abs(contact_uv-0.5)<vec2(0.5)) {
+            let track = textureSampleLevel(tracks,garden_sampler,contact_uv,0.0);
+            pressure = vec4((track.rg*255.0-128.0)/127.0,track.ba);
+        }
+        height = density * fade * (vigor.x + vigor.y * tuft)
+            * (1.0-0.84*pressure.z)*(1.0-0.6*pressure.w);
         if height < 0.09 {
             out.position = vec4(0.0,0.0,-1.0,1.0);
             return out;
@@ -165,7 +175,7 @@ fn vertex(raw: Vertex) -> VertexOutput {
 }
             }
         }
-        let horizontal = mix(root, position.xz, span);
+        let horizontal = mix(root, position.xz, span) + pressure.xy*clamp(lift,0.0,0.36)*0.82;
         position = vec4(horizontal.x, bed_y - 0.026 + lift*height, horizontal.y, 1.0);
 @if(VERTEX_COLORS) {
         anchor = in.color.a * height * mix(0.63,0.88,shade);
@@ -456,10 +466,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let n = normalize(in.world_normal);
         let exposed = smoothstep(-0.3, 0.94, dot(n, light));
         let summer = mix(vec3(0.51,0.72,0.78), vec3(1.02,1.04,0.65), exposed);
-        let pigment_color = dye * mix(vec3(1.0), summer, green);
+        let warm = wind.season.y * (0.76 + 0.24*sin(dot(in.world_position.xz,vec2(0.26,0.41))));
+        let autumn = vec3(dye.g*1.48,dye.g*0.57,dye.b*0.40);
+        let pigment_color = mix(dye,autumn,green*warm) * mix(vec3(1.0), summer, green)
+            * (vec3(1.0)+wind.season.x*vec3(0.09,0.13,0.02)-wind.season.z*vec3(0.07,0.21,0.04));
         surface.material.base_color = vec4(pigment_color, surface.material.base_color.a);
         let wax = smoothstep(0.010, 0.18, max(dye.r, dye.g));
         surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.57, 0.42*wax);
+        let beads = smoothstep(0.88,1.0,sin(in.world_position.y*83.0+in.world_position.x*59.0)
+            *cos(in.world_position.z*72.0))*wind.season.w*green;
+        surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,0.13,beads);
         let grazing = 1.0 - abs(dot(surface.N, ray));
         let veins = mix(0.57, 1.26, wax);
         scatter += wind.sunlight.w * veins * (0.047 + 0.092 * exposed

@@ -238,7 +238,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
         materials::enable_hdr(&mut em);
     }
     let gfx = world.get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>();
-    let optics = illumination::IslandLight::new(
+    let mut optics = illumination::IslandLight::new(
         gfx.map_or(0.65, |g| g.ao_strength),
         gfx.is_none_or(|g| g.contact_shadows_enabled),
         light.lux,
@@ -246,6 +246,15 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
         world.get_resource::<water_surface::BakedWater>(),
     );
     let (fog_tier, effects_tier) = gfx.map_or((Q::Medium, Q::High), |g| (g.atmospheric_fog, g.effects_quality));
+    let strength = match (fog_tier, effects_tier) {
+        (Q::High, Q::High) => 1.,
+        (Q::High | Q::Medium, Q::Medium | Q::High) => 0.6,
+        _ => 0.,
+    };
+    optics.shafts = light
+        .position
+        .normalize()
+        .extend(strength * light.daylight * (1. - weather.rain()) * (0.64 + 0.36 * weather.mist()));
     for mut setting in world.query::<&mut illumination::IslandLight>().iter_mut(world) {
         setting.set_if_neq(optics);
     }

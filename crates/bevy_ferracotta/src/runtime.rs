@@ -119,6 +119,9 @@ pub struct CreatureAnimationDriver {
     /// Optional visual inputs. None of them changes gameplay.
     pub expression: CreatureExpression,
     pub gaze: Vec2,
+    /// Optional host turn in radians around a procedural spine node. Authored
+    /// skeletons keep their clip palette. No blueprint or clip data is edited.
+    pub head_turn: Option<(usize, f32)>,
     pub grip: f32,
     pub foot_rotation: Quat,
     pub target: Option<Vec3>,
@@ -148,6 +151,7 @@ impl Default for CreatureAnimationDriver {
         Self {
             expression: CreatureExpression::Neutral,
             gaze: Vec2::ZERO,
+            head_turn: None,
             grip: 0.0,
             foot_rotation: Quat::IDENTITY,
             target: None,

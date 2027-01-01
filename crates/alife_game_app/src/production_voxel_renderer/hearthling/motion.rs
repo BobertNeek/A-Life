@@ -45,6 +45,10 @@ pub(super) struct Locomotion {
     sampled: Vec2,
     turn_speed: f32,
     gaze_speed: f32,
+    // Two response times turn changes in speed into a short lean and recovery.
+    drive: f32,
+    balance: f32,
+    eyes: f32,
     shown: Pose,
     phase: f32,
     running: bool,
@@ -77,6 +81,12 @@ impl HearthlingVisual {
             scale,
             self.carrying,
         );
+        if !motion.held && dt > 0. && !step.reset {
+            let speed = if motion.pivot { 0. } else { motion.speed.min(1.6) };
+            let signed = if motion.backing { -speed } else { speed };
+            motion.drive += (signed - motion.drive) * (1. - (-dt * 18.).exp());
+            motion.balance += (motion.drive - motion.balance) * (1. - (-dt * 5.).exp());
+        }
         if transform.translation.xz() != motion.shown.at {
             transform.translation.x = motion.shown.at.x;
             transform.translation.z = motion.shown.at.y;
@@ -106,8 +116,16 @@ impl HearthlingVisual {
 }
 
 impl Locomotion {
-    pub(super) fn head_yaw(&self) -> f32 {
-        self.shown.head
+    pub(super) fn gaze(&self) -> f32 {
+        -self.eyes.clamp(-1., 1.)
+    }
+    pub(super) fn glance(&self) -> f32 {
+        -self.shown.head.clamp(-1., 1.)
+    }
+    pub(super) fn weight_shift(&self) -> Quat {
+        let bank = (self.turn_speed * 0.026 * self.drive.abs()).clamp(-0.075, 0.075);
+        let lean = (0.036 * self.drive + 0.10 * (self.drive - self.balance)).clamp(-0.11, 0.11);
+        Quat::from_euler(EulerRot::YXZ, 0., lean, bank)
     }
     pub(super) fn stride_phase(&self) -> f32 {
         self.phase
@@ -131,6 +149,9 @@ impl Locomotion {
             self.sampled = target.at;
             self.turn_speed = 0.;
             self.gaze_speed = 0.;
+            self.drive = 0.;
+            self.balance = 0.;
+            self.eyes = target.head;
             self.shown = target;
             self.committed = target;
             self.stop();
@@ -141,7 +162,11 @@ impl Locomotion {
         }
         let yaw = shortest_turn(target.body - self.shown.body);
         self.shown.body += turn(yaw, &mut self.turn_speed, TURN_RATE, dt);
-        self.shown.head += turn(target.head - self.shown.head, &mut self.gaze_speed, GAZE_RATE, dt);
+        // A committed turn tells us where to look while the torso catches up.
+        // Use the same world-to-model yaw convention as body_rotation.
+        let aim = (target.head + yaw.clamp(-0.84, 0.84)).clamp(-1., 1.);
+        self.eyes += (aim - self.eyes) * (1. - (-dt * 36.).exp());
+        self.shown.head += turn(aim - self.shown.head, &mut self.gaze_speed, GAZE_RATE, dt);
         if step.changed {
             self.from = if target.at == self.committed.at { target.at } else { self.sampled };
         }
@@ -184,4 +209,20 @@ impl Locomotion {
             self.stop();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn eyes_lead_head_into_a_committed_turn_then_recenter() {
+    let mut motion = Locomotion::default();
+    let mut clock = crate::production_voxel_renderer::motion_clock::MotionClock::default();
+    let dt = 1. / 60.;
+    motion.advance(Pose::default(), clock.advance(0, dt, false), dt, false, 1., false);
+    let left = Pose { body: 0.8, ..Pose::default() };
+    motion.advance(left, clock.advance(1, dt, false), dt, false, 1., false);
+    assert!(motion.gaze() < motion.glance() && motion.glance() < 0.);
+    for _ in 0..100 {
+        motion.advance(left, clock.advance(1, dt, false), dt, false, 1., false);
+    }
+    assert!(motion.gaze().abs() < 0.001 && motion.glance().abs() < 0.001);
 }

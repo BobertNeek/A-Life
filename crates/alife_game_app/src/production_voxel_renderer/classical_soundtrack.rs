@@ -72,6 +72,44 @@ pub(crate) fn synthesize_movement(mood: SoundtrackMood) -> Arc<[f32]> {
     render_score(bpm, beats, &notes, seed, wet)
 }
 
+/// Short orchestral replies share a five-note scale with the island score.
+/// The two contours resolve differently so a family is recognizable even
+/// when the same theme is played by another section of the ensemble.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Occasion {
+    Reunion,
+    Alarm,
+    Birth,
+    Loss,
+}
+
+pub(super) fn phrase(event: Occasion, alternate: bool) -> Arc<[f32]> {
+    use Inst::*;
+    use Occasion::*;
+    let melody = if alternate { [69, 64, 67, 62] } else { [62, 69, 71, 74] };
+    let (lead, bass, bpm, contour) = match event {
+        Birth => (Celesta, 50, 108., melody),
+        Reunion => (Flute, 55, 100., [melody[0], melody[2], melody[1], melody[3]]),
+        Alarm => (StringsPizz, 47, 132., [59, 66, 62, 59]),
+        Loss => (StringsLegato, 43, 78., [melody[3] - 12, melody[2] - 12, melody[1] - 12, 50]),
+    };
+    let mut score = vec![(StringsLegato, 0.12, 3.3, bass, 0.40), (CelloPizz, 0., 1., bass, 0.56)];
+    for (i, note) in contour.into_iter().enumerate() {
+        let start = [0.23, 0.78, 1.27, 2.12][i];
+        score.push((lead, start, if i == 3 { 1.54 } else { 0.55 }, note, 0.71));
+        score.push((Harp, start + 0.09, 0.9, note - 12, 0.42));
+    }
+    let mut pcm = render_score(bpm, 6., &score, 0x4152, 0.24);
+    // The main movements loop. These cues instead need a quiet head and tail.
+    let n = pcm.len() / 2;
+    for (i, frame) in Arc::make_mut(&mut pcm).chunks_exact_mut(2).enumerate() {
+        let gain = (i as f32 / 400.).min(1.) * ((n - 1 - i) as f32 / 18000.).min(1.) * 0.68;
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+    pcm
+}
+
 fn render_score(bpm: f32, total_beats: f32, notes: &[Note], seed: u64, wet_mix: f32) -> Arc<[f32]> {
     let (sr, spb) = (SOUNDTRACK_SAMPLE_RATE_HZ as f32, 60.0 / bpm);
     let total = ((total_beats * spb * sr).round() as usize).max(1);

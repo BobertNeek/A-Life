@@ -10,6 +10,7 @@ import bevy_render::view::View;
 struct IslandLight {
     tuning: vec4<f32>,
     water_uv: vec4<f32>,
+    shafts: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> light: IslandLight;
 @group(0) @binding(4) var water_mask: texture_2d<f32>;
@@ -110,6 +111,28 @@ fn resolve_axis(a: vec3<f32>, center: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return delta * ((0.09 + 0.32*extremum) * min(1.0,limit/(0.5*amplitude+0.0001)));
 }
 
+// Integrate sky visibility toward the sun using the opaque depth buffer.
+// Occluders break up the shaft. No history buffer or full-resolution blur.
+fn light_shafts(pixel: vec2<f32>, depth: f32) -> f32 {
+    if light.shafts.w < 0.01 || view.clip_from_view[3].w == 1.0 || depth <= 0.0 { return 0.0; }
+    let sun = view.clip_from_world * vec4(light.shafts.xyz,0.0);
+    if sun.w < 0.32 { return 0.0; }
+    let viewport = view.main_pass_viewport;
+    let towards = (sun.xy/sun.w*vec2(0.5,-0.5)+0.5)*viewport.zw+viewport.xy-pixel;
+    let gate = 1.0-smoothstep(0.18,0.86,length(towards)/viewport.w);
+    if gate < 0.01 { return 0.0; }
+    let step_uv = towards*0.048;
+    var visible = 0.0;
+    for (var i=1; i<=8; i+=1) {
+        let at = pixel + step_uv*f32(i);
+        if any(at<viewport.xy) || any(at>=viewport.xy+viewport.zw) {break;}
+        let z = textureLoad(surface,vec2<i32>(at),0);
+        visible += select(0.0,1.0-0.07*f32(i),z<=0.0000001);
+    }
+    let dist = abs(eye_height(depth));
+    return visible * gate * smoothstep(1.2,16.0,dist) * light.shafts.w * 0.012;
+}
+
 @fragment
 fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let tuning = light.tuning;
@@ -188,5 +211,6 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let warmth = mix(-0.65 - 0.35*sun,1.0,amber);
     let neutral = min(graded.r,min(graded.g,graded.b));
     let tint = vec3(0.20,-0.0342142,-0.25) * neutral * warmth;
-    return vec4(graded*(1.0-shade) + tint*shade,scene.a);
+    let rays = vec3(1.0,0.79,0.48)*light_shafts(pos.xy,z);
+    return vec4(graded*(1.0-shade) + tint*shade + rays,scene.a);
 }

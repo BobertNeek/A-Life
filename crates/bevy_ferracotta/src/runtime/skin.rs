@@ -99,10 +99,16 @@ impl Skin {
         }
     }
 
-    pub fn spine(&self, pose: &SolvedCreaturePose, transforms: &mut Query<&mut Transform>) {
-        for ((e, p), bind) in self.bones.joints.iter().zip(&pose.spine_positions).zip(&self.rest) {
+    pub fn spine(
+        &self,
+        pose: &SolvedCreaturePose,
+        turn: Option<(usize, Quat)>,
+        transforms: &mut Query<&mut Transform>,
+    ) {
+        for (i, ((e, p), bind)) in self.bones.joints.iter().zip(&pose.spine_positions).zip(&self.rest).enumerate() {
             if let Ok(mut tf) = transforms.get_mut(*e) {
-                tf.set_if_neq(Transform::from_translation(Vec3::from_array(*p) - *bind));
+                let rot = turn.filter(|(index, _)| *index == i).map_or(Quat::IDENTITY, |(_, r)| r);
+                tf.set_if_neq(Transform::from_translation(Vec3::from_array(*p) - rot * *bind).with_rotation(rot));
             }
         }
     }

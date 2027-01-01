@@ -1,4 +1,5 @@
 //! Procedural in-memory stereo audio mixer and bus controller for A-Life.
+mod events;
 use super::classical_soundtrack::{self, SoundtrackMood, SOUNDTRACK_SAMPLE_RATE_HZ};
 use crate::player_settings::{AudioSettings, DynamicRangeMode};
 use bevy::{
@@ -346,11 +347,18 @@ pub(crate) struct SoundtrackTrack {
     blend: f32,
 }
 
-type SoundtrackSamples = (SoundtrackMood, Arc<[f32]>);
+enum SoundtrackSamples {
+    Movement(SoundtrackMood, Arc<[f32]>),
+    Phrase(events::Theme, Arc<[f32]>),
+}
 
 #[derive(Resource, Default)]
 struct SoundtrackLoader {
     rx: Mutex<Option<mpsc::Receiver<SoundtrackSamples>>>,
+}
+
+pub(super) fn reset_score(world: &mut bevy::prelude::World) {
+    events::reset(world);
 }
 
 pub(crate) fn install(app: &mut App, dry_run: bool) {
@@ -358,6 +366,7 @@ pub(crate) fn install(app: &mut App, dry_run: bool) {
     app.init_resource::<AudioEventQueue>()
         .init_resource::<AudioMixAtomics>()
         .init_resource::<SoundtrackLoader>()
+        .init_resource::<events::Conductor>()
         .insert_resource(AudioDryRun(dry_run));
     if !dry_run {
         app.add_audio_source::<ProceduralSound>();
@@ -370,7 +379,8 @@ pub(crate) fn install(app: &mut App, dry_run: bool) {
 }
 
 pub(super) fn install_loops(app: &mut App) {
-    app.add_systems(Startup, spawn_ambient_and_music_loops).add_systems(Update, poll_soundtrack_tracks);
+    app.add_systems(Startup, spawn_ambient_and_music_loops)
+        .add_systems(Update, (poll_soundtrack_tracks, events::play.before(sync_audio_buses)).chain());
 }
 
 fn spawn_ambient_and_music_loops(
@@ -408,14 +418,24 @@ fn spawn_ambient_and_music_loops(
     }
     let _ = std::thread::Builder::new().name("alife-soundtrack-synth".into()).spawn(move || {
         for mood in SoundtrackMood::ALL {
-            if tx.send((mood, classical_soundtrack::synthesize_movement(mood))).is_err() {
+            if tx.send(SoundtrackSamples::Movement(mood, classical_soundtrack::synthesize_movement(mood))).is_err() {
                 break;
+            }
+        }
+        use classical_soundtrack::Occasion::*;
+        for event in [Birth, Loss, Alarm, Reunion] {
+            for alt in [false, true] {
+                let samples = classical_soundtrack::phrase(event, alt);
+                if tx.send(SoundtrackSamples::Phrase((event, alt), samples)).is_err() {
+                    return;
+                }
             }
         }
     });
 }
 
 fn poll_soundtrack_tracks(
+    mut score: ResMut<events::Conductor>,
     mut commands: Commands,
     loader: Res<SoundtrackLoader>,
     mut sounds: ResMut<Assets<ProceduralSound>>,
@@ -426,7 +446,10 @@ fn poll_soundtrack_tracks(
     let mut disconnected = false;
     loop {
         match rx.try_recv() {
-            Ok((mood, samples)) => {
+            Ok(SoundtrackSamples::Phrase(theme, pcm)) => {
+                score.samples.insert(theme, pcm);
+            }
+            Ok(SoundtrackSamples::Movement(mood, samples)) => {
                 let gain = ProceduralGain::new(0.0);
                 let handle = sounds.add(ProceduralSound {
                     gain: gain.clone(),
@@ -457,7 +480,8 @@ fn poll_soundtrack_tracks(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sync_audio_buses(
+fn sync_audio_buses(
+    score: Option<Res<events::Conductor>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     atomics: Res<AudioMixAtomics>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -489,7 +513,7 @@ pub(crate) fn sync_audio_buses(
             if track.blend < 0.0005 && target == 0.0 {
                 track.blend = 0.0;
             }
-            base * track.blend
+            base * track.blend * score.as_ref().map_or(1., |s| s.bed_gain())
         } else {
             base
         };

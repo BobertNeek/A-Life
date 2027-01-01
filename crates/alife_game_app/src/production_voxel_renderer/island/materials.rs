@@ -48,6 +48,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         MaterialPlugin::<falls::Torrent>::default(),
     ));
     app.add_observer(register_bank_depth);
+    super::earthworks::install(app);
     rain::install(app);
     foliage::install(app);
     terrain_layers::install(app);

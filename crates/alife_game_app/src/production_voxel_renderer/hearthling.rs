@@ -69,6 +69,7 @@ struct BodyLanguage {
     heat_intensity: f32,
     limp_intensity: f32,
     fatigue_intensity: f32,
+    vigilance: f32,
     last_pain: Option<f32>,
     recoil_remaining: f32,
     wet_shake_remaining: f32,
@@ -76,6 +77,7 @@ struct BodyLanguage {
     yawn_remaining: f32,
     yawn_cooldown: f32,
     carried_by_hand: bool,
+    lift_age: f32,
 }
 
 impl BodyLanguage {
@@ -124,6 +126,7 @@ impl BodyLanguage {
             d.fear.clamp(0.0, 1.0),
             row.body.health.clamp(0.0, 1.0),
         );
+        self.vigilance = fear;
         if let Some(v) = row.island_vitals {
             let w = v.warmth.clamp(0.0, 1.0);
             self.cold_intensity = ((0.44 - w) / 0.32).clamp(0.0, 1.0).max(if w < 0.50 { ts } else { 0.0 });
@@ -144,6 +147,7 @@ impl BodyLanguage {
         self.heat_intensity = 0.0;
         self.limp_intensity = 0.0;
         self.fatigue_intensity = 0.0;
+        self.vigilance = 0.;
         self.yawn_remaining = 0.0;
         self.last_pain = None;
     }
@@ -154,6 +158,9 @@ impl BodyLanguage {
         }
         let step = dt.min(0.1);
         self.clock = (self.clock + step).rem_euclid(std::f32::consts::TAU * 64.0);
+        if self.carried_by_hand {
+            self.lift_age = (self.lift_age + step).min(1.);
+        }
         self.recoil_remaining = (self.recoil_remaining - step).max(0.0);
         self.wet_shake_remaining = (self.wet_shake_remaining - step).max(0.0);
         if start_wet_shake && awake_and_grounded && self.wet_shake_remaining <= 0.0 {
@@ -182,9 +189,13 @@ impl BodyLanguage {
     }
     fn model_pose(&self, anim: CreatureAnimationState, moving: bool, stride_phase: f32) -> (Vec3, Quat) {
         if self.carried_by_hand {
+            // The torso lags behind the Hand, then swings back under its grip.
+            let t = self.lift_age;
+            let swing = (t * 15.).sin() * (-5. * t).exp() * (1. + self.vigilance * 0.65);
+            let sway = (self.clock * 2.2).sin() * 0.09 + 0.19 * swing;
             return (
-                Vec3::new(0.0, 0.04 + (self.clock * 4.4).cos() * 0.015, 0.0),
-                Quat::from_rotation_z((self.clock * 2.2).sin() * 0.09) * Quat::from_rotation_x(0.16),
+                Vec3::new(0.0, 0.04 + (self.clock * 4.4).cos() * 0.015 - 0.035 * swing, 0.0),
+                Quat::from_rotation_z(sway) * Quat::from_rotation_x(0.16 + 0.21 * swing),
             );
         }
         let (mut off, mut pitch, mut roll) = (Vec3::ZERO, 0.0_f32, 0.0_f32);
@@ -481,6 +492,9 @@ pub(super) fn animate(
         }
         let held = hand.as_ref().is_some_and(|h| h.held == Some(marker.stable_id));
         let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
+        if !held || step.reset {
+            visual.body_language.lift_age = 0.;
+        }
         visual.body_language.carried_by_hand = held;
         let shake = coat.as_deref_mut().is_some_and(fur::CoatWetness::take_wet_shake_trigger);
         visual.body_language.advance(dt, paused, shake, !held && marker.animation != CreatureAnimationState::Sleeping);

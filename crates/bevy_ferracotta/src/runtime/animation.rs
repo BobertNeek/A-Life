@@ -188,6 +188,10 @@ pub(super) fn animate_creatures(
             }
             tf.set_if_neq(shown);
         }
+        let turn = driver
+            .head_turn
+            .filter(|(i, yaw)| palette.is_none() && *i < pose.spine_positions.len() && yaw.is_finite())
+            .map(|(i, yaw)| (i, Quat::from_rotation_y(yaw.clamp(-0.32, 0.32) * (1. - sleep))));
         for (key, piece) in &rig.parts {
             if let Some(skin) = &piece.skin {
                 if let PartKey::Part(id, mirrored) = *key {
@@ -204,7 +208,7 @@ pub(super) fn animate_creatures(
                     if let Some(ref palette) = palette {
                         skin.authored(palette, &mut transforms);
                     } else {
-                        skin.spine(&pose, &mut transforms);
+                        skin.spine(&pose, turn, &mut transforms);
                         skin.pivots(&pose, &mut transforms);
                     }
                 }
@@ -213,6 +217,26 @@ pub(super) fn animate_creatures(
             let (PartKey::Part(id, mirrored) | PartKey::Jaw(id, mirrored)) = *key else { continue };
             let Some(att) = bp.attachments.iter().find(|a| a.id == id) else { continue };
             let mut tf = base_pose(piece, bp, &pose, &rig.spine, att, mirrored);
+            // Match the bind-space skinning of the selected spine joint.
+            // This moves eyes, lids, jaws and ornaments together even when
+            // their rest pivots have been manually adjusted in Studio.
+            if let (Some((index, rotation)), Some(sample)) = (turn, piece.follow) {
+                if !piece.mounted {
+                    if let Some(bind) = rig.spine.get(index) {
+                        let weight = sample
+                            .joint_indices
+                            .into_iter()
+                            .zip(sample.joint_weights)
+                            .filter(|(i, _)| *i as usize == index)
+                            .map(|(_, w)| w)
+                            .sum::<f32>()
+                            .clamp(0., 1.);
+                        let arm = piece.rest.translation - *bind;
+                        tf.translation += (rotation * arm - arm) * weight;
+                        tf.rotation = Quat::IDENTITY.slerp(rotation, weight) * tf.rotation;
+                    }
+                }
+            }
             expression(&mut tf, att, mirrored, &driver, sleep);
             if matches!(key, PartKey::Jaw(..)) {
                 let t = driver.time_sec;

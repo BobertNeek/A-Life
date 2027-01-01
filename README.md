@@ -75,6 +75,14 @@ With the island paused, keep Shaper open to watch trees grow and buildings take 
 
 Use **[** and **]** to resize the brush. **Ctrl+Z** and **Ctrl+Y** undo and redo design changes. **Esc** or right-click cancels a selection or closes the tray. Save the island to keep the layout, landscape and work in progress.
 
+### Watching the island
+
+Zoom in on a creature as it turns, picks something up or takes a bite. Ferracotta eyes lead the turn and a free hand can follow a carried object. Studio forms keep their authored clips. A form without arms uses the usual carry position. A bite gesture follows confirmed eating, so offering fruit alone will not trigger it.
+
+Try cutting into a slope and adding a spring above the cut. The color of the earth changes with depth. Whitewater follows the slope of the moving water. Repeated trips flatten the grass until it grows back. These tracks last for the current session. Leaf colors cycle over sixteen island days.
+
+With sound on, listen for the change from sand to paving and the reflections inside a workshop. The two founding families have different musical phrases. A birth, loss, alarm or reunion after time apart can interrupt the regular score. These cues use the Music volume. The extra clay fragments and grass movement respect Reduced Motion.
+
 ## Live shader editing on Windows
 
 Run `./scripts/dev_hot.ps1 -NewGame` from PowerShell for a separate development game.

@@ -55,7 +55,7 @@ impl CommittedSounds {
             self.pending.push(Cue {
                 sound: Sound::Voice,
                 place: Some(point(voice.source_position)),
-                pitch: child_pitch * token_pitch,
+                pitch: child_pitch * token_pitch * voice_register(id.raw()),
             });
         }
 
@@ -94,4 +94,10 @@ impl CommittedSounds {
             }
         }
     }
+}
+
+// Stable across reload and growth, independent of utterance.
+fn voice_register(id: u64) -> f32 {
+    let seed = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    0.915 + 0.17 * ((seed >> 48) as f32 / 65535.)
 }

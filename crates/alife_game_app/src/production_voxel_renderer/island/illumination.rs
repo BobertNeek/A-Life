@@ -29,6 +29,7 @@ use bevy::{
 pub(super) struct IslandLight {
     tuning: Vec4,
     water_uv: Vec4,
+    pub(super) shafts: Vec4,
 }
 
 #[derive(Resource)]
@@ -50,6 +51,7 @@ impl IslandLight {
                 ((lux - 3300.) / 9500.).clamp(0., 1.),
                 rain.clamp(0., 1.),
             ),
+            shafts: Vec4::ZERO,
             water_uv: water.map_or(Vec4::ZERO, |w| w.contact_uv),
         }
     }
@@ -83,7 +85,10 @@ pub(super) fn disable(camera: &mut EntityWorldMut) {
 pub(super) fn install(app: &mut App) {
     app.add_systems(
         PostUpdate,
-        nursery_lights.after(super::atmosphere::sync).before(bevy::transform::TransformSystems::Propagate),
+        (nursery_lights, workshop_lights)
+            .chain()
+            .after(super::atmosphere::sync)
+            .before(bevy::transform::TransformSystems::Propagate),
     );
     app.add_plugins((
         ExtractComponentPlugin::<IslandLight>::default(),
@@ -94,6 +99,72 @@ pub(super) fn install(app: &mut App) {
     render
         .add_systems(RenderStartup, prepare)
         .add_systems(Core3d, island_light_pass.after(Core3dSystems::MainPass).before(Core3dSystems::EarlyPostProcess));
+}
+
+#[derive(Component)]
+struct WorkshopGlow;
+
+// Keep a small pool for the nearest finished workshops. Re-evaluate the
+// threshold after moves, terrain edits, demolition, and dusk.
+fn workshop_lights(
+    mut commands: Commands,
+    runtime: Option<NonSend<super::super::BrainRuntime>>,
+    cached: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
+    dressing: Option<Res<super::sanctuary_render::Dressing>>,
+    terrain: Option<Res<super::super::creature_grounding::SelectedTerrain>>,
+    cameras: Query<&Transform, (With<super::super::VoxelCamera>, Without<WorkshopGlow>)>,
+    mut lamps: Query<(&mut PointLight, &mut Transform, &mut Visibility), With<WorkshopGlow>>,
+) {
+    let night = read_climate(runtime.as_deref(), cached.as_deref()).map_or(0., |c| night_weight(c.tick_of_day));
+    let mut sources = Vec::new();
+    if let (Some(v), Some(t), Some(cam)) =
+        (dressing.as_ref().and_then(|d| d.village.as_ref()), terrain, cameras.iter().next())
+    {
+        if night > 0. {
+            let focus = super::focus_on_surface(cam, t.0.surface());
+            for (id, p) in &v.pieces {
+                if !matches!(p.kind.as_str(), "studio" | "egg_incubator_cradle" | "lineage_shrine")
+                    || v.forming.contains_key(id)
+                {
+                    continue;
+                }
+                let Some(y) = t.0.surface().bed_height(p.x, p.z) else { continue };
+                let pos = Vec3::new(p.x, y + 1.32 * p.scale, p.z)
+                    + Quat::from_rotation_y(p.yaw) * Vec3::Z * p.extent()[1] * 0.9;
+                let d = focus.distance(pos);
+                if d < 38. {
+                    sources.push((d, pos, p.kind == "egg_incubator_cradle"));
+                }
+            }
+            sources.sort_by(|a, b| a.0.total_cmp(&b.0));
+            sources.truncate(4);
+        }
+    }
+    let mut active = lamps.iter_mut();
+    for (dist, pos, kiln) in sources {
+        let power = night * (1. - super::atmosphere::smooth(24., 38., dist));
+        let light = PointLight {
+            color: if kiln { Color::srgb(1., 0.39, 0.13) } else { Color::srgb(1., 0.64, 0.30) },
+            intensity: power * 3400.,
+            range: 5.6,
+            radius: 0.38,
+            shadow_maps_enabled: false,
+            ..default()
+        };
+        let pose = Transform::from_translation(pos);
+        if let Some((mut old, mut tf, mut vis)) = active.next() {
+            old.color = light.color;
+            old.intensity = light.intensity;
+            tf.set_if_neq(pose);
+            vis.set_if_neq(Visibility::Inherited);
+        } else {
+            commands.spawn((WorkshopGlow, light, pose, super::RuntimeSceneRoot));
+        }
+    }
+    for (mut l, _, mut vis) in active {
+        l.intensity = 0.;
+        vis.set_if_neq(Visibility::Hidden);
+    }
 }
 
 fn night_weight(tick: u32) -> f32 {

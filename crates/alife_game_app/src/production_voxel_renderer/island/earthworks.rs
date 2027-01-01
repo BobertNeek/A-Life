@@ -9,6 +9,38 @@ use alife_world::{
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues as Attr};
 use std::sync::Arc;
 
+use bevy::pbr::{ExtendedMaterial, Material, MaterialExtension, MaterialPlugin};
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+
+type ChannelWater = ExtendedMaterial<StandardMaterial, Current>;
+
+#[derive(Asset, TypePath, Clone, AsBindGroup)]
+struct Current {
+    #[uniform(100)]
+    froth: f32,
+}
+impl MaterialExtension for Current {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/shaper_water.wesl".into()
+    }
+}
+
+pub(super) fn install(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<ChannelWater>::default());
+}
+
+// Expose humus, warm clay and then pale mineral bands at their actual
+// depth below the unedited surface. Paint and undo still use the source mesh.
+fn stratum(rgb: [f32; 4], [x, y, z]: [f32; 3], base: f32) -> [f32; 4] {
+    let depth = base - y;
+    let reveal = ((depth.abs() - 0.035) * 3.4).clamp(0., 1.);
+    let band = (y * 8. + (x * 0.73 + z * 0.58).sin() * 1.6).sin();
+    let stone = ((depth - 1.35 + 0.12 * band) * 0.85).clamp(0., 1.);
+    let clay = Vec3::new(0.28, 0.105, 0.047).lerp(Vec3::new(0.54, 0.24, 0.09), ((depth - 0.2) * 1.6).clamp(0., 1.));
+    let pigment = clay.lerp(Vec3::new(0.49, 0.36, 0.22), stone) * (1. + 0.13 * band);
+    Vec4::from(rgb).truncate().lerp(pigment, reveal).extend(rgb[3]).to_array()
+}
 #[derive(Component)]
 pub(super) struct Overlay(pub Handle<Mesh>, pub bool);
 #[derive(Component)]
@@ -63,8 +95,15 @@ fn relief_mesh(original: &Mesh, s: &TerrainSurface, center: Vec3) -> Option<Mesh
         }
     }
     if let Some(Attr::Float32x4(v)) = original.attribute(Mesh::ATTRIBUTE_COLOR) {
-        let col: Vec<[f32; 4]> =
-            samples.iter().map(|(ids, w)| std::array::from_fn(|k| (0..4).map(|i| v[ids[i]][k] * w[i]).sum())).collect();
+        let Some(Attr::Float32x3(points)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+        let col: Vec<[f32; 4]> = samples
+            .iter()
+            .zip(points)
+            .map(|((ids, w), &p)| {
+                let rgb = std::array::from_fn(|k| (0..4).map(|i| v[ids[i]][k] * w[i]).sum());
+                stratum(rgb, p, s.base_height(p[0], p[2]).unwrap_or(p[1]))
+            })
+            .collect();
         m.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
     }
     m.compute_smooth_normals();
@@ -148,11 +187,11 @@ fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
     mesh.compute_smooth_normals();
     Some(mesh)
 }
-fn replace(
+fn replace<M: Material>(
     world: &mut World,
     e: &mut Option<Entity>,
     mesh: Option<Mesh>,
-    material: impl FnOnce(&mut World) -> Handle<StandardMaterial>,
+    material: impl FnOnce(&mut World) -> Handle<M>,
 ) {
     let Some(mesh) = mesh else {
         if let Some(old) = e.take() {
@@ -293,14 +332,29 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         }
     }
     replace(world, &mut state.water, water_sheet(&s), |world| {
-        world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.23,
-            cull_mode: None,
-            ..default()
+        world.resource_mut::<Assets<ChannelWater>>().add(ChannelWater {
+            base: StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.23,
+                cull_mode: None,
+                ..default()
+            },
+            extension: Current { froth: 0.72 },
         })
     });
     state.ready = count;
     state.surface = Some(s);
     world.insert_resource(state);
+}
+
+#[cfg(test)]
+#[test]
+fn soil_exposure_depends_on_cut_depth_without_changing_alpha() {
+    let turf = [0.2, 0.4, 0.1, 0.75];
+    assert_eq!(stratum(turf, [0., 2., 0.], 2.), turf);
+    let soil = stratum(turf, [0., 1.6, 0.], 2.);
+    let clay = stratum(turf, [0., 0.9, 0.], 2.);
+    let stone = stratum(turf, [0., -1., 0.], 2.);
+    assert!(soil[0] > soil[1] && clay[0] > soil[0] && stone[2] > clay[2]);
+    assert_eq!(stone[3], turf[3]);
 }

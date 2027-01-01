@@ -204,16 +204,19 @@ fn layers(
     }
 }
 
-fn pose(jaws: Query<&Jaw>, drivers: Query<&Driver>, mut bones: Query<&mut Transform>) {
+fn pose(jaws: Query<&Jaw>, drivers: Query<(&Driver, Option<&HearthlingVisual>)>, mut bones: Query<&mut Transform>) {
     const HINGE: Vec3 = Vec3::new(0., -0.045, -0.090);
     for jaw in &jaws {
-        let (Ok(driver), Ok(mut bone)) = (drivers.get(jaw.actor), bones.get_mut(jaw.bone)) else { continue };
+        let (Ok((driver, actor)), Ok(mut bone)) = (drivers.get(jaw.actor), bones.get_mut(jaw.bone)) else { continue };
         let yawn = if driver.activity != AnimationActivity::Sleeping && driver.yawn.is_finite() {
             driver.yawn.clamp(0., 1.)
         } else {
             0.
         };
-        let rotation = Quat::from_rotation_x(0.36 * yawn);
+        let chew = actor
+            .filter(|_| driver.activity != AnimationActivity::Sleeping)
+            .map_or(0., |v| super::gestures::bite(v.feedback.ingestion_remaining).1);
+        let rotation = Quat::from_rotation_x((0.36 * yawn).max(0.24 * chew));
         bone.set_if_neq(Transform::from_rotation(rotation).with_translation(HINGE - rotation * HINGE));
     }
 }

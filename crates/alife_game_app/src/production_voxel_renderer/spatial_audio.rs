@@ -1,4 +1,5 @@
 //! Bounded, presentation-only audio from committed events and island geometry.
+mod acoustics;
 mod committed;
 pub(crate) use committed::CommittedSounds;
 
@@ -122,7 +123,10 @@ impl Cue {
 }
 
 #[derive(Resource)]
-struct Bank([Handle<Samples>; AMBIENCE.len() + FOLEY.len()]);
+struct Bank {
+    dry: [Handle<Samples>; AMBIENCE.len() + FOLEY.len()],
+    rooms: [[Handle<Samples>; FOLEY.len()]; 3],
+}
 #[derive(Component)]
 struct Listener;
 #[derive(Component)]
@@ -208,7 +212,15 @@ fn synthesize(sound: Sound, looping: bool) -> Samples {
                     + m(3.90, 0.18, 22.0, 2760.0 + 340.0 * (TAU * 13.0 * t).sin()))
                     + 0.015 * low
             }
-            Sound::Voice => (0.58 * sine(360.0 + 25.0 * sine(7.0)) + 0.12 * sine(720.0)) * env,
+            Sound::Voice => {
+                let phase = TAU * (346. * t + 2.8 * (1. - (-16. * t).exp()) - 37. * t * t) + 0.31 * sine(7.);
+                let vowel = 0.5 + 0.5 * sine(4.);
+                (0.44 * phase.sin()
+                    + (0.12 + 0.08 * vowel) * (2. * phase).sin()
+                    + 0.085 * (1. - vowel) * (3. * phase).sin()
+                    + 0.036 * high)
+                    * env
+            }
             Sound::Purr => {
                 (0.36 * sine(148.0) + 0.18 * sine(296.0) + 0.06 * low)
                     * (0.55 + 0.45 * sine(27.0))
@@ -314,7 +326,14 @@ fn prime(mut commands: Commands, mut assets: ResMut<Assets<Samples>>) {
     // Swap its offsets to align the stereo image with camera-right. The sink
     // regression exercises the actual backend so a future fix is detectable.
     commands.spawn((SpatialListener::new(-LISTENER_EAR_GAP), Listener));
-    commands.insert_resource(Bank(bank));
+    let rooms = std::array::from_fn(|room| {
+        std::array::from_fn(|i| {
+            let input = &assets.get(&bank[AMBIENCE.len() + i]).unwrap().0;
+            let wet = acoustics::filter(input, room);
+            assets.add(Samples(wet))
+        })
+    });
+    commands.insert_resource(Bank { dry: bank, rooms });
 }
 
 #[derive(Resource, Default)]
@@ -327,6 +346,7 @@ struct Motion {
 
 pub(super) fn reset_after_load(world: &mut World) {
     use super::sanctuary_audio::{AudioCue, AudioEventQueue};
+    super::sanctuary_audio::reset_score(world);
     if let Some(mut owner) = world.get_non_send_mut::<BrainRuntime>() {
         owner.audio = CommittedSounds::seeded(owner.runtime.world());
     }
@@ -361,6 +381,23 @@ fn point(v: alife_core::Vec3f) -> Vec3 {
 
 fn footstep_sound(world: &alife_world::HeadlessWorld, pos: Vec3) -> (Sound, f32) {
     let xz = pos.xz();
+    if let Some(t) = world.terrain() {
+        let s = t.surface();
+        let ground = s.relief();
+        if ground.bridges.iter().any(|span| span.deck(s, pos.x, pos.z).is_some()) {
+            return (Sound::StepWood, 1.0);
+        }
+        if s.water_height_at(pos.x, pos.z).is_none() {
+            let cell = alife_world::shaping::at(pos.x, pos.z);
+            match ground.finish.get(&cell) {
+                Some(1) => return (Sound::StepMud, 1.12),
+                Some(2) => return (Sound::StepGravel, 1.21),
+                Some(3) => return (Sound::StepSand, 0.99),
+                Some(4) => return (Sound::Step, 1.03),
+                _ => {}
+            }
+        }
+    }
     let on_bridge = (xz.x - alife_world::sanctuary::BRIDGE_XZ[0]).abs() <= 11.0
         && (xz.y - alife_world::sanctuary::BRIDGE_XZ[1]).abs() <= 1.2;
     let on_pavilion = (xz.x - world.pavilion_xz()[0]).abs() < 3.4 && (xz.y - world.pavilion_xz()[1]).abs() < 2.8;
@@ -403,6 +440,7 @@ fn collect(
     mut runtime: Option<NonSendMut<BrainRuntime>>,
     mut hand: Option<ResMut<super::god_hand::HandInteraction>>,
     shakers: Query<(&super::hearthling::HearthlingVisual, &Transform)>,
+    ears: Query<&Transform, With<Listener>>,
     mut events: MessageReader<Cue>,
     mut motion: ResMut<Motion>,
     ux: Res<PlayState>,
@@ -431,7 +469,7 @@ fn collect(
         return;
     }
 
-    if let (Some(frame), Some(runtime)) = (frame, runtime) {
+    if let (Some(frame), Some(runtime)) = (frame, runtime.as_deref()) {
         let tick = frame.current.authoritative_world_tick;
         if motion.tick.is_some_and(|old| old > tick) {
             motion.steps.clear();
@@ -443,12 +481,18 @@ fn collect(
             for o in frame.current.objects().filter(|o| o.kind == WorldObjectKind::Agent) {
                 let pos = point(o.position);
                 let step = steps.entry(o.id.raw()).or_insert((pos, 0.0));
-                step.1 += pos.xz().distance(step.0.xz()).min(0.45);
+                let distance = pos.xz().distance(step.0.xz());
+                if distance > 1.5 || hand.as_ref().is_some_and(|h| h.held == Some(o.id)) {
+                    *step = (pos, 0.);
+                    continue;
+                }
+                step.1 += distance.min(0.45);
                 step.0 = pos;
                 if step.1 >= 0.34 {
                     step.1 %= 0.34;
                     let (sound, pitch) = footstep_sound(world, pos);
-                    cues.push(Cue { sound, place: Some(pos), pitch });
+                    let variation = 0.96 + ((tick.raw() ^ o.id.raw()) % 9) as f32 * 0.01;
+                    cues.push(Cue { sound, place: Some(pos), pitch: pitch * variation });
                 }
             }
             steps.retain(|id, _| frame.current.object(WorldEntityId(*id)).is_some());
@@ -512,15 +556,26 @@ fn collect(
     // four-founder level even when a delayed frame delivers a larger chorus.
     let voices = motion.cues.iter().take(MAX_CUES).filter(|c| c.sound == Sound::Voice).count();
     let voice_gain = 0.26 * 4.0 / voices.max(4) as f32;
+    let listener = ears.iter().next().map(|t| t.translation);
+    let scene = runtime.as_deref().map(|rt| rt.runtime.world());
     for cue in motion.cues.drain(..).take(MAX_CUES) {
         let Some(index) = FOLEY.iter().position(|&s| s == cue.sound) else { continue };
+        let room = cue.place.zip(listener).zip(scene).and_then(|((from, to), world)| acoustics::path(world, from, to));
         let authored = if cue.sound == Sound::Voice { voice_gain } else { 0.20 };
+        let authored = authored
+            * match room {
+                Some(0) => 0.67,
+                Some(2) => 1.16,
+                _ => 1.,
+            };
         let cue_gain = spatial_track_gain(player_audio, ux.settings.preferences.volumes, cue.sound, authored, focused);
         if cue_gain <= 0.0 {
             continue;
         }
         commands.spawn((
-            AudioPlayer(bank.0[AMBIENCE.len() + index].clone()),
+            AudioPlayer(
+                room.map_or_else(|| bank.dry[AMBIENCE.len() + index].clone(), |i| bank.rooms[i][index].clone()),
+            ),
             PlaybackSettings::DESPAWN
                 .with_speed(cue.pitch.clamp(0.65, 1.85))
                 .with_volume(Volume::Linear(cue_gain))

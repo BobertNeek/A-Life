@@ -1,6 +1,7 @@
 //! Shared, textured PBR wind materials and instanced ground cover.
 mod canopy;
 mod meadow;
+mod trails;
 use super::*;
 use alife_world::shaping::{self as grid, Relief};
 use bevy::{
@@ -31,6 +32,8 @@ struct WindUniform {
     sunlight: Vec4,
     garden: Vec4,
     edits: Vec4,
+    trail: Vec4,
+    season: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -48,6 +51,8 @@ pub(super) struct Wind {
     garden_cover: Handle<Image>,
     #[texture(107)]
     edit_mask: Handle<Image>,
+    #[texture(108)]
+    tracks: Handle<Image>,
 }
 
 impl MaterialExtension for Wind {
@@ -83,6 +88,7 @@ pub(super) struct WindMaterials {
     last_surface: Option<Arc<alife_world::TerrainSurface>>,
     canopy: Vec<Handle<FoliageMaterial>>,
     branch_textures: Vec<Handle<Image>>,
+    trails: trails::Meadow,
     shared: Wind,
     next_cull: f32,
     last_foliage_ratio: f32,
@@ -166,7 +172,9 @@ fn patch_cell(slot: IVec2, center: IVec2) -> IVec2 {
 pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
     let pigment = world.resource::<AssetServer>().load("landscape/island-v2/geology/pigment.png");
     let garden_cover = garden_ground::start(world);
+    let tracks = world.resource_mut::<Assets<Image>>().add(trails::image());
     let shared = Wind {
+        tracks,
         tuning: WindUniform { bounds, sunlight: Vec3::Y.extend(1.), ..default() },
         heights,
         pigment,
@@ -197,6 +205,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
     }
     let root_map = world.resource_mut::<Assets<Image>>().add(meadow::root_map());
     world.insert_resource(WindMaterials {
+        trails: default(),
         cached: BTreeMap::new(),
         grass,
         patches,
@@ -456,7 +465,15 @@ pub(super) fn sync(
         let garden = garden_ground::update(world);
         let gcover = world.resource::<garden_ground::Cover>().image.clone();
         let edits = cache.cover.edits;
+        let tracks = cache.shared.tracks.clone();
+        let trail = cache.trails.update(world, focus.xz(), tracks, reduced_motion);
+        let season = atmosphere::world_climate(world).map_or(Vec4::ZERO, |climate| {
+            let days = (climate.day % 16) as f32 + climate.tick_of_day as f32 / alife_world::ISLAND_DAY_TICKS as f32;
+            trails::season(days, weather == alife_world::IslandWeather::Rain)
+        });
         let t = &mut cache.shared.tuning;
+        t.trail = trail;
+        t.season = season;
         t.edits = edits;
         (t.garden, t.focus, t.sunlight) = (garden.extend(0.), focus.extend(0.), sun.normalize().extend(day));
         t.settings.y = if reduced_motion { 0.0 } else { t.settings.y + (strength - t.settings.y) * 0.31 };
@@ -475,6 +492,8 @@ pub(super) fn sync(
                 && (asset.extension.garden_cover != gcover || asset.extension.edit_mask != cache.edit_mask);
             if settings_changed
                 || upd_cover
+                || (handle == &cache.grass && old.trail != new.trail)
+                || old.season.distance_squared(new.season) > 0.0001
                 || (handle == &cache.grass && (old.garden != new.garden || old.settings.w != draw_range))
                 || ((handle == &cache.grass || old.focus.w > 0.)
                     && old.focus.xz().distance_squared(new.focus.xz()) > 0.35)
