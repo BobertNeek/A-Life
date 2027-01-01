@@ -62,6 +62,10 @@ pub struct IslandMemorialArchive {
 pub struct IslandDressingState {
     #[serde(skip)]
     pub editing_ball: Option<WorldEntityId>,
+    /// Ground wear on the Shaper grid, in millimetres travelled and last visit tick.
+    /// Visual only. No effect on navigation, traction or senses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub footpaths: BTreeMap<u32, (u16, u64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub satchel: BTreeMap<u64, StoredItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +629,10 @@ impl HeadlessWorld {
             updates.push(animal);
         }
         self.dressing_mut().wildlife = updates;
+        let now = self.tick.raw();
+        if now % 512 == 0 {
+            self.dressing_mut().footpaths.retain(|_, mark| IslandDressingState::wear_at(*mark, now) > 0);
+        }
         self.advance_village()?;
         self.hatch_island_eggs()?;
         self.place_island_memorials()?;
@@ -1087,4 +1095,45 @@ impl HeadlessWorld {
             .then_some(id)
         })
     }
+}
+
+impl IslandDressingState {
+    pub fn wear_at((wear, last): (u16, u64), now: u64) -> u16 {
+        // Full recovery takes 12,000 simulated ticks, independent of frame rate.
+        wear.min(3000).saturating_sub((now.saturating_sub(last) / 4).min(3000) as u16)
+    }
+
+    pub(super) fn tread(&mut self, from: Vec3f, to: Vec3f, now: u64) {
+        let (dx, dz) = (to.x - from.x, to.z - from.z);
+        let d = dx.hypot(dz);
+        if !(0.001..=1.5).contains(&d) {
+            return;
+        }
+        let n = (d * 4.).ceil() as u32;
+        for i in 0..n {
+            let u = (i as f32 + 0.5) / n as f32;
+            let key = crate::shaping::at(from.x + u * dx, from.z + u * dz);
+            let mark = self.footpaths.entry(key).or_default();
+            *mark = ((Self::wear_at(*mark, now) + (1000. * d / n as f32).round() as u16).min(3000), now);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_footpaths_recover_and_ignore_teleports() {
+    let mut state = IslandDressingState::default();
+    let legacy = serde_json::to_vec(&state).unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("footpaths"));
+    let p = Vec3f::new(0., 0., 0.);
+    state.tread(p, Vec3f::new(10., 0., 0.), 5);
+    assert!(state.footpaths.is_empty());
+    for _ in 0..20 {
+        state.tread(p, Vec3f::new(0.2, 0., 0.), 5);
+    }
+    let copy: IslandDressingState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let mark = copy.footpaths[&crate::shaping::at(0., 0.)];
+    assert_eq!(IslandDressingState::wear_at(mark, 5), 3000);
+    assert_eq!(IslandDressingState::wear_at(mark, 12005), 0);
+    assert!(serde_json::from_slice::<IslandDressingState>(&legacy).unwrap().footpaths.is_empty());
 }

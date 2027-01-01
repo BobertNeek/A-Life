@@ -124,6 +124,16 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.bevy_extract]
 opt-level = 3
+# Shader composition and validation run under the pipeline-cache lock
+# during first light. Optimize the compiler as well as its Bevy wrapper.
+[profile.release.package.wesl-core]
+opt-level = 3
+[profile.release.package.wgsl-parse]
+opt-level = 3
+[profile.release.package.wesl]
+opt-level = 3
+[profile.release.package.naga]
+opt-level = 3
 [profile.release.package.bevy_shader]
 opt-level = 3
 [profile.release.package.bevy_material]

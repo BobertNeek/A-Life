@@ -151,6 +151,7 @@ pub(super) fn animate_creatures(
             if rig.sleep != target { 0. } else { (rig.since_pose - rig.tier.period()).clamp(0., rig.tier.period()) };
         let bp = preview.map_or(&bp.blueprint, |p| p.0.as_ref());
         // Feet, keyed animation and the GPU use a single pose, even when paused.
+        let rig = &mut *rig;
         let body = rig.parts.get(&PartKey::Body).and_then(|piece| piece.skin.as_ref());
         let palette = body.zip(bp.design.rig.as_deref()).map(|(skin, authored)| {
             let lids = eye_step(&driver, rig.tier, false, closure);
@@ -168,11 +169,12 @@ pub(super) fn animate_creatures(
         if sleep == 0. {
             reach(bp, &mut pose, &driver);
         }
-        let feet = ground
-            .as_ref()
-            .filter(|_| rig.tier != RenderTier::Far && sleep == 0.)
-            .map(|g| ground::plant(bp, &mut pose, &driver, &world, g))
-            .unwrap_or_default();
+        let feet = if let Some(g) = ground.as_ref().filter(|_| rig.tier != RenderTier::Far && sleep == 0.) {
+            ground::plant(bp, &mut pose, &driver, &world, g, &mut rig.stance)
+        } else {
+            rig.stance.clear();
+            HashMap::new()
+        };
         if let Ok(mut tf) = transforms.get_mut(rig.root) {
             let mut shown = visual_transform(&driver, &pose);
             // A captured body no longer has separate locomotion attachments.

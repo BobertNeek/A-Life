@@ -30,6 +30,7 @@ pub(super) struct IslandLight {
     tuning: Vec4,
     water_uv: Vec4,
     pub(super) shafts: Vec4,
+    pub(super) mist: Vec4,
 }
 
 #[derive(Resource)]
@@ -52,6 +53,7 @@ impl IslandLight {
                 rain.clamp(0., 1.),
             ),
             shafts: Vec4::ZERO,
+            mist: Vec4::ZERO,
             water_uv: water.map_or(Vec4::ZERO, |w| w.contact_uv),
         }
     }
@@ -107,6 +109,9 @@ struct WorkshopGlow;
 // Keep a small pool for the nearest finished workshops. Re-evaluate the
 // threshold after moves, terrain edits, demolition, and dusk.
 fn workshop_lights(
+    time: Res<Time>,
+    gfx: Option<Res<super::super::settings_runtime::GraphicsQualityRuntime>>,
+    mut initial: Local<Option<std::sync::Arc<alife_world::Village>>>,
     mut commands: Commands,
     runtime: Option<NonSend<super::super::BrainRuntime>>,
     cached: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
@@ -117,8 +122,17 @@ fn workshop_lights(
 ) {
     let night = read_climate(runtime.as_deref(), cached.as_deref()).map_or(0., |c| night_weight(c.tick_of_day));
     let mut sources = Vec::new();
+    if dressing.is_none() {
+        *initial = None;
+    }
+    if dressing.as_ref().is_some_and(|d| d.village.is_none()) && initial.is_none() {
+        *initial = runtime.as_ref().map(|r| r.runtime.world().village_snapshot());
+    }
+    let shadows = gfx.as_ref().is_some_and(|g| {
+        matches!(g.effects_quality, crate::player_settings::QualityLevelWithOff::High) && g.contact_shadows_enabled
+    });
     if let (Some(v), Some(t), Some(cam)) =
-        (dressing.as_ref().and_then(|d| d.village.as_ref()), terrain, cameras.iter().next())
+        (dressing.as_ref().and_then(|d| d.village.as_ref().or(initial.as_ref())), terrain, cameras.iter().next())
     {
         if night > 0. {
             let focus = super::focus_on_surface(cam, t.0.surface());
@@ -141,18 +155,22 @@ fn workshop_lights(
         }
     }
     let mut active = lamps.iter_mut();
-    for (dist, pos, kiln) in sources {
+    for (i, (dist, pos, kiln)) in sources.into_iter().enumerate() {
+        let phase = time.elapsed_secs() * 2.8 + pos.x * 0.5 + pos.z;
+        let flicker = 1. + 0.045 * phase.sin() + 0.024 * (phase * 2.67).sin();
         let power = night * (1. - super::atmosphere::smooth(24., 38., dist));
         let light = PointLight {
             color: if kiln { Color::srgb(1., 0.39, 0.13) } else { Color::srgb(1., 0.64, 0.30) },
-            intensity: power * 3400.,
-            range: 5.6,
+            intensity: power * flicker * if kiln { 5400. } else { 4100. },
+            range: if kiln { 7.4 } else { 6.6 },
             radius: 0.38,
-            shadow_maps_enabled: false,
+            shadow_maps_enabled: shadows && i == 0 && dist < 18.,
             ..default()
         };
         let pose = Transform::from_translation(pos);
         if let Some((mut old, mut tf, mut vis)) = active.next() {
+            old.range = light.range;
+            old.shadow_maps_enabled = light.shadow_maps_enabled;
             old.color = light.color;
             old.intensity = light.intensity;
             tf.set_if_neq(pose);
@@ -162,6 +180,7 @@ fn workshop_lights(
         }
     }
     for (mut l, _, mut vis) in active {
+        l.shadow_maps_enabled = false;
         l.intensity = 0.;
         vis.set_if_neq(Visibility::Hidden);
     }

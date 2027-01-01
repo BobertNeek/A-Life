@@ -7,6 +7,7 @@ mod furnace;
 
 #[derive(Resource, Default)]
 pub(in crate::production_voxel_renderer) struct Kiln {
+    return_to: Option<(WorldEntityId, u64)>,
     request: Option<(u64, Option<WorldEntityId>)>,
     pub(in crate::production_voxel_renderer) pending_pick: Option<Ray3d>,
     editing: Option<(Option<WorldEntityId>, bool)>,
@@ -142,7 +143,11 @@ fn nearest_station(w: &HeadlessWorld, id: WorldEntityId) -> Option<u64> {
     let v = w.village_snapshot();
     v.pieces
         .iter()
-        .filter(|(i, p)| station(p) && v.progress(**i) >= 1. && p.distance(pos.x, pos.z) <= 0.8)
+        .filter(|(i, p)| {
+            station(p)
+                && v.progress(**i) >= 1.
+                && (p.distance(pos.x, pos.z) <= 0.8 || p.accepts_studio_ball(pos.x, pos.z))
+        })
         .min_by(|(_, a), (_, b)| a.distance(pos.x, pos.z).total_cmp(&b.distance(pos.x, pos.z)))
         .map(|(&i, _)| i)
 }
@@ -193,15 +198,41 @@ fn station_under_ray(w: &HeadlessWorld, ray: Ray3d) -> Option<(u64, f32)> {
     v.pieces
         .iter()
         .filter(|(_, p)| station(p))
-        .filter_map(|(&i, p)| Some((i, station_hit(p, terrain.surface().bed_height(p.x, p.z)?, ray, v.progress(i))?)))
+        .filter_map(|(&i, p)| {
+            let s = terrain.surface();
+            let mut hit = station_hit(p, s.bed_height(p.x, p.z)?, ray, v.progress(i));
+            if p.kind == "studio" && v.progress(i) >= 1. {
+                let center = studio_pad(p);
+                if let Some(y) = s.bed_height(center.x, center.y) {
+                    if let Some(t) = wheel_hit(ray, center, y) {
+                        hit = Some(hit.map_or(t, |b| b.min(t)));
+                    }
+                }
+            }
+            hit.map(|t| (i, t))
+        })
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-pub(in crate::production_voxel_renderer) const DROP_RADIUS: f32 = 0.72;
+fn wheel_hit(ray: Ray3d, center: Vec2, bed: f32) -> Option<f32> {
+    if ray.direction.y >= -0.0001 {
+        return None;
+    }
+    let t = (bed + 0.15 - ray.origin.y) / ray.direction.y;
+    (t > 0. && ray.get_point(t).xz().distance(center) <= DROP_RADIUS).then_some(t)
+}
+
+#[test]
+fn wheel_click_tracks_the_visible_disc() {
+    let ray = Ray3d::new(Vec3::new(2., 3., 1.), Dir3::NEG_Y);
+    assert!(wheel_hit(ray, Vec2::new(2., 1.), 1.).is_some());
+    assert!(wheel_hit(ray, Vec2::new(2., 2.), 1.).is_none());
+}
+
+pub(in crate::production_voxel_renderer) const DROP_RADIUS: f32 = Piece::WHEEL_RADIUS;
 
 pub(in crate::production_voxel_renderer) fn studio_pad(p: &Piece) -> Vec2 {
-    let (s, c) = p.yaw.sin_cos();
-    Vec2::new(p.x, p.z) + Vec2::new(s, c) * (p.extent()[1] + 0.9)
+    Vec2::from(p.studio_wheel())
 }
 
 pub(in crate::production_voxel_renderer) fn clay_destination(
@@ -209,7 +240,8 @@ pub(in crate::production_voxel_renderer) fn clay_destination(
     ray: Ray3d,
     ground: Option<Vec3>,
 ) -> Option<(u64, bool)> {
-    let v = w.island_dressing_state()?.village.as_ref()?;
+    w.island_dressing_state()?;
+    let v = w.village_snapshot();
     if let Some((id, t)) = station_under_ray(w, ray) {
         if t > 0. && ground.is_none_or(|p| p.distance(ray.origin) > t) {
             return Some((id, v.pieces[&id].kind == "studio"));
@@ -618,14 +650,31 @@ fn finish(
             frame.refresh_world_objects(r.runtime.world());
         }
         if let Some(ball) = accepted {
-            let destination =
-                transfer.then(|| partner(&r.runtime.world().village_snapshot(), kiln.studio_piece, KILN)).flatten();
-            if let Some(piece) = destination {
+            let destination = transfer
+                .then(|| {
+                    let v = r.runtime.world().village_snapshot();
+                    kiln.return_to
+                        .filter(|&(id, piece)| {
+                            id == ball
+                                && v.pieces.get(&piece).is_some_and(|p| p.kind == KILN && v.progress(piece) >= 1.)
+                        })
+                        .map(|(_, piece)| piece)
+                        .or_else(|| partner(&v, kiln.studio_piece, KILN))
+                })
+                .flatten();
+            if let Some(piece) =
+                destination.filter(|&piece| load_ball(&mut r.runtime, frame.as_deref_mut(), ball, piece))
+            {
                 kiln.request = Some((piece, Some(ball)));
             } else {
                 status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
-                let notice =
-                    if transfer { format!("{message} Finish building a Kiln first.") } else { message.clone() };
+                let notice = if destination.is_some() {
+                    format!("{message} Clear space outside the Kiln.")
+                } else if transfer {
+                    format!("{message} Finish building a Kiln first.")
+                } else {
+                    message.clone()
+                };
                 shaper::notice::studio_ball(&mut commands, ball, &notice, settings.as_deref());
             }
         } else {
@@ -633,6 +682,7 @@ fn finish(
         }
         ux.last_action = message;
     }
+    kiln.return_to = None;
     kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();
 }

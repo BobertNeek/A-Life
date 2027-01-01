@@ -562,3 +562,43 @@ pub(crate) fn dispatch_audio_events(
         commands.spawn((cue, bus, AudioPlayer(handle), gain, PlaybackSettings::DESPAWN));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn island_music_care_and_ui_mix_offline_in_stereo_and_mono() {
+    use AudioCue::*;
+    let cues = [
+        UiClick,
+        UiNavigate,
+        UiConfirm,
+        UiBack,
+        UiToggle,
+        CareFood,
+        CarePet,
+        CareToy,
+        CarePraise,
+        CareScold,
+        CareSlap,
+        PhotoShutter,
+        SaveChime,
+        TestTone,
+    ];
+    let air = synthesize_ambient_loop();
+    for mood in SoundtrackMood::ALL {
+        let score = classical_soundtrack::synthesize_movement(mood);
+        assert!(score.iter().all(|v| v.is_finite()) && score.iter().any(|v| v.abs() > 0.01));
+        for (i, cue) in cues.into_iter().enumerate() {
+            let sound = synthesize_cue(cue, true);
+            assert!(sound.iter().any(|v| v.abs() > 0.001));
+            for (j, frame) in sound.chunks_exact(2).enumerate() {
+                let mix = |c: usize| {
+                    frame[c] + 0.65 * score[(i * 88200 + j * 2 + c) % score.len()] + air[(j * 2 + c) % air.len()]
+                };
+                for mono in [true, false] {
+                    let (l, r) = process_sample_pair(mix(0), mix(1), mono, 1);
+                    assert!(l.is_finite() && r.is_finite() && (!mono || l == r));
+                }
+            }
+        }
+    }
+}

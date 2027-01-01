@@ -320,10 +320,9 @@ impl HandInteraction {
         self.held?;
         #[cfg(feature = "production-voxel-frontend")]
         if self.carrying_clay {
-            return Some(
-                self.station_hint
-                    .unwrap_or("Click the gold ring or Studio to edit, the Kiln to load, or clear ground to place."),
-            );
+            return Some(self.station_hint.unwrap_or(
+                "Drop on the pottery wheel or Studio to edit, the Kiln to load, or clear ground to place.",
+            ));
         }
         Some(if self.placement_valid == Some(false) {
             "No room here. Move to clear ground to set down."
@@ -1277,6 +1276,9 @@ pub(super) fn input(
             clear_hold_state(&mut hand);
             hand.release_until = now + 0.18;
         }
+        if hand.held.is_some() && follow.enabled {
+            follow.enabled = false;
+        }
         advance_restored_hold(&mut hand, window.focused, window.cursor_position());
         let preserve_unentered =
             !window.focused && !esc && hand.held.is_some_and(|id| hand.is_unentered_restored_hold(id));
@@ -1292,14 +1294,15 @@ pub(super) fn input(
             if hand.carrying_clay {
                 if let Some((piece, studio)) = stations.destination(window, rt.world(), hand.ground) {
                     hand.station_hint = Some(if studio {
-                        "Click to edit this ball in Studio."
+                        "Drop here to edit this ball in Studio."
                     } else {
-                        "Click to load this ball in the Kiln."
+                        "Drop here to load this ball in the Kiln."
                     });
                     if cancel
                         && !esc
                         && window.focused
-                        && mouse.any_just_pressed([MouseButton::Left, MouseButton::Right])
+                        && (mouse.any_just_pressed([MouseButton::Left, MouseButton::Right])
+                            || mouse.any_just_released([MouseButton::Left, MouseButton::Right]))
                     {
                         let id = hand.held.unwrap();
                         if rt.dock_held_clay(id, piece) {
@@ -1453,6 +1456,7 @@ pub(super) fn input(
                     if let alife_world::orchard::OrchardReceipt::Picked(fruit_id) = receipt {
                         if rt.begin_player_hold(fruit_id).is_ok() {
                             hand.pin(fruit_id);
+                            follow.enabled = false;
                             hand.lifted_from = window.cursor_position().and_then(|p| {
                                 rt.world().island_dressing_state()?;
                                 let at = rt.world().entity(fruit_id)?.position;

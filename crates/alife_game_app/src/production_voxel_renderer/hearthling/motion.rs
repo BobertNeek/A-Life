@@ -172,8 +172,12 @@ impl Locomotion {
         }
         self.sampled = self.from.lerp(target.at, step.fraction);
         let rem = self.sampled - self.shown.at;
-        self.shown.at =
-            if rem.length_squared() < 1e-8 { self.sampled } else { self.shown.at + rem * (1. - (-dt / 0.045).exp()) };
+        self.shown.at = if rem.length_squared() < (0.003 * scale).powi(2) {
+            self.sampled
+        } else {
+            let settle = if self.from == target.at || step.stalled { 0.026 } else { 0.045 };
+            self.shown.at + rem * (1. - (-dt / settle).exp())
+        };
         if step.changed {
             let delta = target.at - self.committed.at;
             self.committed = target;

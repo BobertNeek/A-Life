@@ -191,7 +191,7 @@ pub(super) struct IslandMaterials {
     pub(super) bounds: Vec4,
     sky: Handle<Sky>,
     waters: [Handle<Water>; 4],
-    torrent: Handle<falls::Torrent>,
+    pub(super) torrent: Handle<falls::Torrent>,
     light: Option<SkyLight>,
     emitters: Vec<Handle<Gltf>>,
     water_quality: u32,

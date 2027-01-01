@@ -4,6 +4,65 @@ use crate::player_settings::QualityLevelWithOff as Q;
 use alife_world::{DayPhase, IslandClimate, IslandWeather, ISLAND_DAY_TICKS, NURSERY_CENTER};
 use bevy::camera::ClearColorConfig;
 use bevy::color::Mix;
+use bevy::light::{FogVolume, VolumetricFog, VolumetricLight};
+
+#[derive(Component)]
+struct IslandMist;
+
+// Limit shadow-map ray marching to the high preset. The ordinary distance
+// haze and low-lying patches still work without a shadow map.
+fn sunlight(world: &mut World, enabled: bool, focus: Vec3, fog: Color, humidity: f32) {
+    let sun = world
+        .query_filtered::<(Entity, &DirectionalLight, Has<VolumetricLight>), With<TerrainSun>>()
+        .iter(world)
+        .next()
+        .map(|(e, s, active)| (e, s.shadow_maps_enabled, active));
+    let on = enabled && sun.is_some_and(|(_, shadows, _)| shadows);
+    if let Some((e, _, active)) = sun {
+        if on != active {
+            if on {
+                world.entity_mut(e).insert(VolumetricLight);
+            } else {
+                world.entity_mut(e).remove::<VolumetricLight>();
+            }
+        }
+    }
+    let cam = world.query_filtered::<(Entity, Has<VolumetricFog>), With<VoxelCamera>>().iter(world).next();
+    if let Some((e, active)) = cam {
+        if on != active {
+            if on {
+                world.entity_mut(e).insert(VolumetricFog {
+                    ambient_intensity: 0.025,
+                    step_count: 16,
+                    jitter: 0.,
+                    ..default()
+                });
+            } else {
+                world.entity_mut(e).remove::<VolumetricFog>();
+            }
+        }
+    }
+    let old = world.query_filtered::<Entity, With<IslandMist>>().iter(world).next();
+    if !on {
+        if let Some(e) = old {
+            let _ = world.despawn(e);
+        }
+        return;
+    }
+    let pose = Transform::from_translation(focus).with_scale(Vec3::new(84., 28., 84.));
+    let medium = FogVolume {
+        fog_color: fog,
+        density_factor: 0.0016 + 0.004 * humidity,
+        scattering_asymmetry: 0.45,
+        light_intensity: 0.28,
+        ..default()
+    };
+    if let Some(e) = old {
+        world.entity_mut(e).insert((medium, pose));
+    } else {
+        world.spawn((IslandMist, RuntimeSceneRoot, medium, pose));
+    }
+}
 
 #[derive(Component)]
 struct Firefly {
@@ -17,6 +76,7 @@ struct CameraBaseline(ClearColorConfig, AmbientLight, DistanceFog);
 
 pub(super) fn restore_camera(world: &mut World) {
     world.remove_resource::<WeatherBlend>();
+    sunlight(world, false, Vec3::ZERO, Color::WHITE, 0.);
     let cam = world.query::<(Entity, &CameraBaseline)>().iter(world).next().map(|(e, b)| (e, b.clone()));
     if let Some((e, b)) = cam {
         let mut cam = world.entity_mut(e);
@@ -251,6 +311,8 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
         (Q::High | Q::Medium, Q::Medium | Q::High) => 0.6,
         _ => 0.,
     };
+    let humidity = (weather.mist() + 0.38 * weather.rain()).min(1.);
+    optics.mist = Vec4::new(strength, humidity, world.resource::<Time>().elapsed_secs() * 0.07, light.daylight);
     optics.shafts = light
         .position
         .normalize()
@@ -291,6 +353,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
             pose.rotation = rot;
         }
     }
+    sunlight(world, strength >= 1. && near_shadows, focus, light.fog, humidity);
     if let Some(camera) = view {
         sanctuary_render::update(world, focus, camera, raining);
     }
@@ -311,7 +374,8 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
     let evening = matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
     sanctuary_render::animate_hearth(world, climate, focus, elapsed, effects_tier);
     rain::sync(world, focus, span, raining, effects_tier);
-    if evening || *fireflies_active {
+    let pollen = !evening && !raining && matches!(effects_tier, Q::Medium | Q::High) && light.daylight > 0.18;
+    if pollen || evening || *fireflies_active {
         let mut any_visible = false;
         for (&Firefly { index: i, center, halo }, mut pose, mut vis) in
             world.query::<(&Firefly, &mut Transform, &mut Visibility)>().iter_mut(world)
@@ -322,7 +386,9 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
                 Q::Medium => i % 2 == 0,
                 Q::High => true,
             };
-            let active = evening && allowed && center.distance_squared(focus) < 95. * 95.;
+            let distance = center.distance(focus);
+            let dust = pollen && halo && i % 3 != 1;
+            let active = allowed && ((evening && distance < 95.) || (dust && distance < 26.));
             if active {
                 any_visible = true;
                 let ph = elapsed * (0.66 + unit(i, 12) * 0.55) + i as f32 * 2.4;
@@ -332,7 +398,16 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, mut fireflie
                 if halo {
                     pose.rotation = cam_rot;
                 }
-                pose.scale = Vec3::splat(0.52 + 0.53 * (ph.cos() * 0.5 + 0.5));
+                let pulse = 0.5 + 0.5 * (ph + 0.7 * (ph * 0.27).sin()).cos();
+                if dust {
+                    pose.translation =
+                        center + Vec3::new((ph * 0.29).sin() * 1.2, (ph * 0.31).cos() * 0.56, (ph * 0.41).sin() * 0.69);
+                    pose.scale = Vec3::splat(
+                        0.18 * pulse * (1. - smooth(12., 26., distance)) * smooth(0.18, 0.65, light.daylight),
+                    );
+                } else {
+                    pose.scale = Vec3::splat((0.23 + 0.82 * pulse) * (1. - smooth(72., 95., distance)));
+                }
             }
             vis.set_if_neq(if active { Visibility::Inherited } else { Visibility::Hidden });
         }

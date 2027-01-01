@@ -591,6 +591,7 @@ pub(super) fn sync_creature_blueprints(
             last_driver: None,
             last_eye_override: None,
             had_ground: false,
+            stance: Default::default(),
             since_pose: 0.,
             sleep: 0.,
             last_pose: None,

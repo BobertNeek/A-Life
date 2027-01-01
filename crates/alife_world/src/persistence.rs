@@ -123,9 +123,9 @@ impl PortableAssetDigest {
         Ok(Self(format!("fnv1a64:{:016x}", hash.finish())))
     }
     pub fn for_file(path: &Path) -> Result<Self, PersistenceError> {
-        Self::for_open_file(path, fs::File::open(path)?)
+        Self::for_open_file(path, &mut fs::File::open(path)?)
     }
-    fn for_open_file(path: &Path, file: fs::File) -> Result<Self, PersistenceError> {
+    fn for_open_file(path: &Path, file: &mut fs::File) -> Result<Self, PersistenceError> {
         use std::io::{BufRead, BufReader};
         let (mut hash, mut reader) = (Fnv1aWriter::new(), BufReader::with_capacity(256 * 1024, file));
         if is_portable_text_asset(path) {
@@ -334,7 +334,7 @@ impl AssetManifestEntry {
     fn validate(&self, root: &Path) -> Result<(), PersistenceError> {
         self.validate_in_memory()?;
         let path = root.join(Path::new(&self.relative_path));
-        let file = match fs::File::open(&path) {
+        let mut file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match self.presence {
@@ -352,16 +352,80 @@ impl AssetManifestEntry {
                 manifest_err(&self.asset_id, "asset size metadata does not match file")
             );
         }
-        let actual = PortableAssetDigest::for_open_file(&path, file)?;
-        bail_if!(
-            actual != self.digest,
-            PersistenceError::DigestMismatch {
-                asset_id: self.asset_id.clone(),
-                expected: self.digest.0.clone(),
-                actual: actual.0,
+        self.verify_reads("manifest", || {
+            use std::io::Seek;
+            file.rewind()?;
+            Ok(PortableAssetDigest::for_open_file(&path, &mut file)?)
+        })
+    }
+
+    // Raw compact JSON is the GPU asset ABI. Verify the actual buffer
+    // that will be decoded, even after the manifest pass.
+    pub fn read_checkpoint_bytes(&self, root: &Path) -> Result<Vec<u8>, PersistenceError> {
+        use std::io::{Read, Seek};
+        self.validate_in_memory()?;
+        let mut file = fs::File::open(root.join(&self.relative_path))?;
+        let mut bytes = Vec::new();
+        self.verify_reads("decode", || {
+            file.rewind()?;
+            bytes.clear();
+            file.read_to_end(&mut bytes)?;
+            bail_if!(
+                self.size_bytes.is_some_and(|n| n != bytes.len() as u64),
+                manifest_err(&self.asset_id, "GPU checkpoint asset size does not match its manifest entry")
+            );
+            Ok(PortableAssetDigest::for_bytes(&bytes))
+        })?;
+        Ok(bytes)
+    }
+
+    fn verify_reads(
+        &self,
+        stage: &str,
+        mut read: impl FnMut() -> Result<PortableAssetDigest, PersistenceError>,
+    ) -> Result<(), PersistenceError> {
+        let actual = read()?;
+        if actual == self.digest {
+            return Ok(());
+        }
+        // Never switch handles, repair the file, or derive an expected digest
+        // from disk. Only a transient read with two full matches may recover.
+        if self.asset_id.starts_with("gpu-brain.") {
+            let second = read()?;
+            let confirmed = second == self.digest && read()? == self.digest;
+            eprintln!(
+                "checkpoint integrity stage={stage} asset={} expected={} initial={} reread={} confirmed={confirmed}",
+                self.asset_id, self.digest.0, actual.0, second.0
+            );
+            if confirmed {
+                return Ok(());
             }
-        );
-        Ok(())
+        }
+        Err(PersistenceError::DigestMismatch {
+            asset_id: self.asset_id.clone(),
+            expected: self.digest.0.clone(),
+            actual: actual.0,
+        })
+    }
+}
+
+#[test]
+fn checkpoint_transient_read_requires_two_full_matches() {
+    let good = PortableAssetDigest::for_bytes(b"{}");
+    let bad = PortableAssetDigest::for_bytes(b"[]");
+    let entry = AssetManifestEntry {
+        asset_id: "gpu-brain.phenotype.fixture".into(),
+        relative_path: "gpu-brain/test.json".into(),
+        digest: good.clone(),
+        size_bytes: Some(2),
+        schema_version: 1,
+        presence: AssetPresence::Required,
+        kind: AssetKind::Other,
+        provenance: None,
+    };
+    for (reads, ok) in [([&bad, &good, &good], true), ([&bad, &bad, &good], false), ([&bad, &good, &bad], false)] {
+        let mut iter = reads.into_iter();
+        assert_eq!(entry.verify_reads("fixture", || Ok(iter.next().unwrap().clone())).is_ok(), ok);
     }
 }
 

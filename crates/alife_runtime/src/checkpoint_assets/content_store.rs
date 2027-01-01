@@ -256,21 +256,7 @@ impl GpuCheckpointAssetStore {
                 || entry.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION,
             bad("GPU checkpoint reference does not match its required manifest entry")
         );
-        let bytes = fs::read(self.root.join(&entry.relative_path))?;
-        let actual = PortableAssetDigest::for_bytes(&bytes);
-        bail_if!(
-            actual != asset_ref.digest,
-            PersistenceError::DigestMismatch {
-                asset_id: asset_ref.asset_id.clone(),
-                expected: asset_ref.digest.0.clone(),
-                actual: actual.0,
-            }
-        );
-        bail_if!(
-            entry.size_bytes.is_some_and(|expected| expected != bytes.len() as u64),
-            bad("GPU checkpoint asset size does not match its manifest entry")
-        );
-        Ok(bytes)
+        Ok(entry.read_checkpoint_bytes(&self.root)?)
     }
 
     pub(crate) fn read_json<T: DeserializeOwned>(

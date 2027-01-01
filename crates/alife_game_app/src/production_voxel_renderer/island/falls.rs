@@ -178,6 +178,32 @@ impl Jets {
     }
 }
 
+// The same GPU spray as Mist Falls, scaled to small player-made channels.
+// Keep only distinct plunge sites, not every sloping cell of the river.
+pub(super) fn spray(impacts: &[Vec3]) -> Option<Mesh> {
+    if impacts.is_empty() {
+        return None;
+    }
+    let mut jets = Jets::default();
+    for (index, &at) in impacts.iter().take(48).enumerate() {
+        for i in 0..36 {
+            let seed = 382 + 401 * index as u32 + i * 9;
+            let base = at + Vec3::new(scatter(seed) - 0.5, 0.12, scatter(seed + 1) - 0.5) * 0.42;
+            jets.billboard(
+                base,
+                [scatter(seed + 2), scatter(seed + 3), scatter(seed + 4), if i < 12 { 2.25 } else { 3.25 }],
+            );
+        }
+    }
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, jets.points)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, jets.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, jets.params)
+            .with_inserted_indices(Indices::U16(jets.indices)),
+    )
+}
+
 pub(super) fn spawn(world: &mut World, material: Handle<Torrent>) {
     for (index, fall) in CHUTES.into_iter().enumerate() {
         let mut jets = Jets::build(fall, 4701 + index as u32 * 5000);

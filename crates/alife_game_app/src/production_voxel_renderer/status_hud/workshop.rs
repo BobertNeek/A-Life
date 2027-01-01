@@ -218,8 +218,23 @@ pub(in crate::production_voxel_renderer) fn show_studio_ball(
     let Some(piece) = village.pieces.get(&studio).filter(|p| p.kind == "studio") else { return };
     let Some(body) = scene.entity(ball) else { return };
     let p = body.position;
-    let Some(view) = ball_view(piece, Vec3::new(p.x, p.y + body.radius, p.z)) else { return };
+    let center = Vec3::new(p.x, p.y + body.radius, p.z);
+    let Some(view) = ball_view(piece, center) else { return };
     commands.queue(move |world: &mut World| {
+        // Keep a player-composed shot if the ball is already in easy reach.
+        if let Ok((camera, pose)) =
+            world.query_filtered::<(&Camera, &GlobalTransform), With<VoxelCamera>>().single(world)
+        {
+            if let (Some(size), Ok(p)) = (camera.logical_viewport_size(), camera.world_to_viewport(pose, center)) {
+                let uv = p / size;
+                if uv.cmpgt(Vec2::splat(0.12)).all()
+                    && uv.cmplt(Vec2::splat(0.88)).all()
+                    && pose.translation().distance(center) < 23.
+                {
+                    return;
+                }
+            }
+        }
         let _ = world.run_system_cached_with(frame, view);
     });
 }
@@ -236,9 +251,10 @@ fn locate(world: &mut World, station: Station) -> Result<(u64, View), &'static s
         world.query_filtered::<(&Transform, &Camera), With<VoxelCamera>>().single(world).map_err(|_| RETRY)?;
     let size = cam.logical_viewport_size().unwrap_or(Vec2::ONE);
     let live = world.get_non_send::<BrainRuntime>().ok_or(RETRY)?.runtime.world();
-    let village = live.island_dressing_state().and_then(|d| d.village.as_deref()).ok_or(RETRY)?;
+    live.island_dressing_state().ok_or(RETRY)?;
+    let village = live.village_snapshot();
     let surface = live.terrain().ok_or(RETRY)?.surface();
-    let (id, p) = station.nearest(village, island::focus_on_surface(pose, surface).xz())?;
+    let (id, p) = station.nearest(&village, island::focus_on_surface(pose, surface).xz())?;
     let ground = surface.bed_height(p.x, p.z).ok_or(RETRY)?;
     Ok((id, station.view(p, ground, size.x / size.y.max(1.))))
 }

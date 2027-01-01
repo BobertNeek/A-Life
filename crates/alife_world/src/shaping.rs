@@ -271,17 +271,32 @@ impl Relief {
                 | Brush::Pour
         );
         let mut changes = Vec::new();
+        let mut pour_capacity = 0.0_f64;
         for (k, d, target) in samples {
             let [x, z] = point(k);
             let Some(old) = s.bed_height(x, z) else { continue };
-            let u = ((1. - d / r) / soft.max(0.001)).clamp(0., 1.);
+            // Feather the edge of earth brushes by at least a sample.
+            // Keep precision tools (terraces, ramps and foundation levelling) exact.
+            let falloff = if matches!(tool, Brush::Scoop | Brush::Pour | Brush::Lower | Brush::Raise) {
+                soft.max((1.35 * STEP / r).min(1.))
+            } else {
+                soft
+            };
+            let u = ((1. - d / r) / falloff.max(0.001)).clamp(0., 1.);
             let weight = u * u * (3. - 2. * u);
             if weight <= 0. || (height_tool && protected(k, [x, z])) {
                 continue;
             }
             let blend = |h: f32| old + (h - old) * (amount * weight).min(1.);
             let next = match tool {
-                Brush::Raise | Brush::Pour => old + amount * weight,
+                Brush::Raise => old + amount * weight,
+                // A heap builds first under the spout and tapers towards the toe.
+                // Actual displaced volume is still charged below.
+                Brush::Pour => {
+                    // Normalize the tapered pile to the corresponding scoop's capacity.
+                    pour_capacity += f64::from(amount * weight);
+                    old + amount * weight * (1. - 0.78 * (d / r).powi(2))
+                }
                 Brush::Lower | Brush::Scoop => old - amount * weight,
                 Brush::Level | Brush::Ramp => blend(target),
                 Brush::Terrace => blend((old / 2.).round() * 2.),
@@ -342,7 +357,11 @@ impl Relief {
         }
         let cell_area = f64::from(STEP) * f64::from(STEP);
         let volume: f64 = changes.iter().map(|(_, _, dh)| f64::from(dh.abs()) * cell_area).sum();
-        let fraction = if tool == Brush::Pour && volume > 0. { (f64::from(*clay) / volume).min(1.) } else { 1. };
+        let fraction = if tool == Brush::Pour && volume > 0. {
+            f64::from(*clay).min(pour_capacity * cell_area) / volume
+        } else {
+            1.
+        };
         let (mut moved_volume, mut water_changed) = (0.0_f64, false);
         for (k, h, dh) in changes {
             if tool == Brush::Restore {

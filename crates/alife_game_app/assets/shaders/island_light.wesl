@@ -11,6 +11,7 @@ struct IslandLight {
     tuning: vec4<f32>,
     water_uv: vec4<f32>,
     shafts: vec4<f32>,
+    mist: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> light: IslandLight;
 @group(0) @binding(4) var water_mask: texture_2d<f32>;
@@ -87,11 +88,14 @@ fn obscurance(p: Patch) -> f32 {
     // contact radius both falloffs are already zero, even on a level plane.
     if tuning.y > 0.0 && 2.0 * p.metres < 0.15 {
         let pixels = clamp(0.057/p.metres,1.6,5.0);
-        shade += 0.28*ring(p,pixels,0.15,false)*tuning.y;
+        shade += 0.35*ring(p,pixels,0.15,false)*tuning.y;
     }
     if tuning.x > 0.0 {
         let pixels = clamp(0.22/p.metres,3.0,16.0);
-        shade += 0.48*ring(p,pixels,0.47,true)*tuning.x;
+        shade += 0.46*ring(p,pixels,0.47,true)*tuning.x;
+        if tuning.x > 0.7 && p.metres < 0.036 {
+            shade += 0.18*ring(p,clamp(0.46/p.metres,5.0,24.0),0.91,false)*tuning.x;
+        }
     }
     return min(0.38,shade*nearby);
 }
@@ -199,7 +203,7 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         + sun_on_land * (shade_fill - 0.10*recession*daylight);
     let balance = mix(vec3(0.97,1.0,1.028),vec3(1.035,1.0,0.979),daylight)
         * mix(vec3(1.0),vec3(0.946,0.994,1.085),sun_on_land*recession);
-    let saturation = 1.0 + (0.082*sun+0.043*rain+0.056*sun_on_land*(1.0-recession))*shoulder;
+    let saturation = 1.0 - 0.19*recession + (0.082*sun+0.043*rain+0.056*sun_on_land*(1.0-recession))*shoulder;
     let graded = max(vec3(0.0),mix(vec3(y),color,saturation)) * mix(vec3(1.0),gain * balance,shoulder);
     let shade = min(0.83,occlusion * (1.0+0.24*sun_on_land)) * (0.67 + 0.33*smoothstep(0.018,0.12,y))
         * (1.0-smoothstep(0.54,1.93,y));
@@ -212,5 +216,19 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let neutral = min(graded.r,min(graded.g,graded.b));
     let tint = vec3(0.20,-0.0342142,-0.25) * neutral * warmth;
     let rays = vec3(1.0,0.79,0.48)*light_shafts(pos.xy,z);
-    return vec4(graded*(1.0-shade) + tint*shade + rays,scene.a);
+    // Cool skylight in sheltered areas. Keep the warm local lights and the
+    // darkest contact line intact, with a soft bounce above it.
+    let sheltered = (1.0-amber)*(1.0-daylight)*sun_on_land*(1.0-recession);
+    let bounce = sheltered*(1.0-shade)*min(0.09,y);
+    var result = graded*(1.0-shade) + tint*shade + rays + vec3(0.046,0.079,0.19)*bounce;
+    if light.mist.x > 0.0 && z > 0.0000001 && view.clip_from_view[3].w != 1.0 {
+        let q = world_at(pos.xy,z);
+        let dist = distance(q,view.world_position);
+        let layer = (1.0-smoothstep(6.0,19.0,q.y))*smoothstep(4.0,26.0,dist)*(1.0-smoothstep(85.0,180.0,dist));
+        let wind = light.mist.z;
+        let drift = sin(q.x*0.18+wind+sin(q.z*0.12))*cos(q.z*0.21+wind*0.49);
+        let haze = (0.07+0.21*light.mist.y)*light.mist.x*layer*smoothstep(-0.57,0.87,drift);
+        result = mix(result,mix(vec3(0.062,0.083,0.14),vec3(0.61,0.72,0.76),light.mist.w),haze);
+    }
+    return vec4(result,scene.a);
 }

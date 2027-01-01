@@ -184,11 +184,13 @@ fn vertex(raw: Vertex) -> VertexOutput {
         anchor = 0.13 + 0.08 * sin(dot(position.xz, vec2(1.3, 0.6)));
     }
     let time = globals.time;
-    let gust = sin(time * 1.17 - dot(root, vec2(0.105, 0.079)));
+    let gust_front = 0.64+0.36*sin(time*0.83-dot(root,vec2(0.41,0.19)));
+    let gust = sin(time * 1.17 - dot(root, vec2(0.105, 0.079))) * gust_front;
     let flutter = sin(time * 2.43 + dot(root, vec2(0.81, 0.42)));
     if grass {
         let sway = (gust * 0.75 + flutter * 0.25) * anchor * wind.settings.y * 0.32;
-        position += vec4(sway, 0.0, sway * 0.54, 0.0);
+        let bow = anchor * wind.settings.y * (0.12*wind.season.w + 0.06*gust*gust);
+        position += vec4(sway, -bow, sway * 0.54, 0.0);
     } else if wind.settings.z > 0.0 {
 @if(VERTEX_COLORS) {
         if distant {
@@ -246,7 +248,9 @@ fn vertex(raw: Vertex) -> VertexOutput {
                 * sin(dot(root,vec2(-0.33,0.13)) + soil.g*7.0));
             let tip = top * mix(vec3(0.52,0.88,0.57),vec3(1.47,0.89,0.39),dry);
             let t = sqrt(in.color.a);
-            dye = mix(soil * vec3(0.10,0.17,0.15), tip, 0.28 + 0.72*t)
+            let backlit = smoothstep(0.61,1.0,t)*wind.sunlight.w*(1.0-wind.season.w);
+            let tips = tip * (vec3(1.0)+vec3(0.23,0.125,0.019)*backlit);
+            dye = mix(soil * vec3(0.24,0.32,0.22), tips, 0.17 + 0.83*t)
                 * mix(0.20, 1.14, t) * mix(0.57,1.0,openness) * (0.76+0.36*shade);
         } else {
             // Petals, seed heads and low clover retain their own pigments.

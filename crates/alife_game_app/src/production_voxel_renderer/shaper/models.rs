@@ -12,6 +12,8 @@ pub(super) struct Stage {
     roots: BTreeMap<u64, (Entity, String)>,
     ghost: Option<(Entity, String)>,
     ring: Option<Entity>,
+    wheels: BTreeMap<u64, Entity>,
+    initial: Option<Arc<Village>>,
     pads: BTreeMap<u64, Option<Entity>>,
     load: Option<Entity>,
     pub(super) village: Option<Arc<Village>>,
@@ -226,6 +228,36 @@ pub(super) fn publish(world: &mut World, village: Option<Arc<Village>>) {
     }
 }
 
+// Low enough to walk across. The brass rings and wet clay mark the drop surface
+// even before the Hand picks a ball up.
+fn wheel(world: &mut World) -> Entity {
+    let root = world.spawn((Transform::default(), Visibility::Inherited, RuntimeSceneRoot)).id();
+    for (radius, height, y, rgb, brass) in [
+        (0.65, 0.28, -0.09, [0.36, 0.17, 0.10], false),
+        (0.68, 0.05, 0.075, [0.88, 0.54, 0.19], true),
+        (0.61, 0.035, 0.112, [0.13, 0.34, 0.32], false),
+        (0.47, 0.012, 0.132, [0.94, 0.69, 0.28], true),
+        (0.44, 0.012, 0.139, [0.18, 0.40, 0.36], false),
+        (0.29, 0.025, 0.15, [0.74, 0.33, 0.15], false),
+    ] {
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(radius, height));
+        let color = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            base_color: Color::srgb(rgb[0], rgb[1], rgb[2]),
+            metallic: if brass { 0.58 } else { 0. },
+            perceptual_roughness: 0.38,
+            ..default()
+        });
+        world.spawn((
+            ChildOf(root),
+            Mesh3d(mesh),
+            MeshMaterial3d(color),
+            Transform::from_xyz(0., y, 0.),
+            Pickable::IGNORE,
+        ));
+    }
+    root
+}
+
 pub(super) fn project(world: &mut World) {
     let Some(s) = world
         .get_resource::<creature_grounding::SelectedTerrain>()
@@ -233,6 +265,9 @@ pub(super) fn project(world: &mut World) {
         .map(|t| t.0.surface().clone())
     else {
         if let Some(mut stage) = world.remove_resource::<Stage>() {
+            for e in stage.wheels.values() {
+                let _ = world.despawn(*e);
+            }
             for pad in stage.pads.values_mut() {
                 clear_marker(world, pad);
             }
@@ -354,15 +389,29 @@ pub(super) fn project(world: &mut World) {
         }
     }
     stage.nursery.finish_frame();
-    // A temporary pottery-wheel target at each finished Studio. Use the same
+    // A permanent pottery wheel at each finished Studio. Use the same
     // rotated door and terrain as the pointer, even between worker frames.
     use hearthling::ferracotta::kiln;
     let carrying =
         world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() && h.carrying_clay);
-    let studios = stage.village.as_deref().filter(|_| carrying);
-    stage.pads.retain(|id, slot| {
+    if stage.village.is_none() && stage.initial.is_none() {
+        stage.initial = world.get_non_send::<BrainRuntime>().map(|r| r.runtime.world().village_snapshot());
+    }
+    let studios = stage.village.as_deref().or(stage.initial.as_deref());
+    stage.wheels.retain(|id, e| {
+        if world.get_entity(*e).is_err() {
+            return false;
+        }
         let keep =
             studios.is_some_and(|v| v.pieces.get(id).is_some_and(|p| p.kind == "studio" && v.progress(*id) >= 1.));
+        if !keep {
+            let _ = world.despawn(*e);
+        }
+        keep
+    });
+    stage.pads.retain(|id, slot| {
+        let keep = carrying
+            && studios.is_some_and(|v| v.pieces.get(id).is_some_and(|p| p.kind == "studio" && v.progress(*id) >= 1.));
         if !keep {
             clear_marker(world, slot);
         }
@@ -375,13 +424,22 @@ pub(super) fn project(world: &mut World) {
             }
             let center = kiln::studio_pad(p);
             let at = Vec3::new(center.x, s.bed_height(center.x, center.y).unwrap_or_default(), center.y);
+            let e = *stage.wheels.entry(id).or_insert_with(|| wheel(world));
+            world.get_mut::<Transform>(e).unwrap().set_if_neq(Transform::from_translation(at));
+            if !carrying {
+                continue;
+            }
             let radius = kiln::DROP_RADIUS;
+            let hover = world
+                .get_resource::<god_hand::HandInteraction>()
+                .and_then(|h| h.ground)
+                .is_some_and(|g| g.xz().distance(center) <= radius);
             let geometry = Geometry::Ring { surface: Surface(Arc::downgrade(&s)), at, radius, ramp: None, piece: None };
             show_marker(
                 world,
                 stage.pads.entry(id).or_default(),
                 geometry,
-                &stage.colors[6],
+                &stage.colors[if hover { 4 } else { 6 }],
                 Transform::default(),
                 || outline(&s, at, None, radius, None),
             );
@@ -510,7 +568,20 @@ pub(super) fn project(world: &mut World) {
     if let Some(at) = marker.filter(|_| clay > 0. && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour))) {
         let size = (clay * 0.24).cbrt().min(1.5);
         let pose = Transform::from_translation(at + Vec3::Y * 2.);
-        show_marker(world, &mut stage.load, Geometry::Load(size), &stage.colors[2], pose, || Sphere::new(size).into());
+        show_marker(world, &mut stage.load, Geometry::Load(size), &stage.colors[2], pose, || {
+            let mut mound = Sphere::new(size).mesh().ico(2).unwrap();
+            if let Some(bevy::mesh::VertexAttributeValues::Float32x3(pts)) =
+                mound.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+            {
+                for p in pts {
+                    let n = Vec3::from(*p) / size;
+                    let lumps = 1. + 0.12 * (n.x * 5. + n.z * 3.).sin() * (n.y * 6. - n.z * 2.).cos();
+                    *p = (n * Vec3::new(1.14, 0.78, 1.1) * lumps * size).to_array();
+                }
+            }
+            mound.compute_smooth_normals();
+            mound
+        });
     } else {
         clear_marker(world, &mut stage.load);
     }

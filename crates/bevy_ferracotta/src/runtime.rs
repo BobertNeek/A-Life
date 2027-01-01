@@ -369,6 +369,7 @@ pub struct CreatureVisualRig {
     last_driver: Option<CreatureAnimationDriver>,
     last_eye_override: Option<f32>,
     had_ground: bool,
+    stance: HashMap<PartKey, Vec3>,
     since_pose: f32,
     sleep: f32,
     spine: Vec<Vec3>,

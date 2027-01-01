@@ -190,12 +190,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Soft fur velvet rim & optional iridescent beetle sheen.
     let v = unit(view.world_position - in.world_position.xyz);
     let fresnel = pow(max(1.0 - clamp(dot(pbr.N, v), 0.0, 1.0), 1e-5), 2.8);
+    // A thin sky reflection follows the smooth silhouette. Keep the ground-facing
+    // surfaces dark, avoid painted outlines on fur or already luminous materials.
+    let horizon = smoothstep(-0.17,0.48,world_n.y);
+    let sky_edge = pow(1.0 - clamp(dot(world_n,v),0.0,1.0),4.0) * horizon;
+    let sky_gain = (1.0-clamp(velvet+gel+irid,0.0,1.0))*sky_edge;
+    lit = vec4<f32>(lit.rgb + sky_gain*mix(pigment,vec3<f32>(0.50,0.74,0.98),0.68)*0.14,lit.a);
     // Simulate depth with a bright gel rim over opaque skin.
     let scatter = gel * (0.13 + 0.6 * fresnel) * (0.55 + detail.r);
     lit = vec4<f32>(lit.rgb + scatter * mix(pigment, vec3<f32>(0.72,0.94,1.),fresnel),lit.a);
     if velvet > 0.01 {
         let warm_rim = mix(pbr.material.base_color.rgb, vec3<f32>(0.96, 0.86, 0.72), 0.36);
-        lit = vec4<f32>(lit.rgb + warm_rim * fresnel * velvet * 0.34, lit.a);
+        lit = vec4<f32>(lit.rgb + warm_rim * fresnel * velvet * (0.12+0.26*horizon), lit.a);
     }
     if irid > 0.01 {
         let shift = 0.5 + 0.5 * cos(vec3<f32>(0.0, 2.094, 4.188) + fresnel * 4.5 + sample_pos.y * 2.0);

@@ -263,6 +263,25 @@ fn synthesize(sound: Sound, looping: bool) -> Samples {
     Samples(out.into())
 }
 
+#[test]
+fn complete_environment_and_foley_bank_decodes_without_an_audio_device() {
+    for (i, sound) in AMBIENCE.into_iter().chain(FOLEY).enumerate() {
+        let track = synthesize(sound, i < AMBIENCE.len());
+        let samples: Vec<_> = track.decoder().collect();
+        assert_eq!(samples.len(), track.0.len());
+        let check = |s: &[f32]| {
+            assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+            assert!(s.iter().any(|v| v.abs() > 0.001));
+        };
+        check(&samples);
+        if i >= AMBIENCE.len() {
+            for room in 0..3 {
+                check(&acoustics::filter(&samples, room));
+            }
+        }
+    }
+}
+
 fn path_volume(point: Vec2, path: &[Vec2], reach: f32) -> f32 {
     let d2 = path
         .windows(2)

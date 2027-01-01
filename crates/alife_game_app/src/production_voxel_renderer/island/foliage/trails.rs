@@ -32,30 +32,33 @@ pub(super) struct Meadow {
     last: BTreeMap<u64, Vec2>,
     wear: BTreeMap<(i32, i32), f32>,
     tick: Option<u64>,
+    corner: IVec2,
 }
 impl Meadow {
-    fn walk(&mut self, id: u64, at: Vec2) {
-        let Some(old) = self.last.insert(id, at) else { return };
-        let d = old.distance(at);
-        if !(0.001..=1.5).contains(&d) {
-            return;
-        }
-        let steps = (d * SCALE).ceil() as usize;
-        for k in 1..=steps {
-            let p = old.lerp(at, k as f32 / steps as f32);
-            let cell = (p * SCALE).round().as_ivec2();
-            let entry = self.wear.entry((cell.x, cell.y)).or_default();
-            *entry = (*entry + 0.41 * d / steps as f32).min(1.);
-        }
-    }
-
     pub(super) fn update(&mut self, world: &mut World, focus: Vec2, handle: Handle<Image>, reduced: bool) -> Vec4 {
         let frame = world.get_resource::<PresentationFrames>();
         let tick = frame.map(|f| f.current.authoritative_world_tick.raw());
         if tick < self.tick {
             *self = Self::default();
         }
-        let elapsed = tick.unwrap_or_default().saturating_sub(self.tick.unwrap_or_default());
+        // Keep the last published wear field while the GPU worker owns the world.
+        if let Some(owner) = world.get_non_send::<crate::bevy_shell::BrainRuntime>() {
+            let state = owner.runtime.world().island_dressing_state();
+            self.wear.clear();
+            if let (Some(state), Some(now)) = (state, tick) {
+                for (&key, &mark) in &state.footpaths {
+                    let at = Vec2::from(alife_world::shaping::point(key));
+                    if (at - focus).abs().max_element() > AREA * 0.5 + 1. {
+                        continue;
+                    }
+                    let w = alife_world::IslandDressingState::wear_at(mark, now) as f32 / 3000.;
+                    if w > 0. {
+                        let cell = (at * SCALE).round().as_ivec2();
+                        self.wear.insert((cell.x, cell.y), w);
+                    }
+                }
+            }
+        }
         let hand = world.get_resource::<god_hand::HandInteraction>();
         let palm = hand
             .and_then(|h| h.position.zip(h.ground))
@@ -63,18 +66,13 @@ impl Meadow {
             .map(|(p, _)| p.xz());
         let held = hand.and_then(|h| h.held);
         if let Some(f) = frame.filter(|_| tick != self.tick) {
-            let decay = (-(elapsed as f32) / 4800.).exp();
-            self.wear.retain(|_, w| {
-                *w *= decay;
-                *w > 0.012
-            });
             self.last.retain(|id, _| f.current.object(alife_core::WorldEntityId(*id)).is_some());
             for o in f.current.objects().filter(|o| o.kind == alife_world::WorldObjectKind::Agent) {
                 if held == Some(o.id) {
                     self.last.remove(&o.id.raw());
                     continue;
                 }
-                self.walk(o.id.raw(), Vec2::new(o.position.x, o.position.z));
+                self.last.insert(o.id.raw(), Vec2::new(o.position.x, o.position.z));
             }
             self.tick = tick;
         }
@@ -82,8 +80,32 @@ impl Meadow {
         let mut images = world.resource_mut::<Assets<Image>>();
         let Some(mut image) = images.get_mut(&handle) else { return Vec4::ZERO };
         let Some(data) = image.data.as_mut() else { return Vec4::ZERO };
-        for px in data.chunks_exact_mut(4) {
-            px.copy_from_slice(&[128, 128, 0, 0]);
+        // A bent blade springs back over several samples. Do not drag a
+        // previous camera tile's bends across the world as the camera pans.
+        let delta = corner - self.corner;
+        if delta != IVec2::ZERO {
+            let shift = (delta.x + SIDE * delta.y) * 4;
+            if shift.unsigned_abs() < data.len() as u32 {
+                if shift > 0 {
+                    data.rotate_left(shift as usize);
+                } else {
+                    data.rotate_right((-shift) as usize);
+                }
+            }
+        }
+        self.corner = corner;
+        for (i, px) in data.chunks_exact_mut(4).enumerate() {
+            let x = i as i32 % SIDE + delta.x;
+            let z = i as i32 / SIDE + delta.y;
+            if reduced || !(0..SIDE).contains(&x) || !(0..SIDE).contains(&z) {
+                px.copy_from_slice(&[128, 128, 0, 0]);
+            } else {
+                for c in &mut px[..2] {
+                    *c = (128. + (*c as f32 - 128.) * 0.52).round() as u8;
+                }
+                px[2] = 0;
+                px[3] = (px[3] as f32 * 0.52) as u8;
+            }
         }
         let mut stamp = |center: Vec2, radius: f32, wear: f32| {
             let p = center * SCALE - corner.as_vec2();
@@ -105,7 +127,7 @@ impl Meadow {
             }
         };
         for (&(x, z), &w) in &self.wear {
-            stamp(Vec2::new(x as f32, z as f32) / SCALE, 0.52, w);
+            stamp(Vec2::new(x as f32, z as f32) / SCALE, 0.85, w);
         }
         if !reduced {
             for &at in self.last.values() {
@@ -122,17 +144,7 @@ impl Meadow {
 
 #[cfg(test)]
 #[test]
-fn paths_require_travel_and_seasons_wrap() {
-    let mut m = Meadow::default();
-    for x in [0., 0., 20.] {
-        m.walk(1, Vec2::new(x, 0.));
-    }
-    assert!(m.wear.is_empty());
-    for _ in 0..16 {
-        m.walk(1, Vec2::new(20.2, 0.));
-        m.walk(1, Vec2::new(20., 0.));
-    }
-    assert_eq!(m.wear[&(80, 0)], 1.);
+fn seasons_wrap() {
     assert!(season(0., false).abs_diff_eq(season(16., false), 0.001));
     assert_eq!(season(8., false).y, 1.);
 }

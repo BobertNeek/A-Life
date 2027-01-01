@@ -85,6 +85,120 @@ pub(super) fn apply(v: &HearthlingVisual, d: &mut Driver, pose: Option<&SolvedCr
     d.body_rotation *= v.motion.weight_shift() * Quat::from_euler(EulerRot::XYZ, pitch, 0., roll);
 }
 
+#[derive(Default)]
+pub(super) struct Attention {
+    pub(super) food: Option<(WorldEntityId, Vec3)>,
+    gaze: Vec2,
+    amount: f32,
+    extension: f32,
+}
+
+fn aim(root: &Transform, at: Vec3, distance: f32) -> Option<(f32, Vec2)> {
+    let local = root.rotation.inverse() * (at - root.translation);
+    let range = local.xz().length();
+    if range > distance || local.z < 0.25 * range || local.y.abs() > distance {
+        return None;
+    }
+    let yaw = -local.x.atan2(local.z);
+    let pitch = (local.y - 0.65 * root.scale.y.abs()).atan2(range.max(0.2));
+    Some((range, Vec2::new(yaw, pitch).clamp(Vec2::splat(-0.85), Vec2::splat(0.85))))
+}
+
+impl Attention {
+    // Visual response only. The current snapshot decides ownership and eating.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update(
+        &mut self,
+        d: &mut Driver,
+        root: &Transform,
+        model: &Transform,
+        pose: &SolvedCreaturePose,
+        hand: Option<Vec3>,
+        things: impl Iterator<Item = (WorldEntityId, Vec3, bool)>,
+        carrying: bool,
+        owned: bool,
+        dt: f32,
+    ) {
+        if d.paused {
+            return;
+        }
+        let scale = root.scale.y.abs().clamp(0.55, 1.6);
+        let near = things
+            .filter_map(|(id, at, food)| {
+                let (range, gaze) = aim(root, at, 2.6 * scale)?;
+                Some((range, id, at, food, gaze))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let look = hand.and_then(|at| aim(root, at, 2.8 * scale)).map(|p| p.1).or_else(|| near.map(|p| p.4));
+        let blend = 1. - (-dt * 12.).exp();
+        if let Some(look) = look {
+            self.gaze = self.gaze.lerp(look, blend);
+        }
+        let notice = look.is_some() && d.target.is_none() && d.activity != AnimationActivity::Signaling;
+        self.amount += (if notice { 1. } else { 0. } - self.amount) * blend;
+        let weight = self.amount * (1. - d.gaze.x.abs()).max(0.) * 0.77;
+        d.gaze = d.gaze.lerp(self.gaze, weight);
+        if let Some((_, yaw)) = &mut d.head_turn {
+            *yaw += self.gaze.x * weight * 0.31;
+        }
+        let mut strength = 0.;
+        if carrying {
+            if !owned {
+                self.food = None;
+                self.extension = 0.;
+            }
+        } else if let Some((range, id, at, true, _)) =
+            near.filter(|p| p.0 < 1.55 * scale && notice && d.activity == AnimationActivity::Moving)
+        {
+            if self.food.is_none_or(|(old, _)| old != id) {
+                self.extension = 0.;
+            }
+            self.food = Some((id, at));
+            strength = ease((1.55 - range / scale) / 0.78);
+        }
+        self.extension += (strength - self.extension) * (1. - (-dt * if carrying { 8. } else { 19. }).exp());
+        if self.extension < 0.005 {
+            self.food = None;
+            return;
+        }
+        let Some((_, at)) = self.food else { return };
+        if !carrying && (d.target.is_some() || d.activity == AnimationActivity::Signaling) {
+            return;
+        }
+        let transform = root.compute_affine() * model.compute_affine();
+        if transform.matrix3.determinant().abs() < 1e-8 {
+            return;
+        }
+        let local = transform.inverse().transform_point3(at);
+        let Some(arm) =
+            pose.limbs.iter().filter(|l| l.role == PartRole::ManipulatorLimb && l.joints.len() >= 2).min_by(|a, b| {
+                Vec3::from(a.joints[0])
+                    .distance_squared(local)
+                    .total_cmp(&Vec3::from(b.joints[0]).distance_squared(local))
+            })
+        else {
+            return;
+        };
+        let shoulder = Vec3::from(arm.joints[0]);
+        let length: f32 = arm.joints.windows(2).map(|p| Vec3::from(p[0]).distance(Vec3::from(p[1]))).sum();
+        if !length.is_finite() || length < 0.001 {
+            return;
+        }
+        let rest = d.target.unwrap_or(shoulder - Vec3::Y * length * 0.91);
+        let reach = shoulder + (local - shoulder).clamp_length_max(length * 0.99);
+        d.target = Some(rest.lerp(reach, self.extension));
+        d.body_rotation *= Quat::from_rotation_x(0.11 * self.extension);
+    }
+}
+
+#[test]
+fn attention_tracks_world_direction_and_rejects_objects_behind() {
+    let root = Transform::from_rotation(Quat::from_rotation_y(PI / 2.));
+    assert!(aim(&root, Vec3::X, 2.).is_some());
+    assert!(aim(&root, -Vec3::X, 2.).is_none());
+    assert!(aim(&root, Vec3::X * 3., 2.).is_none());
+}
+
 // Only move a real carried object. Atomic bites have no residual food to
 // duplicate. Without a wrist, keep the ordinary body-relative placement.
 #[allow(clippy::type_complexity)]
@@ -139,6 +253,7 @@ mod tests {
                 let bp = family.form(form);
                 let original = bp.clone();
                 let mut d = Driver::default();
+                let mut focus = Attention::default();
                 for frame in 0..12 {
                     set_stride(&mut d, &bp, frame as f32 / 12.);
                     let pose = bevy_ferracotta::ferracotta_core::ik::solve_with_skin(
@@ -153,6 +268,23 @@ mod tests {
                     let target = reach(&pose, frame as f32 / 12., 1.);
                     assert!(target.is_none_or(|v| v.is_finite()));
                     assert!(pose.root_y_offset.is_finite());
+                    d.activity = AnimationActivity::Moving;
+                    d.target = None;
+                    d.paused = false;
+                    focus.update(
+                        &mut d,
+                        &Transform::IDENTITY,
+                        &Transform::from_rotation(Quat::from_rotation_y(PI)),
+                        &pose,
+                        None,
+                        std::iter::once((WorldEntityId(77), Vec3::new(0.15, 0.16, 0.56), true)),
+                        false,
+                        false,
+                        1. / 30.,
+                    );
+                    assert_eq!(d.target.is_some(), target.is_some());
+                    assert!(d.target.is_none_or(|point| point.is_finite()));
+                    assert!(d.gaze.is_finite());
                     if !pose.limbs.iter().any(|l| l.role == PartRole::ManipulatorLimb) {
                         assert!(target.is_none());
                     }

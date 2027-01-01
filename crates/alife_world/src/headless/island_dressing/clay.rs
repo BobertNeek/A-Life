@@ -8,6 +8,15 @@ use std::sync::Arc;
 
 const STUDIO_BALL_REACH: f32 = 0.45;
 
+impl Piece {
+    pub const WHEEL_RADIUS: f32 = 0.72;
+    pub fn accepts_studio_ball(&self, x: f32, z: f32) -> bool {
+        let [cx, cz] = self.studio_wheel();
+        self.kind == "studio"
+            && (self.distance(x, z) <= STUDIO_BALL_REACH || (x - cx).hypot(z - cz) <= Self::WHEEL_RADIUS)
+    }
+}
+
 fn blend(a: &CreatureBlueprint, b: &CreatureBlueprint, seed: u64) -> CreatureBlueprint {
     let mut child = crossover_family(a, b, seed, Default::default());
     if a.name == "Kilnkin" && b.name == "Kilnkin" {
@@ -79,7 +88,7 @@ impl HeadlessWorld {
         v.pieces.iter().any(|(piece_id, p)| {
             p.kind == "studio"
                 && !v.forming.contains_key(piece_id)
-                && p.distance(body.position.x, body.position.z) <= STUDIO_BALL_REACH
+                && p.accepts_studio_ball(body.position.x, body.position.z)
         })
     }
 
@@ -125,7 +134,7 @@ impl HeadlessWorld {
                 if distance(pos, self.entity(id)?.position) >= 1.15 {
                     return None;
                 }
-            } else if piece.distance(x, z) > STUDIO_BALL_REACH
+            } else if !piece.accepts_studio_ball(x, z)
                 || v.pieces.values().any(|p| !p.plant() && p.distance(x, z) < ball_radius)
                 || self.island_care_at(pos, IslandCareKind::Incubator, 1.2).is_some()
             {
@@ -144,6 +153,10 @@ impl HeadlessWorld {
             })
         };
         if kiln_id.is_none() {
+            let [x, z] = piece.studio_wheel();
+            if let Some(pos) = valid_site(x, z).filter(|_| clear_of_loose(x, z)) {
+                return Some(pos);
+            }
             let ([w, d], (sin, cos)) = (piece.extent(), piece.yaw.sin_cos());
             let (gap, spacing) = ((STUDIO_BALL_REACH + ball_radius) * 0.5, 2. * ball_radius + 0.08);
             for (half, edge, side) in
@@ -164,9 +177,9 @@ impl HeadlessWorld {
             return None;
         }
         let avoids_flush_studio = |x: f32, z: f32| {
-            !v.pieces.iter().any(|(pid, p)| {
-                p.kind == "studio" && !v.forming.contains_key(pid) && p.distance(x, z) <= STUDIO_BALL_REACH
-            })
+            !v.pieces
+                .iter()
+                .any(|(pid, p)| p.kind == "studio" && !v.forming.contains_key(pid) && p.accepts_studio_ball(x, z))
         };
         let try_kiln_spot =
             |x, z| valid_site(x, z).filter(|p| avoids_flush_studio(p.x, p.z) && clear_of_loose(p.x, p.z));
@@ -523,6 +536,10 @@ mod tests {
             (Some(&edited), &expected_genome, expected_appearance)
         );
         assert!(w.load_station_ball(ball, kiln_id) && w.ball_at_kiln(ball) && !w.ball_at_studio(ball));
+        assert!(w.load_station_ball(ball, studio_id) && w.ball_at_studio(ball));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
+        assert!(w.load_station_ball(ball, kiln_id) && w.ball_at_kiln(ball));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
         let deadline = w.island_dressing_state().unwrap().eggs[&ball.raw()].hatch_at;
         w.set_island_hatch_limit(2);
         assert!(!w.fire_clay_ball(ball).unwrap());

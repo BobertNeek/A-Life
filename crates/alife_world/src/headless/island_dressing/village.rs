@@ -107,6 +107,13 @@ fn pond_plant(kind: &str) -> bool {
 }
 
 impl Piece {
+    /// Preferred seat on the wheel just outside the Studio door.
+    pub fn studio_wheel(&self) -> [f32; 2] {
+        let (s, c) = self.yaw.sin_cos();
+        let offset = self.extent()[1] + 0.9;
+        [self.x + s * offset, self.z + c * offset]
+    }
+
     pub fn needs_water(&self, world: &HeadlessWorld) -> bool {
         pond_plant(&self.kind) && world.island_water_at(self.x, self.z).is_none()
     }

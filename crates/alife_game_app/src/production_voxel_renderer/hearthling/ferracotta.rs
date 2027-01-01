@@ -24,6 +24,7 @@ struct Family {
 }
 #[derive(Component)]
 struct Dressed {
+    attention: gestures::Attention,
     family: Family,
     form: Form,
 }
@@ -151,7 +152,7 @@ pub(super) fn install(app: &mut App) {
             .after(live_food_projection::align_carried_care_objects)
             .before(bevy::transform::TransformSystems::Propagate),
     );
-    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation))
+    app.add_systems(PostUpdate, (ground_probes, project).chain().after(super::animate).before(FerracottaPresentation))
         .add_systems(
             PostUpdate,
             hand_contact
@@ -448,7 +449,7 @@ pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppear
     world.entity_mut(root).insert((
         visual,
         fur::CoatWetness::new(appearance),
-        Dressed { family, form },
+        Dressed { family, form, attention: default() },
         Skin::new(bp),
         driver,
         RenderTier::Auto,
@@ -551,7 +552,34 @@ fn hand_contact(
     hand.position = Some(body.translation + offset);
 }
 
+fn ground_probes(
+    mut commands: Commands,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    actors: Query<(Entity, &HearthlingVisual, Has<bevy_ferracotta::CreatureGround>), With<Dressed>>,
+) {
+    use bevy_ferracotta::{CreatureGround, GroundHit};
+    for (entity, visual, active) in &actors {
+        let Some(terrain) = terrain.as_ref().filter(|_| !visual.body_language.carried_by_hand) else {
+            if active {
+                commands.entity(entity).remove::<CreatureGround>();
+            }
+            continue;
+        };
+        if active && !terrain.is_changed() {
+            continue;
+        }
+        let s = terrain.0.surface().clone();
+        commands.entity(entity).insert(CreatureGround::new(move |p| {
+            let h = s.height(p.x, p.z)?;
+            let dx = h - s.height(p.x + 0.08, p.z).unwrap_or(h);
+            let dz = h - s.height(p.x, p.z + 0.08).unwrap_or(h);
+            Some(GroundHit { height: h + 0.01, normal: Vec3::new(dx, 0.08, dz).normalize() })
+        }));
+    }
+}
+
 type DressedActor<'a> = (
+    &'a Transform,
     &'a CreatureVisualMarker,
     &'a mut HearthlingVisual,
     &'a mut Dressed,
@@ -565,9 +593,13 @@ fn project(
     runtime: Option<NonSend<BrainRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     ux: Option<Res<PlayState>>,
+    frame: Option<Res<PresentationFrames>>,
+    time: Res<Time>,
+    things: Query<(&live_food_projection::LiveCareObject, &Transform)>,
+    bones: Query<&Transform>,
     mut actors: Query<DressedActor<'_>>,
 ) {
-    for (marker, mut v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
+    for (root, marker, mut v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
         // A loaded scene can be prepared before the new runtime is installed.
         // Resolve its visual identity again against the committed world.
         let saved = runtime
@@ -629,6 +661,33 @@ fn project(
         next.body_offset = body_offset;
         next.body_rotation = body_rotation;
         gestures::apply(&v, &mut next, rig.filter(|_| !swapped).and_then(|r| r.last_pose.as_ref()), led);
+        if swapped || led || v.body_language.carried_by_hand || next.activity == AnimationActivity::Sleeping {
+            selection.attention = default();
+        } else if let (Some(frame), Some(rig)) = (frame.as_ref(), rig) {
+            if let (Ok(model), Some(pose)) = (bones.get(rig.root), rig.last_pose.as_ref()) {
+                let nearby = things.iter().filter_map(|(id, t)| {
+                    let o = frame.current.object(id.0)?;
+                    (!o.consumed && o.carried_by.is_none() && hand.as_ref().is_none_or(|h| h.held != Some(id.0)))
+                        .then_some((id.0, t.translation, o.kind == WorldObjectKind::Food))
+                });
+                let owned = selection
+                    .attention
+                    .food
+                    .and_then(|(id, _)| frame.current.object(id))
+                    .is_some_and(|o| o.carried_by == Some(marker.organism_id));
+                selection.attention.update(
+                    &mut next,
+                    root,
+                    model,
+                    pose,
+                    hand.as_ref().and_then(|h| h.position),
+                    nearby,
+                    v.carrying,
+                    owned,
+                    time.delta_secs(),
+                );
+            }
+        }
         driver.set_if_neq(next);
         tier.set_if_neq(match marker.lod {
             CreatureLod::FullVoxel => RenderTier::Auto,

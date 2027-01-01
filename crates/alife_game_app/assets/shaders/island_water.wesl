@@ -313,7 +313,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if !ocean {
         let advance = sin(depth * 13.0 + t * 1.96 + broken_front * 2.4);
         let wash = 1.0 - smoothstep(0.04,0.48 + 0.14*advance,depth);
-        foam = 0.33 * wash * smoothstep(0.35,0.73,bubbles + 0.17*advance);
+        // Two depth contours. Break the second into threads so the bank
+        // reads at a glance without tracing a solid white border.
+        let contact = depth - 0.049 - 0.019*advance - 0.033*(bubbles-0.5);
+        let lace = 1.0 - smoothstep(0.006,0.036+depth_pixel,abs(contact));
+        let echo = 1.0 - smoothstep(0.006,0.026+depth_pixel,abs(contact-0.105-0.025*advance));
+        let patches = smoothstep(0.35,0.73,bubbles+0.17*advance);
+        foam = max(0.33*wash*patches,ripple_range*(0.64*lace*(0.58+0.42*patches)+0.36*echo*patches));
     }
     if waterfall {
         // Uneven curtains parallel to the actual fall. Use world height

@@ -51,16 +51,38 @@ impl CreatureGround {
     }
 }
 
+// Hold the contact point in world space during stance, releasing smoothly on
+// toe-off. Large corrections indicate a cut, teleport or a new stride.
+fn anchor(previous: Option<Vec3>, tip: Vec3, lift: f32, scale: f32) -> Option<Vec3> {
+    if lift > 0.06 * scale {
+        return None;
+    }
+    let Some(at) = previous.filter(|p| p.distance(tip) < 0.18 * scale) else {
+        return (lift <= 0.022 * scale).then_some(tip);
+    };
+    Some(at.lerp(tip, ((lift / scale - 0.022) / 0.038).clamp(0., 1.)))
+}
+
+#[test]
+fn stance_locks_only_until_lift_or_discontinuity() {
+    let p = Some(Vec3::ZERO);
+    assert_eq!(anchor(p, Vec3::X * 0.04, 0., 1.), p);
+    assert_eq!(anchor(p, Vec3::X * 0.04, 0.09, 1.), None);
+    assert_eq!(anchor(p, Vec3::X, 0., 1.), Some(Vec3::X));
+}
+
 pub(super) fn plant(
     bp: &CreatureBlueprint,
     pose: &mut SolvedCreaturePose,
     driver: &CreatureAnimationDriver,
     owner: &GlobalTransform,
     ground: &CreatureGround,
+    stance: &mut HashMap<PartKey, Vec3>,
 ) -> HashMap<PartKey, Quat> {
     let model = owner.affine() * visual_transform(driver, pose).compute_affine();
     let mut feet = HashMap::new();
     if model.matrix3.determinant().abs() < 1.0e-8_f32 || driver.activity == AnimationActivity::Sleeping {
+        stance.clear();
         return feet;
     }
     let inv = model.inverse();
@@ -73,7 +95,7 @@ pub(super) fn plant(
         let Some(chain) = &att.limb_chain else { continue };
         let Some(tip) = limb.joints.last() else { continue };
         let world = model.transform_point3(Vec3::from_array(*tip));
-        let Some(hit) = ground.probe(world + Vec3::Y * up * 0.58) else { continue };
+        let key = PartKey::Part(limb.attachment_id, limb.mirrored);
         let scale = att.scale.iter().sum::<f32>() / 3.;
         let lengths: Vec<_> = chain.segments.iter().map(|s| (s.length * scale).max(0.03)).collect();
         let radius = chain.segments.last().map_or(0., |s| s.end_radius * scale);
@@ -82,6 +104,17 @@ pub(super) fn plant(
         } else {
             0.
         };
+        let prior = stance.remove(&key);
+        let lock = if driver.activity == AnimationActivity::Moving && !driver.paused {
+            anchor(prior, world, lift, up)
+        } else {
+            None
+        };
+        let world = lock.unwrap_or(world);
+        let Some(hit) = ground.probe(world + Vec3::Y * up * 0.58) else { continue };
+        if let Some(at) = lock {
+            stance.insert(key, at);
+        }
         let y = hit.height + radius * up + lift;
         let target = inv.transform_point3(Vec3::new(world.x, y, world.z));
         let mut pole = chain.pole_dir;
@@ -114,7 +147,7 @@ fn feet_hit_a_ramp_independently_and_a_miss_is_safe() {
     let bp = CreatureBlueprint::preset_biped();
     let driver = CreatureAnimationDriver::default();
     let mut pose = solve_creature_pose(&bp, driver.activity, 0., 0., 0.);
-    let feet = plant(&bp, &mut pose, &driver, &GlobalTransform::IDENTITY, &ramp);
+    let feet = plant(&bp, &mut pose, &driver, &GlobalTransform::IDENTITY, &ramp, &mut HashMap::new());
     assert_eq!(feet.len(), 2);
     for (&key, &rot) in &feet {
         let PartKey::Part(id, mirrored) = key else { unreachable!() };
@@ -151,7 +184,7 @@ fn ground_plant_preserves_insect_arthropod_arch_on_uneven_terrain() {
     .unwrap();
     let driver = CreatureAnimationDriver::default();
     let mut pose = solve_creature_pose(&bp, driver.activity, 0., 0., 0.);
-    let feet = plant(&bp, &mut pose, &driver, &GlobalTransform::IDENTITY, &ramp);
+    let feet = plant(&bp, &mut pose, &driver, &GlobalTransform::IDENTITY, &ramp, &mut HashMap::new());
     assert_eq!(feet.len(), 2);
     let right = pose.limbs.iter().find(|l| l.attachment_id == leg_id && !l.mirrored).unwrap();
     assert_eq!(right.joints.len(), 4);

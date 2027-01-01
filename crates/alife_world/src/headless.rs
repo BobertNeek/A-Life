@@ -7156,6 +7156,9 @@ impl HeadlessWorld {
         }
         self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
         self.commit_local_steering(command.organism_id, observed_goal, displacement, detour)?;
+        if let Some(dressing) = self.island_life.as_mut().and_then(|life| life.dressing.as_mut()) {
+            dressing.tread(start, destination, self.tick.raw());
+        }
         let zone_hazard = self.ecology.zone_at(destination).map_or(0.0, |zone| zone.hazard_pressure);
         let agent_contact = touched
             .iter()

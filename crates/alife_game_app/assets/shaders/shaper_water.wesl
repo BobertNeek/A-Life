@@ -21,7 +21,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let phase = along * 9.0 - globals.time * (5.5 + 7.0 * fall);
     let threads = sin(phase + sin(across * 14.0)) * cos(across * 27.0 + 0.37 * sin(phase));
     let fine = 1.0-smoothstep(0.45,2.8,fwidth(phase));
-    let foam = smoothstep(0.04,0.40,surface.material.base_color.a) * fall * froth * (0.18 + 0.82 * fine * smoothstep(-0.14,0.78,threads));
+    let streak = smoothstep(0.04,0.40,surface.material.base_color.a) * fall * froth * (0.18 + 0.82 * fine * smoothstep(-0.14,0.78,threads));
+    let margin = surface.material.base_color.a + 0.019*sin(dot(p.xz,vec2(11.7,8.4))+globals.time*1.6);
+    let edge_width = min(0.055,fwidth(margin));
+    let fringe = 1.0-smoothstep(0.009,0.043+edge_width,abs(margin-0.155));
+    let foam = max(streak,fringe*froth*(0.25+0.45*smoothstep(-0.45,0.51,threads)));
     surface.material.base_color = mix(surface.material.base_color, vec4(0.68,0.93,0.92,0.97),foam);
     surface.material.perceptual_roughness += 0.35 * foam;
     let ripple = sin(dot(p.xz,vec2(5.2,8.5)) - globals.time*1.7 + sin(p.z*4.1));

@@ -49,6 +49,8 @@ struct Base([Handle<Mesh>; 3]);
 struct State {
     surface: Option<Arc<TerrainSurface>>,
     water: Option<Entity>,
+    spray: Option<Entity>,
+    banks: Option<Entity>,
     paths: [Option<Entity>; 4],
     finishes: [Option<Handle<StandardMaterial>>; 4],
     ready: usize,
@@ -182,7 +184,43 @@ pub(in crate::production_voxel_renderer) fn water_sampler(
     }
 }
 
-fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
+// Only the dry side of an exposed edge gets the damp silt band. Conform
+// both ends to the edited bed so the bank follows cuts and vanishes on drain.
+fn banks(s: &TerrainSurface) -> Option<Mesh> {
+    let mut pts = vec![];
+    let mut colors = vec![];
+    let mut idx = vec![];
+    for &id in s.flood().depth.keys() {
+        let [x, z] = grid::point(id);
+        let Some(level) = s.water_height_at(x, z) else { continue };
+        for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+            let neighbor = Vec2::new(x, z) + dir * STEP;
+            if s.water_height_at(neighbor.x, neighbor.y).is_some() {
+                continue;
+            }
+            let along = Vec2::new(-dir.y, dir.x);
+            let a = pts.len() as u32;
+            for (u, v, opacity) in [(0.31, -0.5, 0.66), (0.31, 0.5, 0.66), (1.32, 0.5, 0.), (1.32, -0.5, 0.)] {
+                let p = Vec2::new(x, z) + (dir * u + along * v) * STEP;
+                let h = s.bed_height(p.x, p.y).unwrap_or(level);
+                pts.push([p.x, h + 0.019, p.y]);
+                colors.push([0.12, 0.055, 0.023, opacity * (1. - (h - level).abs() * 0.9).max(0.)]);
+            }
+            idx.extend([a, a + 1, a + 2, a, a + 2, a + 3]);
+        }
+    }
+    if pts.is_empty() {
+        return None;
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pts)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(idx));
+    mesh.compute_smooth_normals();
+    Some(mesh)
+}
+
+fn water_sheet(s: &TerrainSurface, impacts: &mut Vec<Vec3>) -> Option<Mesh> {
     let mut pts = vec![];
     let mut colors = vec![];
     let mut idx = vec![];
@@ -190,7 +228,19 @@ fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
         let Some(quad) = water_quad(s, id) else { continue };
         let a = pts.len() as u32;
         let alpha = (0.46 + depth * 0.33).min(0.82);
-        let deep = [0.023, 0.18, 0.21];
+        let [x, z] = grid::point(id);
+        let level = s.water_height_at(x, z).unwrap();
+        let fall = [(STEP, 0.), (-STEP, 0.), (0., STEP), (0., -STEP)]
+            .into_iter()
+            .filter_map(|(u, v)| s.water_height_at(x + u, z + v))
+            .fold(level, f32::max)
+            - level;
+        let at = Vec3::new(x, level, z);
+        if fall > 0.16 && impacts.len() < 48 && impacts.iter().all(|p| p.distance_squared(at) > 0.85) {
+            impacts.push(at);
+        }
+        let foam = ((fall - 0.05) * 3.8).clamp(0., 1.);
+        let deep = Vec3::new(0.023, 0.18, 0.21).lerp(Vec3::new(0.64, 0.91, 0.87), foam).to_array();
         for ([u, h, v], shore) in quad {
             let rgb = if shore { [0.12, 0.32, 0.24] } else { deep };
             let grain = 0.95 + 0.05 * (u * 19. + v * 13.).sin();
@@ -358,17 +408,31 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
             world.entity_mut(e).insert(Mesh3d(next));
         }
     }
-    replace(world, &mut state.water, water_sheet(&s), |world| {
-        world.resource_mut::<Assets<ChannelWater>>().add(ChannelWater {
-            base: StandardMaterial {
-                alpha_mode: AlphaMode::Blend,
-                perceptual_roughness: 0.23,
-                cull_mode: None,
-                ..default()
-            },
-            extension: Current { froth: 0.72 },
+    let mut impacts = vec![];
+    replace(world, &mut state.banks, banks(&s), |world| {
+        world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.39,
+            cull_mode: None,
+            ..default()
         })
     });
+    if let Some(m) = world.get_resource::<materials::IslandMaterials>() {
+        let mat = m.torrent.clone();
+        let sheet = water_sheet(&s, &mut impacts);
+        replace(world, &mut state.spray, falls::spray(&impacts), |_| mat);
+        replace(world, &mut state.water, sheet, |world| {
+            world.resource_mut::<Assets<ChannelWater>>().add(ChannelWater {
+                base: StandardMaterial {
+                    alpha_mode: AlphaMode::Blend,
+                    perceptual_roughness: 0.23,
+                    cull_mode: None,
+                    ..default()
+                },
+                extension: Current { froth: 0.72 },
+            })
+        });
+    }
     state.ready = count;
     state.surface = Some(s);
     world.insert_resource(state);

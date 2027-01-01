@@ -452,6 +452,8 @@ pub(super) fn operate(
                 screen.message = "Clear space outside the Studio.";
                 return;
             }
+            let origin = screen.piece;
+            kiln.return_to = Some((id, origin));
             kiln.screen = None;
             kiln.request = Some((piece, Some(id)));
         }

@@ -83,6 +83,8 @@ fn vertex(raw: Vertex) -> Flow {
             out.alpha = 1.0 - smoothstep(73.0,178.0,range);
         }
     } else {
+        let source = p;
+        let channel = kind == 2.25 || kind == 3.25;
         let mist = kind < 2.5;
         let airborne = kind > 3.5;
         let seed = select(r.x,kind-4.0,airborne);
@@ -98,7 +100,7 @@ fn vertex(raw: Vertex) -> Flow {
         let mist_life = select(1.37+1.98*seed,0.57+0.53*r.y,burst);
         let life = select(select(splash_life,mist_life,mist),0.24+0.25*seed,airborne);
         // Decouple birth phase from lifetime to avoid synchronized pulses.
-        let age = fract(time/life + fract(13.71*seed));
+        let age = fract(time*select(1.0,1.77,channel)/life + fract(13.71*seed));
         let right = view.world_from_view[0].xyz;
         let up = view.world_from_view[1].xyz;
         out.alpha = near * smoothstep(0.0,0.13,age) * (1.0-smoothstep(0.48,1.0,age));
@@ -130,6 +132,9 @@ fn vertex(raw: Vertex) -> Flow {
             p += uv.x*radius*(axis.y*right-axis.x*up)
                 + uv.y*(radius + speed*exposure)*(axis.x*right+axis.y*up);
             out.data.z = size;
+        }
+        if channel {
+            p = source + (p-source)*select(0.32,0.22,mist);
         }
     }
     out.world = p;
