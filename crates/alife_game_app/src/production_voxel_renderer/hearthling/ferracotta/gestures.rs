@@ -11,10 +11,23 @@ pub(super) fn eye_joint(bp: &CreatureBlueprint) -> Option<usize> {
     let BodyCore::SdfSpine { nodes, .. } = &bp.core else { return None };
     let last = nodes.len().checked_sub(1)?;
     let mut eyes = bp.attachments.iter().filter(|a| a.role == PartRole::VisionOrgan);
-    let anchor = |a: &bevy_ferracotta::ferracotta_core::ModularAttachment| match a.anchor {
-        AttachmentAnchor::Cage { u, .. } => Some((u * last as f32).round() as usize),
-        AttachmentAnchor::SdfSurface { spine_segment, t, .. } => Some(spine_segment as usize + usize::from(t >= 0.5)),
-        _ => None,
+    let anchor = |eye: &bevy_ferracotta::ferracotta_core::ModularAttachment| {
+        let mut at = eye;
+        // A Studio face can be a separate sculpt with eyes on its surface.
+        // Walk to the same root socket used by the runtime skinning weights.
+        for _ in 0..bp.attachments.len() {
+            match at.anchor {
+                AttachmentAnchor::Cage { u, .. } => return Some((u * last as f32).round() as usize),
+                AttachmentAnchor::SdfSurface { spine_segment, t, .. } => {
+                    return Some(spine_segment as usize + usize::from(t >= 0.5))
+                }
+                AttachmentAnchor::PartSurface { parent_attachment_id, .. } => {
+                    at = bp.attachments.iter().find(|p| p.id == parent_attachment_id)?;
+                }
+                _ => return None,
+            }
+        }
+        None
     };
     let joint = anchor(eyes.next()?)?;
     (last >= 2 && joint <= last && eyes.all(|a| anchor(a) == Some(joint))).then_some(joint)
@@ -244,6 +257,8 @@ mod tests {
     fn gestures_preserve_studio_forms_and_authored_bindings() {
         let card = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferracotta/assets/creatures/Nova.png");
         let mut families = load(&card).unwrap().0;
+        let baby = families[0].form(Form::Baby);
+        assert!(eye_joint(&baby).is_some(), "eyes mounted on a sculpted face need a head joint");
         for starter in ["biped", "quadruped", "serpent", "glider"] {
             families.extend(load(Path::new(starter)).unwrap().0);
         }
