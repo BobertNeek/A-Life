@@ -107,6 +107,26 @@ fn relief_mesh(original: &Mesh, s: &TerrainSurface, center: Vec3) -> Option<Mesh
         m.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
     }
     m.compute_smooth_normals();
+    // glTF supplies tangents for normal-mapped ground. Dropping them on the
+    // first cut forces a different render pipeline to compile mid-stroke and
+    // leaves the whole chunk invisible. Keep the UV direction and handedness.
+    if let Some(Attr::Float32x4(source)) = original.attribute(Mesh::ATTRIBUTE_TANGENT) {
+        let Attr::Float32x3(normals) = m.attribute(Mesh::ATTRIBUTE_NORMAL)? else { return None };
+        let tangents: Vec<_> = samples
+            .iter()
+            .zip(normals)
+            .map(|((ids, weights), &normal)| {
+                let n = Vec3::from(normal);
+                let mut tangent = Vec4::ZERO;
+                for k in 0..4 {
+                    tangent += Vec4::from(source[ids[k]]) * weights[k];
+                }
+                let t = tangent.truncate();
+                (t - n * n.dot(t)).normalize_or(Vec3::X).extend(tangent.w.signum()).to_array()
+            })
+            .collect();
+        m.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+    }
     Some(m)
 }
 // The pool mesh and placement rings must agree at shared corners. Fetch each
@@ -169,13 +189,20 @@ fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
     for (&id, &depth) in &s.flood().depth {
         let Some(quad) = water_quad(s, id) else { continue };
         let a = pts.len() as u32;
+        let alpha = (0.46 + depth * 0.33).min(0.82);
+        let deep = [0.023, 0.18, 0.21];
         for ([u, h, v], shore) in quad {
-            let rgb = if shore { [0.23, 0.58, 0.54] } else { [0.028, 0.28, 0.34] };
+            let rgb = if shore { [0.12, 0.32, 0.24] } else { deep };
             let grain = 0.95 + 0.05 * (u * 19. + v * 13.).sin();
             pts.push([u, h, v]);
-            colors.push([rgb[0] * grain, rgb[1] * grain, rgb[2] * grain, (0.58 + depth * 0.25).min(0.88)]);
+            colors.push([rgb[0] * grain, rgb[1] * grain, rgb[2] * grain, if shore { 0.035 } else { alpha }]);
         }
-        idx.extend([a, a + 1, a + 2, a, a + 2, a + 3]);
+        // Split on the same diagonal as water_sampler. A center sample keeps
+        // even a one-cell-wide stream visible while the bank fades away.
+        let mid = (Vec3::from(quad[0].0) + Vec3::from(quad[2].0)) * 0.5;
+        pts.push(mid.to_array());
+        colors.push([deep[0], deep[1], deep[2], alpha]);
+        idx.extend([a, a + 1, a + 4, a + 1, a + 2, a + 4, a + 2, a + 3, a + 4, a + 3, a, a + 4]);
     }
     if pts.is_empty() {
         return None;

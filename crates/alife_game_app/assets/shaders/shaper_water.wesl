@@ -21,10 +21,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let phase = along * 9.0 - globals.time * (5.5 + 7.0 * fall);
     let threads = sin(phase + sin(across * 14.0)) * cos(across * 27.0 + 0.37 * sin(phase));
     let fine = 1.0-smoothstep(0.45,2.8,fwidth(phase));
-    let foam = fall * froth * (0.18 + 0.82 * fine * smoothstep(-0.14,0.78,threads));
+    let foam = smoothstep(0.04,0.40,surface.material.base_color.a) * fall * froth * (0.18 + 0.82 * fine * smoothstep(-0.14,0.78,threads));
     surface.material.base_color = mix(surface.material.base_color, vec4(0.68,0.93,0.92,0.97),foam);
     surface.material.perceptual_roughness += 0.35 * foam;
-    surface.N = normalize(surface.N + vec3(axis.x,0.0,axis.y)*(0.08*threads*fall*fine));
+    let ripple = sin(dot(p.xz,vec2(5.2,8.5)) - globals.time*1.7 + sin(p.z*4.1));
+    let wake = cos(dot(p.xz,vec2(-9.1,3.2)) - globals.time*1.1);
+    surface.N = normalize(surface.N + vec3(axis.x,0.0,axis.y)*(0.08*threads*fall*fine)
+        + vec3(ripple,0.0,wake)*0.032);
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(surface,apply_pbr_lighting(surface));
     return out;
